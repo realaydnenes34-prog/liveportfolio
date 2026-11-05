@@ -11,7 +11,8 @@ from streamlit_autorefresh import st_autorefresh
 st.set_page_config(
     page_title="Portfolio Terminal",
     layout="wide",
-    initial_sidebar_state="expanded"
+    # "auto": masaüstünde açık, mobilde kapalı başlar (mobilde içeriği kaplamaz)
+    initial_sidebar_state="auto"
 )
 
 # --- SABİT VE TAM EKRAN UYUMLU CSS STİLİ ---
@@ -116,6 +117,119 @@ st.markdown("""
         font-weight: 600;
         font-size: 0.83rem;
         letter-spacing: 0.04em;
+    }
+
+    /* Uzun metinlerin kart/kutu dışına taşmasını engelle */
+    .kpi-card, .ticker-item {
+        min-width: 0;
+    }
+    .kpi-title, .kpi-value, .kpi-sub, .ticker-val {
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    .kpi-sub {
+        max-width: 100%;
+        white-space: normal;
+    }
+    .ticker-sync {
+        margin-left: auto;
+    }
+
+    /* ================= MOBİL / TABLET UYUMLULUK (RESPONSIVE) ================= */
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 3.2rem;
+            padding-left: 0.8rem !important;
+            padding-right: 0.8rem !important;
+        }
+
+        /* Streamlit sütunlarını dar ekranda alt alta diz */
+        [data-testid="stHorizontalBlock"] {
+            flex-wrap: wrap !important;
+            gap: 0.5rem !important;
+        }
+        [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+        [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+            flex: 1 1 100% !important;
+            width: 100% !important;
+            min-width: 100% !important;
+        }
+
+        /* Ticker bandı: 2 sütunlu düzenli ızgara */
+        .ticker-bar {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px 14px;
+            padding: 10px 12px;
+            font-size: 0.72rem;
+        }
+        .ticker-item {
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 2px;
+        }
+        .ticker-sync {
+            margin-left: 0;
+        }
+
+        /* KPI kartları: 2 sütun */
+        .kpi-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+        }
+        .kpi-card {
+            padding: 12px 12px;
+        }
+        .kpi-title {
+            font-size: 0.66rem;
+            letter-spacing: 0.03em;
+        }
+        .kpi-value {
+            font-size: 1.05rem;
+        }
+        .kpi-sub {
+            font-size: 0.66rem;
+            padding: 2px 6px;
+        }
+
+        /* Sekmeler: yatay kaydırılabilir, sıkışmayan başlıklar */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 6px;
+            overflow-x: auto;
+            flex-wrap: nowrap;
+        }
+        .stTabs [data-baseweb="tab"] {
+            white-space: nowrap;
+            font-size: 0.72rem;
+            padding: 0 6px;
+            flex-shrink: 0;
+        }
+
+        /* Başlıkları küçült */
+        .block-container h4 {
+            font-size: 1.02rem;
+        }
+        .block-container h5 {
+            font-size: 0.92rem;
+        }
+
+        /* Isı haritası: dar ekranda yatay kaydırma ile okunaklı kalsın */
+        .st-key-heatmap_scroll {
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+        .st-key-heatmap_scroll > [data-testid="stElementContainer"] {
+            min-width: 720px;
+        }
+    }
+
+    @media (max-width: 360px) {
+        .kpi-grid {
+            grid-template-columns: 1fr;
+        }
+        .ticker-bar {
+            grid-template-columns: 1fr;
+        }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -846,7 +960,8 @@ def apply_x_smooth_layout(fig, y_title="", show_range_buttons=True, height=420):
             showspikes=True, spikemode='across', spikesnap='cursor',
             spikecolor='rgba(132, 142, 156, 0.45)', spikethickness=1, spikedash='solid'
         ),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        # Lejant grafiğin altında: üstteki zaman aralığı butonlarıyla mobilde çakışmaz
+        legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="center", x=0.5),
         margin=dict(l=10, r=10, t=45, b=10),
         plot_bgcolor='rgba(0,0,0,0)',
         paper_bgcolor='rgba(0,0,0,0)'
@@ -868,7 +983,7 @@ st.markdown(f"""
     <div class="ticker-item"><span class="ticker-label">GRAM ALTIN</span><span class="ticker-val">${market_pulse['GOLD_GRAM_USD']:,.2f} (₺{market_pulse['GOLD_GRAM_USD']*usd_try_rate:,.2f})</span></div>
     <div class="ticker-item"><span class="ticker-label">S&P 500</span><span class="ticker-val">{market_pulse['SP500']:,.2f}</span></div>
     <div class="ticker-item"><span class="ticker-label">BIST 100</span><span class="ticker-val">{market_pulse['BIST100']:,.2f}</span></div>
-    <div class="ticker-item" style="margin-left:auto;"><span class="ticker-label">SENKRONİZASYON:</span><span class="ticker-val">{guncel_saat}</span></div>
+    <div class="ticker-item ticker-sync"><span class="ticker-label">SENKRONİZASYON:</span><span class="ticker-val">{guncel_saat}</span></div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1034,14 +1149,16 @@ if results:
                 )
                 fig_pie.update_traces(
                     textposition='inside', 
-                    textinfo='percent+label',
+                    textinfo='percent',
+                    insidetextorientation='horizontal',
                     hovertemplate=f"<b>%{{label}}</b><br>Büyüklük: {curr_symbol}%{{value:,.2f}}<br>Pay: %{{percent}}"
                 )
                 fig_pie.update_layout(
                     autosize=True,
                     height=520,
                     showlegend=True,
-                    legend=dict(orientation="h", yanchor="bottom", y=-0.12, xanchor="center", x=0.5),
+                    uniformtext=dict(minsize=10, mode='hide'),
+                    legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5),
                     margin=dict(t=20, b=40, l=10, r=10),
                     plot_bgcolor='rgba(0,0,0,0)',
                     paper_bgcolor='rgba(0,0,0,0)'
@@ -1063,17 +1180,21 @@ if results:
                 for v, r in zip(df_bar['Total Net Return'], df_bar['Total ROI (%)'])
             ]
             
+            # Eksende kısa kod (örn. "GRID"), hover'da tam isim: dar ekranda etiketler grafiği ezmez
+            df_bar['Short'] = df_bar['Asset'].astype(str).str.split(' • ').str[0]
+
             fig_bar = go.Figure(go.Bar(
                 x=df_bar['Total Net Return'],
-                y=df_bar['Asset'],
+                y=df_bar['Short'],
                 orientation='h',
                 marker_color=bar_colors,
-                hovertemplate=f"<b>%{{y}}</b><br>Net Kâr: {curr_symbol}%{{x:,.2f}}<extra></extra>"
+                customdata=df_bar['Asset'],
+                hovertemplate=f"<b>%{{customdata}}</b><br>Net Kâr: {curr_symbol}%{{x:,.2f}}<extra></extra>"
             ))
             
             fig_bar.add_trace(go.Scatter(
                 x=[max(v, 0.0) for v in df_bar['Total Net Return']],
-                y=df_bar['Asset'],
+                y=df_bar['Short'],
                 mode='text',
                 text=bar_texts,
                 textposition='middle right',
@@ -1189,15 +1310,27 @@ if results:
                 "", 
                 np.vectorize(lambda v: f"{fmt_currency(v, curr_symbol)}")(np.nan_to_num(z_vals))
             )
+            # Hücre içi kısa (yuvarlanmış) etiket: dar hücrelerde metinler birbirine girmez; tam değer hover'da
+            def _short_cell(v):
+                if abs(v) < 0.005:
+                    return f"{curr_symbol}0"
+                sign = "-" if v < 0 else "+"
+                return f"{sign}{curr_symbol}{abs(v):,.0f}" if abs(v) >= 10 else f"{sign}{curr_symbol}{abs(v):.1f}"
+            cell_vals = np.where(
+                np.isnan(z_vals),
+                "",
+                np.vectorize(_short_cell)(np.nan_to_num(z_vals))
+            )
 
             max_abs = max(abs(np.nanmin(z_vals)), abs(np.nanmax(z_vals)), 1.0)
             fig_hm = go.Figure(data=go.Heatmap(
                 z=z_vals,
                 x=month_names,
                 y=[str(y) for y in pivot_hm.index],
-                text=text_vals,
+                text=cell_vals,
+                customdata=text_vals,
                 texttemplate="%{text}",
-                textfont={"size": 12, "family": "SF Mono, Roboto Mono, monospace", "color": "#FFFFFF"},
+                textfont={"size": 11, "family": "SF Mono, Roboto Mono, monospace", "color": "#FFFFFF"},
                 colorscale=[
                     [0.0, '#D50000'],
                     [0.45, '#5C1A24'],
@@ -1210,7 +1343,7 @@ if results:
                 showscale=False,
                 xgap=4,
                 ygap=4,
-                hovertemplate=f"<b>Yıl: %{{y}} | Ay: %{{x}}</b><br>Aylık Net Değişim: %{{text}}<extra></extra>"
+                hovertemplate=f"<b>Yıl: %{{y}} | Ay: %{{x}}</b><br>Aylık Net Değişim: %{{customdata}}<extra></extra>"
             ))
             fig_hm.update_layout(
                 autosize=True,
@@ -1221,7 +1354,8 @@ if results:
                 xaxis=dict(side='top', showgrid=False, automargin=True),
                 yaxis=dict(showgrid=False, autorange='reversed', automargin=True)
             )
-            st.plotly_chart(fig_hm, use_container_width=True, config=PLOTLY_CONFIG)
+            with st.container(key="heatmap_scroll"):
+                st.plotly_chart(fig_hm, use_container_width=True, config=PLOTLY_CONFIG)
 
     # ================= SEKME 3: VERGİ (STOPAJ), KOMİSYON & PASİF GELİR ANALİZ PANELİ =================
     with tab3:
@@ -1310,14 +1444,16 @@ if results:
                 )
                 fig_tax.update_traces(
                     textposition='inside',
-                    textinfo='percent+label',
+                    textinfo='percent',
+                    insidetextorientation='horizontal',
                     hovertemplate=f"<b>%{{label}}</b><br>Tutar: {curr_symbol}%{{value:,.2f}}<br>Oran: %{{percent}}"
                 )
                 fig_tax.update_layout(
                     autosize=True,
                     height=380,
                     showlegend=True,
-                    legend=dict(orientation="h", yanchor="bottom", y=-0.15, xanchor="center", x=0.5),
+                    uniformtext=dict(minsize=10, mode='hide'),
+                    legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5),
                     margin=dict(t=15, b=35, l=10, r=10),
                     plot_bgcolor='rgba(0,0,0,0)',
                     paper_bgcolor='rgba(0,0,0,0)'
@@ -1345,7 +1481,7 @@ if results:
                     height=380,
                     xaxis_title="Dönem",
                     yaxis_title=f"Pasif Gelir ({curr_symbol})",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                    legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5, title_text=""),
                     margin=dict(t=30, b=10, l=10, r=10),
                     plot_bgcolor='rgba(0,0,0,0)',
                     paper_bgcolor='rgba(0,0,0,0)'
