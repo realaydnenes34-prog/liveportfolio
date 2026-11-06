@@ -412,7 +412,8 @@ raw_portfolio_transactions = {
         {'Date': '2026-05-18', 'Action': 'SELL', 'Quantity': 1.318426326, 'Gross_Proceeds': 249.99, 'Fee': 1.50, 'Fee_Type': 'ABD Borsası Komisyonu', 'Note': 'Kısmi Satış ($1.50 Komisyon)'},
         {'Date': '2026-07-01', 'Action': 'DRIP', 'Quantity': 0.019026478, 'Dividend': 3.60, 'Fee': 0.0, 'Note': 'Temettü Geri Yatırımı (DRIP - Komisyonsuz)'},
         {'Date': '2026-08-11', 'Action': 'SELL', 'Quantity': 1.6055168, 'Gross_Proceeds': 301.49, 'Fee': 1.50, 'Fee_Type': 'ABD Borsası Komisyonu', 'Note': 'Kısmi Satış ($1.50 Komisyon)'},
-        {'Date': '2026-09-30', 'Action': 'DRIP', 'Quantity': 0.006980331, 'Dividend': 1.24, 'Fee': 0.0, 'Note': 'Temettü Geri Yatırımı (DRIP - Komisyonsuz x $177.65)'}
+        {'Date': '2026-09-30', 'Action': 'DRIP', 'Quantity': 0.006980331, 'Dividend': 1.24, 'Fee': 0.0, 'Note': 'Temettü Geri Yatırımı (DRIP - Komisyonsuz x $177.65)'},
+        {'Date': '2026-11-05', 'Action': 'BUY', 'Quantity': 0.979828416, 'Gross_Amount': 148.93, 'Fee': 1.50, 'Fee_Type': 'ABD Borsası Komisyonu', 'Note': 'ABD Borsası Alım ($1.50 Komisyon)'}
     ],
 
     # 14. ASELSAN
