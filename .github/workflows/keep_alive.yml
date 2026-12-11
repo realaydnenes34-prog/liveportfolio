@@ -2,25 +2,46 @@ name: Keep Streamlit App Awake
 
 on:
   schedule:
-    # Her 6 saatte bir otomatik çalışır
-    - cron: '0 */6 * * *'
+    # Her 4 saatte bir :17 geçe çalışır (saat başı yoğunluğunu ve 12 saatlik uyku sınırını aşmamak için)
+    - cron: '17 */4 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: keep-streamlit-awake
+  cancel-in-progress: false
+
 jobs:
-  ping-app:
+  keep-alive:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      APP_URL: "https://liveportfolio-nrz2hoaefq3rzmvrnsmzvy.streamlit.app"
+
     steps:
-      - name: Ping Streamlit App & Health Endpoint
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and Chromium
         run: |
-          APP_URL="https://liveportfolio-nrz2hoaefq3rzmvrnsmzvy.streamlit.app"
-          
-          # 1. Streamlit dahili sağlık kontrolü uç noktasını uyandır
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -L --cookie-jar cookies.txt --max-redirs 10 "$APP_URL/_stcore/health")
-          echo "Health check HTTP status: $STATUS"
-          
-          # 2. Ana sayfaya tarayıcı kimliği (User-Agent) ve çerezle istek gönder
-          curl -s -L --cookie cookies.txt --cookie-jar cookies.txt --max-redirs 10 \
-            -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36" \
-            "$APP_URL/" > /dev/null || true
-            
-          echo "Ping başarıyla tamamlandı, uygulama uyanık!"
+          python -m pip install --upgrade pip
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Keep Streamlit app awake
+        run: python scripts/keep_alive.py
+
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keep-alive-failure-screenshot
+          path: keep_alive_failure.png
+          if-no-files-found: ignore
+          retention-days: 7
