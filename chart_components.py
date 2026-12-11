@@ -1,0 +1,1102 @@
+import html
+import json
+import math
+import streamlit as st
+import streamlit.components.v1 as components
+
+
+def _hex_to_rgba(hex_color: str, alpha: float) -> str:
+    """Convert #RRGGBB hex string to rgba(r, g, b, alpha)."""
+    c = (hex_color or "#00E676").strip().lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    if len(c) != 6:
+        return f"rgba(0, 230, 118, {alpha})"
+    try:
+        r = int(c[0:2], 16)
+        g = int(c[2:4], 16)
+        b = int(c[4:6], 16)
+        return f"rgba({r}, {g}, {b}, {alpha})"
+    except ValueError:
+        return f"rgba(0, 230, 118, {alpha})"
+
+
+def _clean_series_points(points, chart_type: str = "area") -> list[dict]:
+    """Deduplicate by date, filter non-finite values, and sort ascending by time."""
+    if not points:
+        return []
+
+    by_date: dict[str, dict] = {}
+    for pt in points:
+        if not isinstance(pt, dict):
+            continue
+        raw_time = pt.get("time")
+        if raw_time is None:
+            continue
+        time_str = str(raw_time).strip()[:10]
+        if len(time_str) != 10:
+            continue
+
+        if chart_type == "candlestick":
+            try:
+                o = float(pt["open"])
+                h = float(pt["high"])
+                l = float(pt["low"])
+                c = float(pt["close"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(l) and math.isfinite(c)):
+                continue
+            by_date[time_str] = {
+                "time": time_str,
+                "open": round(o, 4),
+                "high": round(h, 4),
+                "low": round(l, 4),
+                "close": round(c, 4),
+            }
+        else:
+            try:
+                v = float(pt["value"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(v):
+                continue
+            by_date[time_str] = {
+                "time": time_str,
+                "value": round(v, 4),
+            }
+
+    return [by_date[k] for k in sorted(by_date.keys())]
+
+
+def _clean_markers(markers) -> list[dict]:
+    """Clean and strictly sort Lightweight Charts markers ascending by time."""
+    if not markers:
+        return []
+
+    cleaned = []
+    for m in markers:
+        if not isinstance(m, dict):
+            continue
+        raw_time = m.get("time")
+        if raw_time is None:
+            continue
+        time_str = str(raw_time).strip()[:10]
+        if len(time_str) != 10:
+            continue
+        cleaned.append({
+            "time": time_str,
+            "position": str(m.get("position", "belowBar")),
+            "color": str(m.get("color", "#00E676")),
+            "shape": str(m.get("shape", "arrowUp")),
+            "text": str(m.get("text", "")),
+        })
+
+    cleaned.sort(key=lambda item: item["time"])
+    return cleaned
+
+
+_TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  html, body {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+    color: #F8FAFC;
+    -webkit-font-smoothing: antialiased;
+  }
+  .tv-card {
+    height: 100%;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    background: #151924;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 16px 20px 10px 20px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+  }
+  .tv-header {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex-shrink: 0;
+  }
+  .tv-top-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .tv-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .tv-title {
+    color: #9AA4B2;
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    line-height: 1.25;
+  }
+  .tv-subtitle {
+    color: #7A8699;
+    font-size: 0.76rem;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+  .tv-tf-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    background: #0D111A;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 8px;
+    padding: 3px;
+    flex-shrink: 0;
+  }
+  .tv-tf-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: #848E9C;
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+    letter-spacing: 0.03em;
+  }
+  .tv-tf-btn:hover {
+    color: #F8FAFC;
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .tv-tf-btn.active {
+    background: #2962FF;
+    color: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(41, 98, 255, 0.35);
+  }
+  .tv-overlay-pills {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .tv-passive-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    color: #CBD5E1;
+    font-size: 0.70rem;
+    font-weight: 600;
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+  }
+  .tv-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .tv-readout-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .tv-readout-left {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 10px;
+    min-width: 0;
+  }
+  .tv-main-val {
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 1.52rem;
+    font-weight: 700;
+    color: #FFFFFF;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+  }
+  .tv-delta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tv-delta-pill.pos {
+    color: #00E676;
+    background: rgba(0, 230, 118, 0.14);
+  }
+  .tv-delta-pill.neg {
+    color: #FF3B69;
+    background: rgba(255, 59, 105, 0.14);
+  }
+  .tv-delta-pill.neu {
+    color: #B0B8C4;
+    background: rgba(176, 184, 196, 0.14);
+  }
+  .tv-ohlc-row {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 0.72rem;
+    color: #9AA4B2;
+  }
+  .tv-ohlc-item b {
+    color: #E2E8F0;
+    font-weight: 600;
+  }
+  .tv-readout-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+  }
+  .tv-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 0.72rem;
+    color: #CBD5E1;
+    font-variant-numeric: tabular-nums;
+  }
+  .tv-chip-val {
+    color: #FFFFFF;
+    font-weight: 700;
+  }
+  .tv-date-pill {
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: #9AA4B2;
+    background: #0D111A;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tv-canvas-wrap {
+    flex: 1 1 auto;
+    min-height: 200px;
+    width: 100%;
+    position: relative;
+  }
+  .tv-fallback {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    color: #9AA4B2;
+    font-size: 0.84rem;
+    text-align: center;
+    padding: 16px;
+  }
+  @media (max-width: 640px) {
+    .tv-card {
+      padding: 14px 12px 8px 12px;
+    }
+    .tv-tf-group {
+      width: 100%;
+      justify-content: space-between;
+    }
+    .tv-tf-btn {
+      flex: 1 1 auto;
+      text-align: center;
+      padding: 5px 4px;
+      font-size: 0.68rem;
+    }
+    .tv-main-val {
+      font-size: 1.24rem;
+    }
+    .tv-readout-right {
+      margin-left: 0;
+    }
+  }
+</style>
+</head>
+<body>
+  <div class="tv-card">
+    <div class="tv-header">
+      <div class="tv-top-row">
+        <div class="tv-title-group">
+          <div class="tv-title" id="tv-title"></div>
+          <div class="tv-subtitle" id="tv-subtitle"></div>
+        </div>
+        <div id="tv-top-right"></div>
+      </div>
+      <div class="tv-readout-row">
+        <div class="tv-readout-left">
+          <span class="tv-main-val" id="tv-main-val">-</span>
+          <span class="tv-delta-pill neu" id="tv-delta-pill"></span>
+          <span class="tv-ohlc-row" id="tv-ohlc-row" style="display:none;"></span>
+        </div>
+        <div class="tv-readout-right" id="tv-readout-right">
+          <span id="tv-chips" style="display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;"></span>
+          <span class="tv-date-pill" id="tv-date-pill">-</span>
+        </div>
+      </div>
+    </div>
+    <div class="tv-canvas-wrap" id="tv-canvas-wrap"></div>
+  </div>
+
+  <script>
+    (function () {
+      const CONFIG = __CHART_CONFIG_JSON__;
+
+      const MONTHS_TR = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
+
+      const titleEl = document.getElementById('tv-title');
+      const subtitleEl = document.getElementById('tv-subtitle');
+      const topRightEl = document.getElementById('tv-top-right');
+      const mainValEl = document.getElementById('tv-main-val');
+      const deltaPillEl = document.getElementById('tv-delta-pill');
+      const ohlcRowEl = document.getElementById('tv-ohlc-row');
+      const chipsEl = document.getElementById('tv-chips');
+      const datePillEl = document.getElementById('tv-date-pill');
+      const canvasWrap = document.getElementById('tv-canvas-wrap');
+
+      titleEl.textContent = CONFIG.title || '';
+      if (CONFIG.subtitle) {
+        subtitleEl.textContent = CONFIG.subtitle;
+      } else {
+        subtitleEl.style.display = 'none';
+      }
+
+      function formatTimeStr(t) {
+        if (!t) return '-';
+        if (typeof t === 'string') {
+          const parts = t.split('-');
+          if (parts.length === 3) {
+            const yr = parts[0];
+            const mo = parseInt(parts[1], 10);
+            const dy = parseInt(parts[2], 10);
+            if (!Number.isNaN(mo) && mo >= 1 && mo <= 12 && !Number.isNaN(dy)) {
+              return dy + ' ' + MONTHS_TR[mo - 1] + ' ' + yr;
+            }
+          }
+          return t;
+        }
+        if (typeof t === 'object' && t.year && t.month && t.day) {
+          return t.day + ' ' + (MONTHS_TR[t.month - 1] || t.month) + ' ' + t.year;
+        }
+        return String(t);
+      }
+
+      function timeKey(t) {
+        if (!t) return '';
+        if (typeof t === 'string') return t.slice(0, 10);
+        if (typeof t === 'object' && t.year && t.month && t.day) {
+          const mm = String(t.month).padStart(2, '0');
+          const dd = String(t.day).padStart(2, '0');
+          return t.year + '-' + mm + '-' + dd;
+        }
+        return String(t);
+      }
+
+      function formatMoney(val, sym, signed) {
+        if (val === null || val === undefined || !Number.isFinite(val)) return '-';
+        const absVal = Math.abs(val);
+        if (absVal < 1e-4) return sym + '0.00';
+        const decimals = absVal > 0 && absVal < 0.01 ? 4 : 2;
+        const formatted = absVal.toLocaleString('en-US', {
+          minimumFractionDigits: decimals,
+          maximumFractionDigits: decimals,
+        });
+        if (val < 0) return '-' + sym + formatted;
+        if (signed) return '+' + sym + formatted;
+        return sym + formatted;
+      }
+
+      function getPrimaryNumeric(pt) {
+        if (!pt) return null;
+        return CONFIG.chartType === 'candlestick' ? pt.close : pt.value;
+      }
+
+      function showLoadError() {
+        canvasWrap.innerHTML = '<div class="tv-fallback">Grafik bileşeni yüklenemedi. Lütfen sayfayı yenileyin.</div>';
+      }
+
+      const primaryData = CONFIG.seriesData || [];
+      if (!primaryData.length) {
+        canvasWrap.innerHTML = '<div class="tv-fallback">Gösterilecek veri bulunamadı.</div>';
+        return;
+      }
+
+      let activeRange = 'ALL';
+      const TF_OPTIONS = [
+        { key: '1M', label: '1A' },
+        { key: '3M', label: '3A' },
+        { key: '6M', label: '6A' },
+        { key: 'YTD', label: 'YTD' },
+        { key: 'ALL', label: 'TÜMÜ' },
+      ];
+      const TF_LABELS = { '1M': '1 Aylık', '3M': '3 Aylık', '6M': '6 Aylık', 'YTD': 'Yıl Başından', 'ALL': 'Tüm Dönem' };
+
+      const tfButtons = {};
+      if (CONFIG.showTimeframes) {
+        const tfGroup = document.createElement('div');
+        tfGroup.className = 'tv-tf-group';
+        TF_OPTIONS.forEach((opt) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'tv-tf-btn' + (opt.key === activeRange ? ' active' : '');
+          btn.textContent = opt.label;
+          btn.dataset.range = opt.key;
+          btn.addEventListener('click', () => setRange(opt.key));
+          tfGroup.appendChild(btn);
+          tfButtons[opt.key] = btn;
+        });
+        topRightEl.appendChild(tfGroup);
+      } else {
+        const pillBox = document.createElement('div');
+        pillBox.className = 'tv-overlay-pills';
+        (CONFIG.passiveTags || []).forEach((tag) => {
+          const pill = document.createElement('span');
+          pill.className = 'tv-passive-pill';
+          const dot = document.createElement('span');
+          dot.className = 'tv-dot';
+          dot.style.backgroundColor = tag.color || '#9AA4B2';
+          pill.appendChild(dot);
+          const lbl = document.createElement('span');
+          lbl.textContent = tag.label;
+          pill.appendChild(lbl);
+          pillBox.appendChild(pill);
+        });
+        if ((CONFIG.passiveTags || []).length) {
+          topRightEl.appendChild(pillBox);
+        }
+      }
+
+      const secondaryConfigs = CONFIG.secondarySeries || [];
+      const secondaryMaps = secondaryConfigs.map((sec) => {
+        const mp = new Map();
+        (sec.data || []).forEach((pt) => mp.set(pt.time, pt.value));
+        return mp;
+      });
+      const costIndex = secondaryConfigs.findIndex((s) => s.role === 'cost');
+
+      const chipEls = secondaryConfigs.map((sec) => {
+        const chip = document.createElement('span');
+        chip.className = 'tv-chip';
+        const dot = document.createElement('span');
+        dot.className = 'tv-dot';
+        dot.style.backgroundColor = sec.color || '#FFAB00';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = sec.name + ':';
+        const valSpan = document.createElement('span');
+        valSpan.className = 'tv-chip-val';
+        valSpan.textContent = '-';
+        chip.appendChild(dot);
+        chip.appendChild(nameSpan);
+        chip.appendChild(valSpan);
+        chipsEl.appendChild(chip);
+        return valSpan;
+      });
+
+      function getStartIndexForRange(rangeKey) {
+        if (!primaryData.length || rangeKey === 'ALL') return 0;
+        const lastStr = primaryData[primaryData.length - 1].time;
+        const parts = lastStr.split('-').map((n) => parseInt(n, 10));
+        const endDt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+        let startDt;
+        if (rangeKey === '1M') {
+          startDt = new Date(endDt);
+          startDt.setUTCMonth(startDt.getUTCMonth() - 1);
+        } else if (rangeKey === '3M') {
+          startDt = new Date(endDt);
+          startDt.setUTCMonth(startDt.getUTCMonth() - 3);
+        } else if (rangeKey === '6M') {
+          startDt = new Date(endDt);
+          startDt.setUTCMonth(startDt.getUTCMonth() - 6);
+        } else if (rangeKey === 'YTD') {
+          startDt = new Date(Date.UTC(parts[0], 0, 1));
+        } else {
+          return 0;
+        }
+        const targetStr = startDt.toISOString().slice(0, 10);
+        const idx = primaryData.findIndex((p) => p.time >= targetStr);
+        if (idx === -1) return 0;
+        return Math.min(idx, Math.max(0, primaryData.length - 2));
+      }
+
+      function updateHeader(pointObj, secondaryVals, rangeLabel, isHover) {
+        const val = getPrimaryNumeric(pointObj);
+        const sym = CONFIG.currencySymbol || '$';
+        mainValEl.textContent = formatMoney(val, sym, !!CONFIG.signedValue);
+        datePillEl.textContent = pointObj ? formatTimeStr(pointObj.time) : '-';
+
+        // OHLC details for candlestick hover
+        if (CONFIG.chartType === 'candlestick' && pointObj) {
+          ohlcRowEl.style.display = 'inline-flex';
+          ohlcRowEl.innerHTML = '';
+          const ohlcItems = [
+            ['A', pointObj.open],
+            ['Y', pointObj.high],
+            ['D', pointObj.low],
+            ['K', pointObj.close],
+          ];
+          ohlcItems.forEach(([k, v]) => {
+            const sp = document.createElement('span');
+            sp.className = 'tv-ohlc-item';
+            const b = document.createElement('b');
+            b.textContent = formatMoney(v, sym, false);
+            sp.textContent = k + ': ';
+            sp.appendChild(b);
+            ohlcRowEl.appendChild(sp);
+          });
+        } else {
+          ohlcRowEl.style.display = 'none';
+        }
+
+        // Update secondary chips
+        secondaryConfigs.forEach((sec, idx) => {
+          const sv = secondaryVals[idx];
+          chipEls[idx].textContent = sv !== null && sv !== undefined ? formatMoney(sv, sym, false) : '-';
+        });
+
+        // Update delta pill
+        deltaPillEl.classList.remove('pos', 'neg', 'neu');
+        if (costIndex >= 0 && secondaryVals[costIndex] !== null && secondaryVals[costIndex] !== undefined && val !== null) {
+          const costVal = secondaryVals[costIndex];
+          const diff = val - costVal;
+          const pct = costVal > 1e-4 ? (diff / costVal) * 100 : null;
+          const pctTxt = pct !== null ? ' (' + (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%)' : '';
+          deltaPillEl.textContent = formatMoney(diff, sym, true) + pctTxt + ' Açık P/L';
+          deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
+          deltaPillEl.style.display = 'inline-flex';
+        } else if (!isHover && primaryData.length >= 2) {
+          const startIdx = getStartIndexForRange(activeRange);
+          const startVal = getPrimaryNumeric(primaryData[startIdx]);
+          const endVal = getPrimaryNumeric(primaryData[primaryData.length - 1]);
+          if (startVal !== null && endVal !== null) {
+            const diff = endVal - startVal;
+            const showPct = Math.abs(startVal) > 1.0;
+            const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(startVal)) * 100).toFixed(2) + '%)' : '';
+            const suffix = CONFIG.showTimeframes ? (' • ' + (TF_LABELS[activeRange] || '')) : '';
+            deltaPillEl.textContent = formatMoney(diff, sym, true) + pctTxt + suffix;
+            deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
+            deltaPillEl.style.display = 'inline-flex';
+          } else {
+            deltaPillEl.style.display = 'none';
+          }
+        } else if (isHover && CONFIG.chartType === 'candlestick' && pointObj) {
+          const dayDiff = pointObj.close - pointObj.open;
+          const dayPct = pointObj.open > 1e-4 ? (dayDiff / pointObj.open) * 100 : 0;
+          deltaPillEl.textContent = formatMoney(dayDiff, sym, true) + ' (' + (dayPct >= 0 ? '+' : '') + dayPct.toFixed(2) + '%)';
+          deltaPillEl.classList.add(dayDiff > 1e-4 ? 'pos' : (dayDiff < -1e-4 ? 'neg' : 'neu'));
+          deltaPillEl.style.display = 'inline-flex';
+        } else if (isHover) {
+          const baseIdx = getStartIndexForRange(activeRange);
+          const baseVal = getPrimaryNumeric(primaryData[baseIdx]);
+          if (baseVal !== null && val !== null) {
+            const diff = val - baseVal;
+            const showPct = Math.abs(baseVal) > 1.0;
+            const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(baseVal)) * 100).toFixed(2) + '%)' : '';
+            deltaPillEl.textContent = formatMoney(diff, sym, true) + pctTxt;
+            deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
+            deltaPillEl.style.display = 'inline-flex';
+          } else {
+            deltaPillEl.style.display = 'none';
+          }
+        } else {
+          deltaPillEl.style.display = 'none';
+        }
+      }
+
+      function getLatestSecondaryValues() {
+        const lastTime = primaryData[primaryData.length - 1].time;
+        return secondaryConfigs.map((sec, idx) => {
+          const mp = secondaryMaps[idx];
+          if (mp.has(lastTime)) return mp.get(lastTime);
+          const arr = sec.data || [];
+          return arr.length ? arr[arr.length - 1].value : null;
+        });
+      }
+
+      function renderDefaultHeader() {
+        const lastPt = primaryData[primaryData.length - 1];
+        updateHeader(lastPt, getLatestSecondaryValues(), TF_LABELS[activeRange] || '', false);
+      }
+
+      renderDefaultHeader();
+
+      let chart = null;
+      let primarySeries = null;
+      let secondarySeriesObjs = [];
+      let initializedRange = false;
+
+      function applyTimeframe(rangeKey) {
+        if (!chart) return;
+        try {
+          if (rangeKey === 'ALL' || primaryData.length < 2) {
+            chart.timeScale().fitContent();
+          } else {
+            const startIdx = getStartIndexForRange(rangeKey);
+            if (startIdx <= 0) {
+              chart.timeScale().fitContent();
+            } else {
+              chart.timeScale().setVisibleRange({
+                from: primaryData[startIdx].time,
+                to: primaryData[primaryData.length - 1].time,
+              });
+            }
+          }
+        } catch (err) {
+          try { chart.timeScale().fitContent(); } catch (e) {}
+        }
+      }
+
+      function setRange(rangeKey) {
+        activeRange = rangeKey;
+        Object.keys(tfButtons).forEach((k) => {
+          tfButtons[k].classList.toggle('active', k === rangeKey);
+        });
+        applyTimeframe(rangeKey);
+        renderDefaultHeader();
+      }
+
+      function initChart(w, h) {
+        if (chart || !window.LightweightCharts) return;
+        const LWC = window.LightweightCharts;
+        const sym = CONFIG.currencySymbol || '$';
+
+        chart = LWC.createChart(canvasWrap, {
+          width: w,
+          height: h,
+          layout: {
+            background: { type: (LWC.ColorType && LWC.ColorType.Solid) || 'solid', color: '#151924' },
+            textColor: '#9AA4B2',
+            fontFamily: "'SF Mono', 'Roboto Mono', ui-monospace, monospace",
+            fontSize: 11,
+            attributionLogo: false,
+          },
+          grid: {
+            vertLines: { visible: false },
+            horzLines: { color: 'rgba(148, 163, 184, 0.08)' },
+          },
+          rightPriceScale: {
+            borderVisible: false,
+            scaleMargins: { top: 0.12, bottom: 0.08 },
+          },
+          timeScale: {
+            borderVisible: false,
+            rightOffset: 4,
+            fixLeftEdge: true,
+            fixRightEdge: true,
+            timeVisible: false,
+          },
+          crosshair: {
+            mode: CONFIG.chartType === 'candlestick'
+              ? ((LWC.CrosshairMode && LWC.CrosshairMode.Normal) ?? 0)
+              : ((LWC.CrosshairMode && LWC.CrosshairMode.Magnet) ?? 1),
+            vertLine: {
+              color: 'rgba(154, 164, 178, 0.42)',
+              width: 1,
+              style: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+              labelBackgroundColor: '#242B3D',
+            },
+            horzLine: {
+              color: 'rgba(154, 164, 178, 0.42)',
+              width: 1,
+              style: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+              labelBackgroundColor: '#242B3D',
+            },
+          },
+          localization: {
+            locale: 'tr-TR',
+            timeFormatter: formatTimeStr,
+            priceFormatter: (price) => formatMoney(price, sym, !!CONFIG.signedValue),
+          },
+          handleScroll: {
+            mouseWheel: false,
+            pressedMouseMove: true,
+            horzTouchDrag: true,
+            vertTouchDrag: false,
+          },
+          handleScale: {
+            mouseWheel: false,
+            pinch: true,
+            axisPressedMouseMove: { time: true, price: false },
+            axisDoubleClickReset: { time: true, price: true },
+          },
+        });
+
+        if (CONFIG.chartType === 'candlestick') {
+          primarySeries = chart.addCandlestickSeries({
+            upColor: '#00E676',
+            downColor: '#FF3B69',
+            borderUpColor: '#00E676',
+            borderDownColor: '#FF3B69',
+            wickUpColor: '#00E676',
+            wickDownColor: '#FF3B69',
+            priceLineVisible: false,
+            lastValueVisible: true,
+          });
+          primarySeries.setData(primaryData);
+        } else {
+          primarySeries = chart.addAreaSeries({
+            lineColor: CONFIG.primaryColor,
+            topColor: CONFIG.topColor,
+            bottomColor: CONFIG.bottomColor,
+            lineWidth: 2.5,
+            lineType: (LWC.LineType && LWC.LineType.Curved) ?? 2,
+            crosshairMarkerVisible: true,
+            crosshairMarkerRadius: 5,
+            crosshairMarkerBorderColor: '#151924',
+            crosshairMarkerBorderWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: true,
+          });
+          primarySeries.setData(primaryData);
+        }
+
+        if (CONFIG.showZeroLine && primarySeries) {
+          primarySeries.createPriceLine({
+            price: 0,
+            color: 'rgba(154, 164, 178, 0.32)',
+            lineWidth: 1,
+            lineStyle: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+            axisLabelVisible: false,
+            title: '',
+          });
+        }
+
+        secondarySeriesObjs = secondaryConfigs.map((sec) => {
+          const lineStyle = sec.line_style === 'dashed'
+            ? ((LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2)
+            : ((LWC.LineStyle && LWC.LineStyle.Solid) ?? 0);
+          const lineType = sec.line_type === 'steps'
+            ? ((LWC.LineType && LWC.LineType.WithSteps) ?? 1)
+            : ((LWC.LineType && LWC.LineType.Curved) ?? 2);
+          const s = chart.addLineSeries({
+            color: sec.color || '#FFAB00',
+            lineWidth: sec.line_width || 2,
+            lineStyle: lineStyle,
+            lineType: lineType,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: true,
+            crosshairMarkerRadius: 4,
+          });
+          s.setData(sec.data || []);
+          return s;
+        });
+
+        if (CONFIG.markers && CONFIG.markers.length && primarySeries) {
+          try {
+            primarySeries.setMarkers(CONFIG.markers);
+          } catch (e) {}
+        }
+
+        chart.subscribeCrosshairMove((param) => {
+          if (!param || !param.time || !param.point || param.point.x < 0 || param.point.y < 0) {
+            renderDefaultHeader();
+            return;
+          }
+          const pData = param.seriesData.get(primarySeries);
+          if (!pData) {
+            renderDefaultHeader();
+            return;
+          }
+          const tKey = timeKey(param.time);
+          const secVals = secondarySeriesObjs.map((sObj, idx) => {
+            const sPt = param.seriesData.get(sObj);
+            if (sPt && sPt.value !== undefined) return sPt.value;
+            return secondaryMaps[idx].has(tKey) ? secondaryMaps[idx].get(tKey) : null;
+          });
+          updateHeader(Object.assign({}, pData, { time: tKey }), secVals, '', true);
+        });
+
+        canvasWrap.addEventListener('dblclick', () => {
+          applyTimeframe(activeRange);
+        });
+
+        initializedRange = true;
+        applyTimeframe(activeRange);
+        requestAnimationFrame(() => applyTimeframe(activeRange));
+      }
+
+      function boot() {
+        const rect = canvasWrap.getBoundingClientRect();
+        const w = Math.floor(rect.width);
+        const h = Math.floor(rect.height);
+        if (w > 20 && h > 20) {
+          initChart(w, h);
+        }
+
+        if (typeof ResizeObserver !== 'undefined') {
+          const ro = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const nw = Math.floor(entry.contentRect.width);
+              const nh = Math.floor(entry.contentRect.height);
+              if (nw > 20 && nh > 20) {
+                if (!chart) {
+                  initChart(nw, nh);
+                } else {
+                  chart.applyOptions({ width: nw, height: nh });
+                  if (!initializedRange) {
+                    initializedRange = true;
+                    applyTimeframe(activeRange);
+                  } else if (activeRange === 'ALL') {
+                    applyTimeframe('ALL');
+                  }
+                }
+              }
+            }
+          });
+          ro.observe(canvasWrap);
+        } else {
+          window.addEventListener('resize', () => {
+            const r2 = canvasWrap.getBoundingClientRect();
+            if (chart && r2.width > 20 && r2.height > 20) {
+              chart.applyOptions({ width: Math.floor(r2.width), height: Math.floor(r2.height) });
+            }
+          });
+        }
+      }
+
+      const CDN_URLS = [
+        'https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js',
+        'https://unpkg.com/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js',
+      ];
+      function loadScript(idx) {
+        if (window.LightweightCharts) {
+          boot();
+          return;
+        }
+        if (idx >= CDN_URLS.length) {
+          showLoadError();
+          return;
+        }
+        const s = document.createElement('script');
+        s.src = CDN_URLS[idx];
+        s.async = true;
+        s.onload = function () {
+          if (window.LightweightCharts) {
+            boot();
+          } else {
+            loadScript(idx + 1);
+          }
+        };
+        s.onerror = function () {
+          loadScript(idx + 1);
+        };
+        document.head.appendChild(s);
+      }
+      loadScript(0);
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+def render_terminal_timeseries_chart(
+    title: str,
+    subtitle: str = "",
+    series_data: list[dict] | None = None,
+    chart_type: str = "area",
+    currency_symbol: str = "$",
+    signed_value: bool = False,
+    primary_name: str = "",
+    primary_color: str | None = None,
+    secondary_series: list[dict] | None = None,
+    markers: list[dict] | None = None,
+    show_timeframes: bool = True,
+    show_zero_line: bool = False,
+    height: int = 440,
+) -> None:
+    """Render an Apple Stocks / Midas style dark institutional TradingView chart card."""
+    cleaned_primary = _clean_series_points(series_data or [], chart_type=chart_type)
+
+    if len(cleaned_primary) < 1:
+        safe_title = html.escape(title or "")
+        safe_sub = html.escape(subtitle or "")
+        empty_html = f"""
+        <div style="
+            height:{max(height - 16, 180)}px;
+            background:#151924;
+            border:1px solid rgba(255,255,255,0.08);
+            border-radius:12px;
+            padding:18px 20px;
+            box-sizing:border-box;
+            display:flex;
+            flex-direction:column;
+            justify-content:space-between;
+            font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sans-serif;
+            box-shadow:0 6px 20px rgba(0,0,0,0.14);
+        ">
+            <div>
+                <div style="color:#9AA4B2;font-size:0.74rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;">{safe_title}</div>
+                <div style="color:#7A8699;font-size:0.76rem;margin-top:3px;">{safe_sub}</div>
+            </div>
+            <div style="color:#848E9C;font-size:0.86rem;text-align:center;margin:auto 0;">Gösterilecek geçerli zaman serisi verisi bulunamadı.</div>
+            <div></div>
+        </div>
+        """
+        st.markdown(empty_html, unsafe_allow_html=True)
+        return
+
+    if primary_color:
+        resolved_color = primary_color
+    elif chart_type == "candlestick":
+        resolved_color = "#00E676" if cleaned_primary[-1]["close"] >= cleaned_primary[0]["open"] else "#FF3B69"
+    elif signed_value:
+        resolved_color = "#00E676" if cleaned_primary[-1]["value"] >= 0 else "#FF3B69"
+    else:
+        resolved_color = "#00E676" if cleaned_primary[-1]["value"] >= cleaned_primary[0]["value"] else "#FF3B69"
+
+    cleaned_secondary = []
+    passive_tags = []
+    for sec in (secondary_series or []):
+        sec_pts = _clean_series_points(sec.get("data", []), chart_type="area")
+        if not sec_pts:
+            continue
+        sec_color = str(sec.get("color", "#FFAB00"))
+        sec_name = str(sec.get("name", ""))
+        cleaned_secondary.append({
+            "name": sec_name,
+            "data": sec_pts,
+            "color": sec_color,
+            "line_style": str(sec.get("line_style", "solid")),
+            "line_type": str(sec.get("line_type", "curved")),
+            "line_width": float(sec.get("line_width", 2.0)),
+            "role": str(sec.get("role", "overlay")),
+        })
+        if not show_timeframes and sec_name:
+            passive_tags.append({"label": sec_name, "color": sec_color})
+
+    cleaned_markers = _clean_markers(markers or [])
+    if not show_timeframes and cleaned_markers:
+        has_buy = any(m["shape"] == "arrowUp" for m in cleaned_markers)
+        has_sell = any(m["shape"] == "arrowDown" for m in cleaned_markers)
+        if has_buy:
+            passive_tags.append({"label": "ALIM", "color": "#00E676"})
+        if has_sell:
+            passive_tags.append({"label": "SATIM", "color": "#FF3B69"})
+
+    payload = {
+        "title": title or "",
+        "subtitle": subtitle or "",
+        "seriesData": cleaned_primary,
+        "chartType": chart_type,
+        "currencySymbol": currency_symbol,
+        "signedValue": bool(signed_value),
+        "primaryName": primary_name or "",
+        "primaryColor": resolved_color,
+        "topColor": _hex_to_rgba(resolved_color, 0.26),
+        "bottomColor": _hex_to_rgba(resolved_color, 0.0),
+        "secondarySeries": cleaned_secondary,
+        "markers": cleaned_markers,
+        "showTimeframes": bool(show_timeframes),
+        "showZeroLine": bool(show_zero_line),
+        "passiveTags": passive_tags,
+    }
+
+    payload_json = json.dumps(payload, allow_nan=False).replace("</", "<\\/")
+    rendered_html = _TS_CHART_HTML_TEMPLATE.replace("__CHART_CONFIG_JSON__", payload_json)
+    components.html(rendered_html, height=height, scrolling=False)
+
+
+def render_chart_card_header(title: str, subtitle: str = "", badge_html: str = "") -> None:
+    """Render a consistent dark institutional terminal card header above Plotly charts."""
+    safe_title = html.escape(title or "")
+    safe_sub = html.escape(subtitle or "")
+    sub_block = f'<div class="chart-card-sub">{safe_sub}</div>' if safe_sub else ""
+    st.markdown(
+        f"""
+        <div class="chart-card-header">
+            <div class="chart-card-titles">
+                <div class="chart-card-title">{safe_title}</div>
+                {sub_block}
+            </div>
+            {badge_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def apply_dark_plotly_theme(
+    fig,
+    height: int = 400,
+    margin: dict | None = None,
+    lock_axes: bool = True,
+):
+    """Apply dark #151924 terminal styling and disable box-zoom/reset trap on Plotly charts."""
+    layout_kwargs = dict(
+        autosize=True,
+        height=height,
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        font=dict(
+            family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif",
+            color="#CBD5E1",
+            size=12,
+        ),
+        hoverlabel=dict(
+            bgcolor="#0D111A",
+            bordercolor="rgba(255, 255, 255, 0.14)",
+            font=dict(
+                color="#F8FAFC",
+                family="SF Mono, Roboto Mono, monospace",
+                size=12,
+            ),
+        ),
+    )
+    if margin is not None:
+        layout_kwargs["margin"] = margin
+    if lock_axes:
+        layout_kwargs["dragmode"] = False
+
+    fig.update_layout(**layout_kwargs)
+
+    axis_updates = dict(
+        tickfont=dict(color="#9AA4B2", size=11),
+        title_font=dict(color="#9AA4B2", size=11),
+        gridcolor="rgba(148, 163, 184, 0.08)",
+    )
+    if lock_axes:
+        axis_updates["fixedrange"] = True
+
+    fig.update_xaxes(**axis_updates)
+    fig.update_yaxes(**axis_updates)
+    return fig

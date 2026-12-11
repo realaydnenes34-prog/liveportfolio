@@ -6,6 +6,11 @@ import plotly.express as px
 import plotly.graph_objects as go
 import numpy as np
 from streamlit_autorefresh import st_autorefresh
+from chart_components import (
+    render_terminal_timeseries_chart,
+    render_chart_card_header,
+    apply_dark_plotly_theme,
+)
 
 # --- SAYFA YAPILANDIRMASI ---
 st.set_page_config(
@@ -26,6 +31,59 @@ st.markdown("""
     /* Plotly Grafiklerinin Yarım Ekran Açılmasını Engelleyen Tam Genişlik Kuralı */
     .js-plotly-plot, .plot-container, .svg-container {
         width: 100% !important;
+    }
+
+    /* Grafik Araç Çubuklarını (Modebar + Streamlit Fullscreen Toolbar) Tamamen Kaldır */
+    [data-testid="stPlotlyChart"] .modebar,
+    [data-testid="stPlotlyChart"] .modebar-container,
+    [data-testid="stElementContainer"]:has([data-testid="stPlotlyChart"]) [data-testid="stElementToolbar"],
+    [data-testid="stElementContainer"]:has([data-testid="stPlotlyChart"]) [data-testid="StyledFullScreenButton"],
+    [class*="st-key-chart_card_"] [data-testid="stElementToolbar"],
+    [class*="st-key-chart_card_"] [data-testid="StyledFullScreenButton"] {
+        display: none !important;
+    }
+
+    /* Kurumsal Koyu Terminal Grafik Kartları */
+    [class*="st-key-chart_card_"] {
+        background: #151924;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 12px;
+        padding: 18px 20px 12px 20px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+        margin-bottom: 14px;
+    }
+    .chart-card-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 8px;
+    }
+    .chart-card-titles {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        min-width: 0;
+    }
+    .chart-card-title {
+        color: #9AA4B2;
+        font-size: 0.74rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        line-height: 1.25;
+    }
+    .chart-card-sub {
+        color: #7A8699;
+        font-size: 0.76rem;
+        font-weight: 500;
+        line-height: 1.3;
+    }
+    iframe[title="streamlit_components_v1.html"],
+    [data-testid="stCustomComponentV1"] iframe,
+    [data-testid="stHtml"] iframe {
+        border: none !important;
+        display: block;
     }
 
     /* Üst Piyasa Bandı (Ticker Tape) */
@@ -141,6 +199,10 @@ st.markdown("""
             padding-top: 3.2rem;
             padding-left: 0.8rem !important;
             padding-right: 0.8rem !important;
+        }
+
+        [class*="st-key-chart_card_"] {
+            padding: 14px 12px 10px 12px;
         }
 
         /* Streamlit sütunlarını dar ekranda alt alta diz */
@@ -261,10 +323,10 @@ US_STOCK_TICKERS = {'GRID'}
 US_DEFAULT_FEE = 1.50
 
 PLOTLY_CONFIG = {
-    'displayModeBar': 'hover',
+    'displayModeBar': False,
     'displaylogo': False,
     'responsive': True,
-    'modeBarButtonsToRemove': ['select2d', 'lasso2d', 'autoScale2d', 'toImage']
+    'scrollZoom': False
 }
 
 # --- HAM İŞLEM VERİLERİ (OTOMATİK MUHASEBE MOTORU GİRDİSİ) ---
@@ -910,6 +972,13 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
 
     return df_history
 
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_ta_history(ticker, period):
+    hist = yf.Ticker(ticker).history(period=period)
+    if hist is None or hist.empty:
+        raise ValueError(f"Empty history for {ticker} ({period})")
+    return hist
+
 def fmt_currency(val, sym):
     if abs(val) < 1e-4:
         return f"{sym}0.00"
@@ -922,52 +991,6 @@ def badge_class(val):
     elif val < -1e-4:
         return "neg-badge"
     return "neu-badge"
-
-# Tam Ekran ve Sabit X-Tarzı Grafik Düzeni
-def apply_x_smooth_layout(fig, y_title="", show_range_buttons=True, height=420):
-    range_selector = dict(
-        bgcolor='rgba(21, 25, 36, 0.9)',
-        activecolor='#2962FF',
-        font=dict(color='#FFFFFF', size=11),
-        bordercolor='rgba(132, 142, 156, 0.25)',
-        borderwidth=1,
-        buttons=list([
-            dict(count=1, label="1A", step="month", stepmode="backward"),
-            dict(count=3, label="3A", step="month", stepmode="backward"),
-            dict(count=6, label="6A", step="month", stepmode="backward"),
-            dict(count=1, label="YTD", step="year", stepmode="todate"),
-            dict(step="all", label="TÜMÜ")
-        ])
-    ) if show_range_buttons else None
-
-    fig.update_layout(
-        autosize=True,
-        height=height,
-        hovermode="x unified",
-        xaxis=dict(
-            showgrid=False,
-            automargin=True,
-            showspikes=True, spikemode='across', spikesnap='cursor',
-            spikecolor='rgba(132, 142, 156, 0.45)', spikethickness=1, spikedash='solid',
-            rangeselector=range_selector
-        ),
-        yaxis=dict(
-            title=y_title,
-            side='right',
-            automargin=True,
-            showgrid=True,
-            gridcolor='rgba(132, 142, 156, 0.12)',
-            zeroline=False,
-            showspikes=True, spikemode='across', spikesnap='cursor',
-            spikecolor='rgba(132, 142, 156, 0.45)', spikethickness=1, spikedash='solid'
-        ),
-        # Lejant grafiğin altında: üstteki zaman aralığı butonlarıyla mobilde çakışmaz
-        legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="center", x=0.5),
-        margin=dict(l=10, r=10, t=45, b=10),
-        plot_bgcolor='rgba(0,0,0,0)',
-        paper_bgcolor='rgba(0,0,0,0)'
-    )
-    return fig
 
 # --- ANA VERİ ÇAĞRISI VE BAŞLIK ---
 results, errors, usd_try_rate, market_pulse = fetch_portfolio_data(portfolio_transactions)
@@ -1136,98 +1159,108 @@ if results:
 
         st.markdown("---")
         col_pie, col_bar = st.columns([1, 1.45])
-        
+
         with col_pie:
-            st.markdown("#### Aktif Varlık Dağılımı")
             df_pie = df[df['Current Value'] > 0]
-            if not df_pie.empty:
-                fig_pie = px.pie(
-                    df_pie, 
-                    values='Current Value', 
-                    names='Asset',
-                    hole=0.58,
-                    color_discrete_sequence=['#2962FF', '#00E676', '#FFAB00', '#00B0FF', '#AA00FF']
+            with st.container(key="chart_card_pie"):
+                render_chart_card_header(
+                    "AKTİF VARLIK DAĞILIMI",
+                    f"Toplam {len(df_pie)} aktif pozisyon • Güncel piyasa ağırlığı" if not df_pie.empty else "Güncel piyasa ağırlığı",
                 )
-                fig_pie.update_traces(
-                    textposition='inside', 
-                    textinfo='percent',
-                    insidetextorientation='horizontal',
-                    hovertemplate=f"<b>%{{label}}</b><br>Büyüklük: {curr_symbol}%{{value:,.2f}}<br>Pay: %{{percent}}"
-                )
-                fig_pie.update_layout(
-                    autosize=True,
-                    height=520,
-                    showlegend=True,
-                    uniformtext=dict(minsize=10, mode='hide'),
-                    legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5),
-                    margin=dict(t=20, b=40, l=10, r=10),
-                    plot_bgcolor='rgba(0,0,0,0)',
-                    paper_bgcolor='rgba(0,0,0,0)'
-                )
-                st.plotly_chart(fig_pie, use_container_width=True, config=PLOTLY_CONFIG)
-            else:
-                st.info("Açık pozisyon bulunmuyor.")
+                if not df_pie.empty:
+                    total_pie_val = df_pie['Current Value'].sum()
+                    fig_pie = px.pie(
+                        df_pie,
+                        values='Current Value',
+                        names='Asset',
+                        hole=0.62,
+                        color_discrete_sequence=['#2962FF', '#00E676', '#FFAB00', '#00B0FF', '#AA00FF']
+                    )
+                    fig_pie.update_traces(
+                        textposition='inside',
+                        textinfo='percent',
+                        insidetextorientation='horizontal',
+                        marker=dict(line=dict(color='#151924', width=2.5)),
+                        hovertemplate=f"<b>%{{label}}</b><br>Büyüklük: {curr_symbol}%{{value:,.2f}}<br>Pay: %{{percent}}<extra></extra>"
+                    )
+                    fig_pie.update_layout(
+                        showlegend=True,
+                        uniformtext=dict(minsize=10, mode='hide'),
+                        legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5, font=dict(color='#CBD5E1', size=11)),
+                        annotations=[dict(
+                            text=f"<b>{curr_symbol}{total_pie_val:,.2f}</b><br><span style='font-size:10px;color:#9AA4B2'>TOPLAM DEĞER</span>",
+                            x=0.5, y=0.5,
+                            font=dict(size=15, color='#FFFFFF', family='SF Mono, Roboto Mono, monospace'),
+                            showarrow=False
+                        )]
+                    )
+                    apply_dark_plotly_theme(fig_pie, height=450, margin=dict(t=15, b=40, l=10, r=10), lock_axes=False)
+                    st.plotly_chart(fig_pie, use_container_width=True, config=PLOTLY_CONFIG)
+                else:
+                    st.info("Açık pozisyon bulunmuyor.")
 
         with col_bar:
-            st.markdown("#### Varlık Bazlı Net Kazanç Katkısı")
-            df_bar = df.sort_values('Total Net Return', ascending=True).copy()
-            bar_colors = ['#00C853' if v >= 0 else '#FF1744' for v in df_bar['Total Net Return']]
-            
-            max_v = max(df_bar['Total Net Return'].max(), 10.0)
-            min_v = min(df_bar['Total Net Return'].min(), -10.0)
-            
-            bar_texts = [
-                f"  {fmt_currency(v, curr_symbol)} ({r:+.1f}%)" if abs(r) > 0.01 else f"  {fmt_currency(v, curr_symbol)}"
-                for v, r in zip(df_bar['Total Net Return'], df_bar['Total ROI (%)'])
-            ]
-            
-            # Eksende kısa kod (örn. "GRID"), hover'da tam isim: dar ekranda etiketler grafiği ezmez
-            df_bar['Short'] = df_bar['Asset'].astype(str).str.split(' • ').str[0]
+            with st.container(key="chart_card_bar"):
+                render_chart_card_header(
+                    "VARLIK BAZLI NET KAZANÇ KATKISI",
+                    f"Tüm zamanlar kümülatif net getiri ({curr_symbol})",
+                )
+                df_bar = df.sort_values('Total Net Return', ascending=True).copy()
+                bar_colors = ['#00E676' if v >= 0 else '#FF3B69' for v in df_bar['Total Net Return']]
 
-            fig_bar = go.Figure(go.Bar(
-                x=df_bar['Total Net Return'],
-                y=df_bar['Short'],
-                orientation='h',
-                marker_color=bar_colors,
-                customdata=df_bar['Asset'],
-                hovertemplate=f"<b>%{{customdata}}</b><br>Net Kâr: {curr_symbol}%{{x:,.2f}}<extra></extra>"
-            ))
-            
-            fig_bar.add_trace(go.Scatter(
-                x=[max(v, 0.0) for v in df_bar['Total Net Return']],
-                y=df_bar['Short'],
-                mode='text',
-                text=bar_texts,
-                textposition='middle right',
-                textfont=dict(
-                    size=11,
-                    family="SF Mono, Roboto Mono, monospace",
-                    color=['#FF1744' if v < 0 else '#848E9C' for v in df_bar['Total Net Return']]
-                ),
-                hoverinfo='skip',
-                cliponaxis=False
-            ))
-            
-            fig_bar.update_layout(
-                autosize=True,
-                height=520,
-                showlegend=False,
-                bargap=0.26,
-                xaxis_title=f"Toplam Net Kâr ({curr_symbol})",
-                yaxis_title="",
-                margin=dict(t=10, b=20, l=10, r=90),
-                plot_bgcolor='rgba(0,0,0,0)',
-                paper_bgcolor='rgba(0,0,0,0)',
-                xaxis=dict(
-                    range=[min_v * 3.5, max_v * 1.32],
-                    gridcolor='rgba(132, 142, 156, 0.15)',
-                    zeroline=True,
-                    zerolinecolor='rgba(132, 142, 156, 0.4)',
-                    zerolinewidth=1.5
-                ),
-                yaxis=dict(automargin=True)
-            )
-            st.plotly_chart(fig_bar, use_container_width=True, config=PLOTLY_CONFIG)
+                max_v = max(df_bar['Total Net Return'].max(), 10.0)
+                min_v = min(df_bar['Total Net Return'].min(), -10.0)
+
+                bar_texts = [
+                    f"  {fmt_currency(v, curr_symbol)} ({r:+.1f}%)" if abs(r) > 0.01 else f"  {fmt_currency(v, curr_symbol)}"
+                    for v, r in zip(df_bar['Total Net Return'], df_bar['Total ROI (%)'])
+                ]
+
+                # Eksende kısa kod (örn. "GRID"), hover'da tam isim: dar ekranda etiketler grafiği ezmez
+                df_bar['Short'] = df_bar['Asset'].astype(str).str.split(' • ').str[0]
+
+                fig_bar = go.Figure(go.Bar(
+                    x=df_bar['Total Net Return'],
+                    y=df_bar['Short'],
+                    orientation='h',
+                    marker_color=bar_colors,
+                    customdata=df_bar['Asset'],
+                    hovertemplate=f"<b>%{{customdata}}</b><br>Net Kâr: {curr_symbol}%{{x:,.2f}}<extra></extra>"
+                ))
+
+                fig_bar.add_trace(go.Scatter(
+                    x=[max(v, 0.0) for v in df_bar['Total Net Return']],
+                    y=df_bar['Short'],
+                    mode='text',
+                    text=bar_texts,
+                    textposition='middle right',
+                    textfont=dict(
+                        size=11,
+                        family="SF Mono, Roboto Mono, monospace",
+                        color=[
+                            '#00E676' if v > 1e-4 else ('#FF3B69' if v < -1e-4 else '#CBD5E1')
+                            for v in df_bar['Total Net Return']
+                        ]
+                    ),
+                    hoverinfo='skip',
+                    cliponaxis=False
+                ))
+
+                fig_bar.update_layout(
+                    showlegend=False,
+                    bargap=0.26,
+                    xaxis_title=f"Toplam Net Kâr ({curr_symbol})",
+                    yaxis_title="",
+                    xaxis=dict(
+                        range=[min_v * 3.5, max_v * 1.32],
+                        zeroline=True,
+                        zerolinecolor='rgba(148, 163, 184, 0.35)',
+                        zerolinewidth=1.5
+                    ),
+                    yaxis=dict(automargin=True)
+                )
+                apply_dark_plotly_theme(fig_bar, height=450, margin=dict(t=10, b=20, l=10, r=90), lock_axes=True)
+                st.plotly_chart(fig_bar, use_container_width=True, config=PLOTLY_CONFIG)
 
     # ================= SEKME 2: X-TARZI PÜRÜZSÜZ GRAFİKLER VE AYLIK ISI HARİTASI =================
     with tab2:
@@ -1241,52 +1274,59 @@ if results:
         df_history = fetch_historical_chart_data(portfolio_transactions, selected_b_ticker)
 
         if not df_history.empty:
-            st.caption("Grafiklerin sol üst köşesindeki 1A, 3A, 6A, YTD, TÜMÜ butonlarına tıklayarak zaman aralığını değiştirebilir, çift tıklayarak sıfırlayabilirsiniz.")
-
             # 1. GRAFİK: Kümülatif Net Kâr Evrimi
-            st.markdown("#### Kümülatif Net Kâr Şeması (Realize Kârlar + Açık Kâr + Temettü & Nema)")
-            fig_profit = go.Figure()
-            fig_profit.add_trace(go.Scatter(
-                x=df_history.index,
-                y=df_history['Total_Net_Profit'] * fx_multiplier,
-                mode='lines',
-                name=f'Kümülatif Net Kâr ({curr_symbol})',
-                line=dict(color='#00C853', width=2.8, shape='spline', smoothing=0.6),
-                fill='tozeroy',
-                fillcolor='rgba(0, 200, 83, 0.12)',
-                hovertemplate=f"<b>%{{x|%d %b %Y}}</b><br>Net Kâr: {curr_symbol}%{{y:,.2f}}<extra></extra>"
-            ))
-            fig_profit = apply_x_smooth_layout(fig_profit, y_title=f"Net Kâr ({curr_symbol})", height=420)
-            st.plotly_chart(fig_profit, use_container_width=True, config=PLOTLY_CONFIG)
+            profit_series = (df_history['Total_Net_Profit'] * fx_multiplier).dropna()
+            profit_points = [
+                {'time': dt.strftime('%Y-%m-%d'), 'value': float(val)}
+                for dt, val in profit_series.items()
+            ]
+            render_terminal_timeseries_chart(
+                title="KÜMÜLATİF NET KÂR ŞEMASI",
+                subtitle="Realize Kârlar + Açık Kâr + Temettü & Nema",
+                series_data=profit_points,
+                chart_type="area",
+                currency_symbol=curr_symbol,
+                signed_value=True,
+                primary_name="Kümülatif Net Kâr",
+                show_timeframes=True,
+                show_zero_line=True,
+                height=445,
+            )
 
             # 2. GRAFİK: Aktif Portföy Büyüklüğü ve Maliyet
-            st.markdown("---")
-            st.markdown("#### Aktif Portföy Değeri ve Yatırılan Ana Para")
-            fig_value = go.Figure()
-            fig_value.add_trace(go.Scatter(
-                x=df_history.index,
-                y=df_history['Active_Value'] * fx_multiplier,
-                mode='lines',
-                name=f'Portföy Değeri ({curr_symbol})',
-                line=dict(color='#2962FF', width=2.8, shape='spline', smoothing=0.6),
-                fill='tozeroy',
-                fillcolor='rgba(41, 98, 255, 0.12)'
-            ))
-            fig_value.add_trace(go.Scatter(
-                x=df_history.index,
-                y=df_history['Active_Cost'] * fx_multiplier,
-                mode='lines',
-                name=f'Yatırılan Maliyet ({curr_symbol})',
-                line=dict(color='#FFAB00', width=2.0, dash='dash', shape='hv')
-            ))
-            fig_value = apply_x_smooth_layout(fig_value, y_title=f"Büyüklük ({curr_symbol})", height=420)
-            st.plotly_chart(fig_value, use_container_width=True, config=PLOTLY_CONFIG)
+            val_series = (df_history['Active_Value'] * fx_multiplier).dropna()
+            cost_series = (df_history['Active_Cost'] * fx_multiplier).dropna()
+            val_points = [
+                {'time': dt.strftime('%Y-%m-%d'), 'value': float(val)}
+                for dt, val in val_series.items()
+            ]
+            cost_points = [
+                {'time': dt.strftime('%Y-%m-%d'), 'value': float(val)}
+                for dt, val in cost_series.items()
+            ]
+            render_terminal_timeseries_chart(
+                title="AKTİF PORTFÖY DEĞERİ VE YATIRILAN ANA PARA",
+                subtitle="Güncel Piyasa Büyüklüğü vs. Yatırılan Maliyet Bazı",
+                series_data=val_points,
+                chart_type="area",
+                currency_symbol=curr_symbol,
+                signed_value=False,
+                primary_name="Portföy Değeri",
+                primary_color="#2962FF",
+                secondary_series=[{
+                    'name': 'Yatırılan Maliyet',
+                    'data': cost_points,
+                    'color': '#FFAB00',
+                    'line_style': 'dashed',
+                    'line_type': 'steps',
+                    'line_width': 2.0,
+                    'role': 'cost',
+                }],
+                show_timeframes=True,
+                height=460,
+            )
 
             # 3. AYLIK KÂR / ZARAR ISI HARİTASI (MONTHLY RETURNS HEATMAP)
-            st.markdown("---")
-            st.markdown(f"#### Aylık Net Kazanç Isı Haritası ({curr_symbol})")
-            st.caption("Her hücre, ilgili ay içinde portföyünüzün ürettiği net kâr/zarar değişimini gösterir.")
-
             monthly_cum = (df_history['Total_Net_Profit'] * fx_multiplier).resample('ME').last()
             monthly_delta = monthly_cum.diff()
             monthly_delta.iloc[0] = monthly_cum.iloc[0]
@@ -1307,13 +1347,13 @@ if results:
 
             z_vals = pivot_hm.values
             text_vals = np.where(
-                np.isnan(z_vals), 
-                "", 
+                np.isnan(z_vals),
+                "",
                 np.vectorize(lambda v: f"{fmt_currency(v, curr_symbol)}")(np.nan_to_num(z_vals))
             )
             # Hücre içi kısa (yuvarlanmış) etiket: dar hücrelerde metinler birbirine girmez; tam değer hover'da
             def _short_cell(v):
-                if abs(v) < 0.005:
+                if abs(v) < 0.05:
                     return f"{curr_symbol}0"
                 sign = "-" if v < 0 else "+"
                 return f"{sign}{curr_symbol}{abs(v):,.0f}" if abs(v) >= 10 else f"{sign}{curr_symbol}{abs(v):.1f}"
@@ -1347,16 +1387,17 @@ if results:
                 hovertemplate=f"<b>Yıl: %{{y}} | Ay: %{{x}}</b><br>Aylık Net Değişim: %{{customdata}}<extra></extra>"
             ))
             fig_hm.update_layout(
-                autosize=True,
-                height=250,
-                margin=dict(l=10, r=10, t=10, b=10),
-                plot_bgcolor='rgba(0,0,0,0)',
-                paper_bgcolor='rgba(0,0,0,0)',
-                xaxis=dict(side='top', showgrid=False, automargin=True),
-                yaxis=dict(showgrid=False, autorange='reversed', automargin=True)
+                xaxis=dict(side='top', showgrid=False, automargin=True, fixedrange=True),
+                yaxis=dict(type='category', showgrid=False, autorange='reversed', automargin=True, fixedrange=True)
             )
-            with st.container(key="heatmap_scroll"):
-                st.plotly_chart(fig_hm, use_container_width=True, config=PLOTLY_CONFIG)
+            apply_dark_plotly_theme(fig_hm, height=250, margin=dict(l=10, r=10, t=10, b=10), lock_axes=True)
+            with st.container(key="chart_card_heatmap"):
+                render_chart_card_header(
+                    f"AYLIK NET KAZANÇ ISI HARİTASI ({curr_symbol})",
+                    "Her hücre ilgili ay içinde portföyün ürettiği net kâr/zarar değişimini gösterir",
+                )
+                with st.container(key="heatmap_scroll"):
+                    st.plotly_chart(fig_hm, use_container_width=True, config=PLOTLY_CONFIG)
 
     # ================= SEKME 3: VERGİ (STOPAJ), KOMİSYON & PASİF GELİR ANALİZ PANELİ =================
     with tab3:
@@ -1432,62 +1473,77 @@ if results:
         col_tax1, col_tax2 = st.columns([1, 1.2])
 
         with col_tax1:
-            st.markdown("#### Kesinti ve Vergi Kırılımı")
-            if not df_fees.empty:
-                df_fee_grp = df_fees.groupby('Kesinti Türü', as_index=False)['Tutar_USD'].sum()
-                df_fee_grp['Tutar_Display'] = df_fee_grp['Tutar_USD'] * fx_multiplier
-                fig_tax = px.pie(
-                    df_fee_grp,
-                    values='Tutar_Display',
-                    names='Kesinti Türü',
-                    hole=0.58,
-                    color_discrete_sequence=['#FF3B69', '#FFAB00', '#AA00FF', '#00B0FF']
+            with st.container(key="chart_card_tax"):
+                render_chart_card_header(
+                    "KESİNTİ VE VERGİ KIRILIMI",
+                    "Stopaj vergisi ve borsa komisyonlarının dağılımı",
                 )
-                fig_tax.update_traces(
-                    textposition='inside',
-                    textinfo='percent',
-                    insidetextorientation='horizontal',
-                    hovertemplate=f"<b>%{{label}}</b><br>Tutar: {curr_symbol}%{{value:,.2f}}<br>Oran: %{{percent}}"
-                )
-                fig_tax.update_layout(
-                    autosize=True,
-                    height=380,
-                    showlegend=True,
-                    uniformtext=dict(minsize=10, mode='hide'),
-                    legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5),
-                    margin=dict(t=15, b=35, l=10, r=10),
-                    plot_bgcolor='rgba(0,0,0,0)',
-                    paper_bgcolor='rgba(0,0,0,0)'
-                )
-                st.plotly_chart(fig_tax, use_container_width=True, config=PLOTLY_CONFIG)
+                if not df_fees.empty:
+                    df_fee_grp = df_fees.groupby('Kesinti Türü', as_index=False)['Tutar_USD'].sum()
+                    df_fee_grp['Tutar_Display'] = df_fee_grp['Tutar_USD'] * fx_multiplier
+                    fig_tax = px.pie(
+                        df_fee_grp,
+                        values='Tutar_Display',
+                        names='Kesinti Türü',
+                        hole=0.62,
+                        color_discrete_sequence=['#FF3B69', '#FFAB00', '#AA00FF', '#00B0FF']
+                    )
+                    fig_tax.update_traces(
+                        textposition='inside',
+                        textinfo='percent',
+                        insidetextorientation='horizontal',
+                        marker=dict(line=dict(color='#151924', width=2.5)),
+                        hovertemplate=f"<b>%{{label}}</b><br>Tutar: {curr_symbol}%{{value:,.2f}}<br>Oran: %{{percent}}<extra></extra>"
+                    )
+                    fig_tax.update_layout(
+                        showlegend=True,
+                        uniformtext=dict(minsize=10, mode='hide'),
+                        legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="center", x=0.5, font=dict(color='#CBD5E1', size=11)),
+                        annotations=[dict(
+                            text=f"<b>-{curr_symbol}{total_fees_val:,.2f}</b><br><span style='font-size:10px;color:#9AA4B2'>KESİNTİ</span>",
+                            x=0.5, y=0.5,
+                            font=dict(size=15, color='#FFFFFF', family='SF Mono, Roboto Mono, monospace'),
+                            showarrow=False
+                        )]
+                    )
+                    apply_dark_plotly_theme(fig_tax, height=360, margin=dict(t=10, b=35, l=10, r=10), lock_axes=False)
+                    st.plotly_chart(fig_tax, use_container_width=True, config=PLOTLY_CONFIG)
+                else:
+                    st.info("Kesinti veya vergi kaydı bulunmuyor.")
 
         with col_tax2:
-            st.markdown("#### Aylık Pasif Gelir Akışı (Temettü, DRIP & Nema)")
-            if not df_passive.empty:
-                df_passive['Tutar_Display'] = df_passive['Tutar_USD'] * fx_multiplier
-                fig_pas = px.bar(
-                    df_passive,
-                    x='Ay',
-                    y='Tutar_Display',
-                    color='Gelir Tipi',
-                    barmode='stack',
-                    text_auto='.2f',
-                    color_discrete_map={
-                        'DRIP (Hisseye Dönüşen)': '#00C853',
-                        'Nakit Temettü / Nema': '#2962FF'
-                    }
+            with st.container(key="chart_card_passive"):
+                render_chart_card_header(
+                    "AYLIK PASİF GELİR AKIŞI",
+                    "Temettü, DRIP & Nema tahsilatları",
                 )
-                fig_pas.update_layout(
-                    autosize=True,
-                    height=380,
-                    xaxis_title="Dönem",
-                    yaxis_title=f"Pasif Gelir ({curr_symbol})",
-                    legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5, title_text=""),
-                    margin=dict(t=30, b=10, l=10, r=10),
-                    plot_bgcolor='rgba(0,0,0,0)',
-                    paper_bgcolor='rgba(0,0,0,0)'
-                )
-                st.plotly_chart(fig_pas, use_container_width=True, config=PLOTLY_CONFIG)
+                if not df_passive.empty:
+                    df_passive['Tutar_Display'] = df_passive['Tutar_USD'] * fx_multiplier
+                    fig_pas = px.bar(
+                        df_passive,
+                        x='Ay',
+                        y='Tutar_Display',
+                        color='Gelir Tipi',
+                        barmode='stack',
+                        text_auto='.2f',
+                        color_discrete_map={
+                            'DRIP (Hisseye Dönüşen)': '#00E676',
+                            'Nakit Temettü / Nema': '#2962FF'
+                        }
+                    )
+                    fig_pas.update_traces(
+                        textfont=dict(color='#F8FAFC', size=11, family='SF Mono, Roboto Mono, monospace'),
+                        marker_line_width=0
+                    )
+                    fig_pas.update_layout(
+                        xaxis_title="Dönem",
+                        yaxis_title=f"Pasif Gelir ({curr_symbol})",
+                        legend=dict(orientation="h", yanchor="top", y=-0.25, xanchor="center", x=0.5, title_text="", font=dict(color='#CBD5E1', size=11))
+                    )
+                    apply_dark_plotly_theme(fig_pas, height=360, margin=dict(t=15, b=10, l=10, r=10), lock_axes=True)
+                    st.plotly_chart(fig_pas, use_container_width=True, config=PLOTLY_CONFIG)
+                else:
+                    st.info("Pasif gelir kaydı bulunmuyor.")
 
         st.markdown("---")
         st.markdown("#### Kesilen Tüm Vergi (Stopaj) ve Komisyonların Detaylı Listesi")
@@ -1522,87 +1578,129 @@ if results:
             show_sma = st.multiselect("Teknik Katmanlar", options=["SMA 20", "SMA 50", "İşlem Noktalarım"], default=["SMA 20", "İşlem Noktalarım"])
 
         try:
-            ta_df = yf.Ticker(selected_ta_ticker).history(period=ta_period)
+            try:
+                ta_df = fetch_ta_history(selected_ta_ticker, ta_period)
+            except ValueError:
+                ta_df = pd.DataFrame()
             if not ta_df.empty:
-                ta_df.index = pd.to_datetime(ta_df.index).tz_localize(None)
+                ta_df = ta_df.copy()
+                ta_df.index = pd.to_datetime(ta_df.index).tz_localize(None).normalize()
+                ta_df = ta_df[~ta_df.index.duplicated(keep='last')].sort_index()
+
                 if selected_ta_ticker == 'GC=F':
                     for col in ['Open', 'High', 'Low', 'Close']:
                         ta_df[col] = ta_df[col] / 31.1035
                     unit_label = "USD / Gram"
+                    ta_curr_symbol = "$"
                 elif selected_ta_ticker.endswith('.IS'):
                     unit_label = "TRY (₺)"
+                    ta_curr_symbol = "₺"
                 else:
                     unit_label = "USD ($)"
+                    ta_curr_symbol = "$"
 
                 ta_df['SMA20'] = ta_df['Close'].rolling(window=20).mean()
                 ta_df['SMA50'] = ta_df['Close'].rolling(window=50).mean()
 
-                fig_ta = go.Figure()
-                if "Mum" in ta_chart_type:
-                    fig_ta.add_trace(go.Candlestick(
-                        x=ta_df.index,
-                        open=ta_df['Open'],
-                        high=ta_df['High'],
-                        low=ta_df['Low'],
-                        close=ta_df['Close'],
-                        name=selected_ta_ticker,
-                        increasing_line_color='#00C853',
-                        decreasing_line_color='#FF1744'
-                    ))
+                is_candle = "Mum" in ta_chart_type
+                if is_candle:
+                    ohlc_clean = ta_df.dropna(subset=['Open', 'High', 'Low', 'Close'])
+                    ta_series_data = [
+                        {
+                            'time': dt.strftime('%Y-%m-%d'),
+                            'open': float(row['Open']),
+                            'high': float(row['High']),
+                            'low': float(row['Low']),
+                            'close': float(row['Close']),
+                        }
+                        for dt, row in ohlc_clean.iterrows()
+                    ]
                 else:
-                    is_up = ta_df['Close'].iloc[-1] >= ta_df['Close'].iloc[0]
-                    s_color = '#00C853' if is_up else '#FF1744'
-                    s_fill = 'rgba(0, 200, 83, 0.12)' if is_up else 'rgba(255, 23, 68, 0.12)'
-                    fig_ta.add_trace(go.Scatter(
-                        x=ta_df.index,
-                        y=ta_df['Close'],
-                        mode='lines',
-                        name=selected_ta_ticker,
-                        line=dict(color=s_color, width=2.8, shape='spline', smoothing=0.6),
-                        fill='tozeroy',
-                        fillcolor=s_fill
-                    ))
+                    close_clean = ta_df['Close'].dropna()
+                    ta_series_data = [
+                        {'time': dt.strftime('%Y-%m-%d'), 'value': float(val)}
+                        for dt, val in close_clean.items()
+                    ]
 
+                ta_overlays = []
                 if "SMA 20" in show_sma:
-                    fig_ta.add_trace(go.Scatter(
-                        x=ta_df.index, y=ta_df['SMA20'], mode='lines', 
-                        name='SMA 20', line=dict(color='#FFAB00', width=1.6, shape='spline')
-                    ))
+                    sma20_clean = ta_df['SMA20'].dropna()
+                    if not sma20_clean.empty:
+                        ta_overlays.append({
+                            'name': 'SMA 20',
+                            'data': [
+                                {'time': dt.strftime('%Y-%m-%d'), 'value': float(val)}
+                                for dt, val in sma20_clean.items()
+                            ],
+                            'color': '#FFAB00',
+                            'line_style': 'solid',
+                            'line_type': 'curved',
+                            'line_width': 1.6,
+                            'role': 'overlay',
+                        })
                 if "SMA 50" in show_sma:
-                    fig_ta.add_trace(go.Scatter(
-                        x=ta_df.index, y=ta_df['SMA50'], mode='lines', 
-                        name='SMA 50', line=dict(color='#00B0FF', width=1.6, shape='spline')
-                    ))
+                    sma50_clean = ta_df['SMA50'].dropna()
+                    if not sma50_clean.empty:
+                        ta_overlays.append({
+                            'name': 'SMA 50',
+                            'data': [
+                                {'time': dt.strftime('%Y-%m-%d'), 'value': float(val)}
+                                for dt, val in sma50_clean.items()
+                            ],
+                            'color': '#00B0FF',
+                            'line_style': 'solid',
+                            'line_type': 'curved',
+                            'line_width': 1.6,
+                            'role': 'overlay',
+                        })
 
-                if "İşlem Noktalarım" in show_sma and selected_ta_ticker in portfolio_transactions:
-                    buy_dates, buy_prices = [], []
-                    sell_dates, sell_prices = [], []
+                ta_markers = []
+                if "İşlem Noktalarım" in show_sma and selected_ta_ticker in portfolio_transactions and not ta_df.empty:
+                    marker_buckets = {}
                     for tx in portfolio_transactions[selected_ta_ticker]:
-                        tx_dt = pd.to_datetime(tx['Date']).tz_localize(None)
+                        tx_dt = pd.to_datetime(tx['Date']).tz_localize(None).normalize()
                         if tx_dt >= ta_df.index.min():
                             closest_idx = ta_df.index.get_indexer([tx_dt], method='nearest')[0]
-                            px_val = ta_df['Close'].iloc[closest_idx]
-                            if tx.get('Quantity', 0) > 0:
-                                buy_dates.append(ta_df.index[closest_idx])
-                                buy_prices.append(px_val)
-                            elif tx.get('Quantity', 0) < 0:
-                                sell_dates.append(ta_df.index[closest_idx])
-                                sell_prices.append(px_val)
+                            snap_str = ta_df.index[closest_idx].strftime('%Y-%m-%d')
+                            qty_val = tx.get('Quantity', 0)
+                            if qty_val > 0:
+                                key = (snap_str, 'BUY')
+                                marker_buckets[key] = marker_buckets.get(key, 0) + 1
+                            elif qty_val < 0:
+                                key = (snap_str, 'SELL')
+                                marker_buckets[key] = marker_buckets.get(key, 0) + 1
 
-                    if buy_dates:
-                        fig_ta.add_trace(go.Scatter(
-                            x=buy_dates, y=buy_prices, mode='markers', name='ALIM (BUY/DRIP)',
-                            marker=dict(symbol='triangle-up', size=13, color='#00C853', line=dict(width=1, color='#000000'))
-                        ))
-                    if sell_dates:
-                        fig_ta.add_trace(go.Scatter(
-                            x=sell_dates, y=sell_prices, mode='markers', name='SATIM (SELL)',
-                            marker=dict(symbol='triangle-down', size=13, color='#FF1744', line=dict(width=1, color='#000000'))
-                        ))
+                    for (snap_str, side), count in sorted(marker_buckets.items()):
+                        if side == 'BUY':
+                            ta_markers.append({
+                                'time': snap_str,
+                                'position': 'belowBar',
+                                'color': '#00E676',
+                                'shape': 'arrowUp',
+                                'text': f"{count}× ALIM" if count > 1 else "ALIM",
+                            })
+                        else:
+                            ta_markers.append({
+                                'time': snap_str,
+                                'position': 'aboveBar',
+                                'color': '#FF3B69',
+                                'shape': 'arrowDown',
+                                'text': f"{count}× SATIM" if count > 1 else "SATIM",
+                            })
 
-                fig_ta.update_layout(xaxis_rangeslider_visible=False)
-                fig_ta = apply_x_smooth_layout(fig_ta, y_title=f"Fiyat ({unit_label})", show_range_buttons=False, height=500)
-                st.plotly_chart(fig_ta, use_container_width=True, config=PLOTLY_CONFIG)
+                render_terminal_timeseries_chart(
+                    title=ASSET_NAMES.get(selected_ta_ticker, selected_ta_ticker),
+                    subtitle=f"{unit_label} • Periyot: {ta_period.upper()}",
+                    series_data=ta_series_data,
+                    chart_type="candlestick" if is_candle else "area",
+                    currency_symbol=ta_curr_symbol,
+                    signed_value=False,
+                    primary_name=selected_ta_ticker,
+                    secondary_series=ta_overlays,
+                    markers=ta_markers,
+                    show_timeframes=False,
+                    height=510,
+                )
             else:
                 st.warning("Seçilen enstrüman için tarihsel grafik verisi bulunamadı.")
         except Exception as e:
