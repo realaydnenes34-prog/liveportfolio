@@ -1,4 +1,11 @@
 from core.accounting import clean_zero, run_accounting_engine
+from core.analytics import (
+    build_ta_trade_markers,
+    classify_watchlist_alert,
+    compute_trade_scorecard,
+    compute_twr_and_risk,
+    compute_xirr,
+)
 from core.formatters import (
     PRIVACY_MASK,
     badge_class,
@@ -10,12 +17,31 @@ from core.formatters import (
     style_status_cells,
     style_tx_type,
 )
+from core.indicators import (
+    classify_rsi_signal,
+    compute_bollinger_bands,
+    compute_ema,
+    compute_macd,
+    compute_rsi,
+    compute_sma,
+)
 from core.market_hours import get_market_statuses
 
 __all__ = [
     "PRIVACY_MASK",
     "badge_class",
+    "build_ta_trade_markers",
+    "classify_rsi_signal",
+    "classify_watchlist_alert",
     "clean_zero",
+    "compute_bollinger_bands",
+    "compute_ema",
+    "compute_macd",
+    "compute_rsi",
+    "compute_sma",
+    "compute_trade_scorecard",
+    "compute_twr_and_risk",
+    "compute_xirr",
     "fmt_currency",
     "fmt_money",
     "fmt_pct",

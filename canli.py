@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-from config.settings import TZ_TR
+from config.settings import DEFAULT_WATCHLIST, TZ_TR
 from core.accounting import clean_zero, run_accounting_engine
 from core.market_hours import get_market_statuses
 from data.transactions import RAW_PORTFOLIO_TRANSACTIONS
@@ -17,6 +17,7 @@ from ui.tabs import (
     render_simulator_tab,
     render_tax_passive_tab,
     render_technical_tab,
+    render_watchlist_tab,
 )
 
 # --- PAGE CONFIGURATION ---
@@ -27,6 +28,9 @@ st.set_page_config(
 )
 
 inject_global_styles()
+
+if "watchlist" not in st.session_state:
+    st.session_state["watchlist"] = [dict(item) for item in DEFAULT_WATCHLIST]
 
 # --- ACCOUNTING ENGINE & SETTINGS ---
 portfolio_transactions = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS)
@@ -94,13 +98,15 @@ if results:
     render_kpi_strip(df, curr_symbol, privacy_mode=privacy_mode)
 
     all_time_net_profit = float(df["Total Net Return"].sum())
+    open_tickers = set(df.loc[df["Status"] == "OPEN", "Ticker"].astype(str).tolist())
 
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
         [
             "PORTFOLIO & HOLDINGS",
-            "PERFORMANCE & HEATMAP",
-            "TAX, FEES & PASSIVE INCOME",
+            "PERFORMANCE & RISK",
             "TECHNICAL ANALYSIS",
+            "WATCHLIST",
+            "TAX, FEES & PASSIVE INCOME",
             "TRADE SIMULATOR",
             f"TRANSACTION LEDGER ({total_tx_count})",
         ]
@@ -117,6 +123,7 @@ if results:
     with tab2:
         render_performance_tab(
             portfolio_transactions=portfolio_transactions,
+            df=df,
             benchmark_choice=settings["benchmark_choice"],
             fx_multiplier=fx_multiplier,
             curr_symbol=curr_symbol,
@@ -124,6 +131,23 @@ if results:
         )
 
     with tab3:
+        render_technical_tab(
+            portfolio_transactions=portfolio_transactions,
+            df=df,
+            fx_multiplier=fx_multiplier,
+            usd_try_rate=usd_try_rate,
+            privacy_mode=privacy_mode,
+            watchlist_items=st.session_state["watchlist"],
+        )
+
+    with tab4:
+        render_watchlist_tab(
+            watchlist_items=st.session_state["watchlist"],
+            open_tickers=open_tickers,
+            default_watchlist=DEFAULT_WATCHLIST,
+        )
+
+    with tab5:
         render_tax_passive_tab(
             portfolio_transactions=portfolio_transactions,
             all_time_net_profit=all_time_net_profit,
@@ -132,10 +156,7 @@ if results:
             privacy_mode=privacy_mode,
         )
 
-    with tab4:
-        render_technical_tab(portfolio_transactions=portfolio_transactions)
-
-    with tab5:
+    with tab6:
         render_simulator_tab(
             portfolio_transactions=portfolio_transactions,
             df=df,
@@ -143,7 +164,7 @@ if results:
             privacy_mode=privacy_mode,
         )
 
-    with tab6:
+    with tab7:
         render_ledger_tab(
             portfolio_transactions=portfolio_transactions,
             fx_multiplier=fx_multiplier,

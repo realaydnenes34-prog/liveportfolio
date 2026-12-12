@@ -478,6 +478,119 @@ def inject_global_styles() -> None:
         letter-spacing: 0.04em;
     }
 
+    /* Phase 2: Benchmark Alpha/Beta Strip, Trade Scorecard, TA Fundamentals Strip & Watchlist Pills */
+    .benchmark-strip,
+    .fund-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 10px;
+        background: linear-gradient(180deg, #161B28 0%, #131722 100%);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 12px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+    }
+    .bench-item,
+    .fund-item {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        min-width: 0;
+    }
+    .bench-lbl,
+    .fund-lbl {
+        color: #8A96A8;
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+    }
+    .bench-val,
+    .fund-val {
+        color: #F8FAFC;
+        font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+        font-size: 0.94rem;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+    }
+    .bench-val.pos, .fund-val.pos { color: #00E676; }
+    .bench-val.neg, .fund-val.neg { color: #FF3B69; }
+    .bench-sub,
+    .fund-sub {
+        color: #7A8699;
+        font-size: 0.71rem;
+        font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    }
+    .scorecard-panel {
+        background: linear-gradient(180deg, #161B28 0%, #131722 100%);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 12px;
+        padding: 18px 20px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        height: 100%;
+    }
+    .trade-hl-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: rgba(11, 14, 20, 0.5);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .trade-hl-left {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+    }
+    .trade-hl-kicker {
+        font-size: 0.66rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #8A96A8;
+    }
+    .trade-hl-name {
+        font-size: 0.83rem;
+        font-weight: 600;
+        color: #F8FAFC;
+        overflow-wrap: anywhere;
+    }
+    .trade-hl-meta {
+        font-size: 0.70rem;
+        color: #7A8699;
+        font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    }
+    .trade-hl-val {
+        font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+        font-size: 0.90rem;
+        font-weight: 700;
+        text-align: right;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+    }
+    .trade-hl-val.pos { color: #00E676; }
+    .trade-hl-val.neg { color: #FF3B69; }
+    .alert-pill {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.69rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+    }
+    .alert-pill.buy { color: #00E676; background: rgba(0, 230, 118, 0.14); }
+    .alert-pill.near { color: #FFAB00; background: rgba(255, 171, 0, 0.14); }
+    .alert-pill.sell { color: #FF3B69; background: rgba(255, 59, 105, 0.14); }
+    .alert-pill.watch { color: #9AA4B2; background: rgba(148, 163, 184, 0.12); }
+
     /* ================= RESPONSIVE / MOBILE ================= */
     @media (max-width: 960px) {
         .pos-grid.single-pos .pos-card {
@@ -524,7 +637,9 @@ def inject_global_styles() -> None:
             margin-left: 0;
         }
 
-        .kpi-grid {
+        .kpi-grid,
+        .benchmark-strip,
+        .fund-strip {
             grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 10px;
         }
@@ -579,7 +694,9 @@ def inject_global_styles() -> None:
     }
 
     @media (max-width: 360px) {
-        .kpi-grid {
+        .kpi-grid,
+        .benchmark-strip,
+        .fund-strip {
             grid-template-columns: 1fr;
         }
         .ticker-bar {

@@ -1,22 +1,71 @@
+import html
 import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_NAMES, TA_SUPPORTED_TICKERS
-from services.market_data import fetch_ta_history
+from core.analytics import build_ta_trade_markers
+from core.formatters import PRIVACY_MASK, style_pnl_cells, style_tx_type
+from core.indicators import (
+    classify_rsi_signal,
+    compute_bollinger_bands,
+    compute_ema,
+    compute_macd,
+    compute_rsi,
+    compute_sma,
+)
+from services.market_data import fetch_instrument_fundamentals, fetch_ta_history
 from ui.charts import render_terminal_timeseries_chart
 
 
-def render_technical_tab(portfolio_transactions: dict) -> None:
-    """Render Tab 4: Live Market & Technical Analysis Terminal."""
+def _slice_period_df(df_full: pd.DataFrame, period_key: str) -> pd.DataFrame:
+    if df_full.empty:
+        return df_full
+    end_dt = df_full.index.max()
+    offset_map = {
+        "1mo": pd.DateOffset(months=1),
+        "3mo": pd.DateOffset(months=3),
+        "6mo": pd.DateOffset(months=6),
+        "1y": pd.DateOffset(years=1),
+        "2y": pd.DateOffset(years=2),
+    }
+    off = offset_map.get(period_key)
+    if off is None:
+        return df_full
+    cutoff = end_dt - off
+    sliced = df_full[df_full.index >= cutoff]
+    return sliced if len(sliced) >= 2 else df_full
+
+
+def render_technical_tab(
+    portfolio_transactions: dict,
+    df: pd.DataFrame,
+    fx_multiplier: float,
+    usd_try_rate: float,
+    privacy_mode: bool,
+    watchlist_items: list[dict] | None = None,
+) -> None:
+    """Render Tab 3: Pro Technical Analysis Terminal with Distinct BUY / DRIP / SELL Markers."""
     st.markdown("#### Live Market & Technical Analysis Terminal")
 
-    c_sel1, c_sel2, c_sel3, c_sel4 = st.columns([2, 1.1, 1.2, 1.7])
+    watchlist_names = {
+        item["ticker"]: f"{item['ticker']} • {item['name']}"
+        for item in (watchlist_items or [])
+        if item.get("ticker")
+    }
+    extra_tickers = [
+        item["ticker"]
+        for item in (watchlist_items or [])
+        if item.get("ticker") and item["ticker"] not in TA_SUPPORTED_TICKERS
+    ]
+    instrument_options = TA_SUPPORTED_TICKERS + extra_tickers
+
+    c_sel1, c_sel2, c_sel3, c_sel4 = st.columns([2.0, 0.9, 1.3, 1.1])
 
     with c_sel1:
         selected_ta_ticker = st.selectbox(
             "Instrument",
-            options=TA_SUPPORTED_TICKERS,
-            format_func=lambda x: ASSET_NAMES.get(x, x),
+            options=instrument_options,
+            format_func=lambda x: ASSET_NAMES.get(x, watchlist_names.get(x, x)),
         )
     with c_sel2:
         period_labels = {
@@ -35,157 +84,422 @@ def render_technical_tab(portfolio_transactions: dict) -> None:
     with c_sel3:
         ta_chart_type = st.radio(
             "Chart Style",
-            options=["Area Curve", "Candlestick"],
+            options=["Candlestick", "Area Curve"],
             horizontal=True,
         )
     with c_sel4:
-        show_layers = st.multiselect(
-            "Technical Overlays",
-            options=["SMA 20", "SMA 50", "My Trade Markers"],
-            default=["SMA 20", "My Trade Markers"],
+        osc_choice = st.selectbox(
+            "Oscillator",
+            options=["RSI (14)", "MACD (12, 26, 9)", "None"],
+            index=0,
         )
+
+    show_layers = st.multiselect(
+        "Overlays & Trade Markers",
+        options=[
+            "SMA 20",
+            "EMA 50",
+            "EMA 200",
+            "Bollinger (20,2)",
+            "Volume",
+            "Avg. Cost Line",
+            "My Trades (BUY/SELL)",
+            "DRIP Reinvestments",
+        ],
+        default=[
+            "SMA 20",
+            "Volume",
+            "Avg. Cost Line",
+            "My Trades (BUY/SELL)",
+            "DRIP Reinvestments",
+        ],
+    )
+
+    # Fetch sufficient warm-up history so SMA/EMA/RSI/MACD start cleanly on short timeframes
+    fetch_period = (
+        "2y"
+        if ("EMA 200" in show_layers or ta_period == "2y")
+        else ("1y" if ta_period in ("1mo", "3mo", "6mo", "1y") else ta_period)
+    )
 
     try:
         try:
-            ta_df = fetch_ta_history(selected_ta_ticker, ta_period)
+            ta_full = fetch_ta_history(selected_ta_ticker, fetch_period)
         except ValueError:
-            ta_df = pd.DataFrame()
+            ta_full = pd.DataFrame()
 
-        if not ta_df.empty:
-            ta_df = ta_df.copy()
-            ta_df.index = pd.to_datetime(ta_df.index).tz_localize(None).normalize()
-            ta_df = ta_df[~ta_df.index.duplicated(keep="last")].sort_index()
+        if ta_full.empty:
+            st.warning("No historical chart data found for the selected instrument.")
+            return
 
-            if selected_ta_ticker == "GC=F":
-                for col in ["Open", "High", "Low", "Close"]:
-                    ta_df[col] = ta_df[col] / 31.1035
-                unit_label = "USD / Gram"
-                ta_curr_symbol = "$"
-            elif selected_ta_ticker.endswith(".IS"):
-                unit_label = "TRY (₺)"
-                ta_curr_symbol = "₺"
+        ta_full = ta_full.copy()
+        ta_full.index = pd.to_datetime(ta_full.index).tz_localize(None).normalize()
+        ta_full = ta_full[~ta_full.index.duplicated(keep="last")].sort_index()
+
+        if selected_ta_ticker == "GC=F":
+            for col in ["Open", "High", "Low", "Close"]:
+                ta_full[col] = ta_full[col] / 31.1035
+            unit_label = "USD / Gram"
+            ta_curr_symbol = "$"
+        elif selected_ta_ticker.endswith(".IS"):
+            unit_label = "TRY (₺)"
+            ta_curr_symbol = "₺"
+        else:
+            unit_label = "USD ($)"
+            ta_curr_symbol = "$"
+
+        # Compute indicators on full warm-up series
+        ta_full["SMA20"] = compute_sma(ta_full["Close"], 20)
+        ta_full["EMA50"] = compute_ema(ta_full["Close"], 50)
+        ta_full["EMA200"] = compute_ema(ta_full["Close"], 200)
+        bb_up, _bb_mid, bb_lo = compute_bollinger_bands(ta_full["Close"], 20, 2.0)
+        ta_full["BB_Upper"] = bb_up
+        ta_full["BB_Lower"] = bb_lo
+        ta_full["RSI14"] = compute_rsi(ta_full["Close"], 14)
+        macd_l, macd_s, macd_h = compute_macd(ta_full["Close"], 12, 26, 9)
+        ta_full["MACD"] = macd_l
+        ta_full["MACD_Sig"] = macd_s
+        ta_full["MACD_Hist"] = macd_h
+
+        # Slice to user-selected timeframe
+        ta_df = _slice_period_df(ta_full, ta_period)
+
+        # Fundamentals & Snapshot Strip
+        fundamentals = fetch_instrument_fundamentals(selected_ta_ticker)
+        closes_clean = ta_full["Close"].dropna()
+        last_close = float(closes_clean.iloc[-1])
+        prev_close = float(closes_clean.iloc[-2]) if len(closes_clean) > 1 else last_close
+        day_pct = ((last_close - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+        day_cls = "pos" if day_pct > 1e-4 else ("neg" if day_pct < -1e-4 else "")
+
+        tail_252 = ta_full.tail(252)
+        hi_52 = fundamentals.get("fifty_two_week_high")
+        lo_52 = fundamentals.get("fifty_two_week_low")
+        if hi_52 is None and "High" in tail_252.columns and not tail_252["High"].dropna().empty:
+            hi_52 = float(tail_252["High"].dropna().max())
+        if lo_52 is None and "Low" in tail_252.columns and not tail_252["Low"].dropna().empty:
+            lo_52 = float(tail_252["Low"].dropna().min())
+        if hi_52 and lo_52:
+            dist_hi = ((last_close - hi_52) / hi_52) * 100.0
+            range_str = f"{ta_curr_symbol}{lo_52:,.2f} – {ta_curr_symbol}{hi_52:,.2f}"
+            range_sub = f"{dist_hi:+.1f}% from 52W High"
+        else:
+            range_str = "—"
+            range_sub = "52W Range"
+
+        rsi_clean = ta_df["RSI14"].dropna()
+        latest_rsi = float(rsi_clean.iloc[-1]) if not rsi_clean.empty else None
+        rsi_lbl, rsi_state = classify_rsi_signal(latest_rsi)
+        rsi_val_str = f"{latest_rsi:.1f}" if latest_rsi is not None else "—"
+        rsi_cls = "pos" if rsi_state == "pos" else ("neg" if rsi_state == "neg" else "")
+
+        beta_val = fundamentals.get("beta")
+        div_val = fundamentals.get("dividend_yield_pct")
+        pe_val = fundamentals.get("trailing_pe")
+        beta_str = f"{beta_val:.2f}" if beta_val is not None else "—"
+        div_str = f"{div_val:.2f}%" if div_val is not None else "—"
+        pe_str = f"P/E {pe_val:.1f}" if pe_val is not None else (fundamentals.get("sector") or "Market Data")
+
+        # Open position lookup in chart's native currency
+        open_match = (
+            df[(df["Ticker"] == selected_ta_ticker) & (df["Status"] == "OPEN")]
+            if df is not None and not df.empty
+            else pd.DataFrame()
+        )
+        ta_avg_cost = None
+        if not open_match.empty:
+            pos_row = open_match.iloc[0]
+            avg_usd = float(pos_row["Avg. Cost"]) / fx_multiplier if fx_multiplier > 0 else 0.0
+            ta_avg_cost = avg_usd * usd_try_rate if selected_ta_ticker.endswith(".IS") else avg_usd
+            unreal_pct = float(pos_row["Unrealized P/L (%)"])
+            pos_cls = "pos" if unreal_pct > 1e-4 else ("neg" if unreal_pct < -1e-4 else "")
+            if privacy_mode:
+                pos_val_str = f"OPEN • {unreal_pct:+.2f}%"
+                pos_sub_str = "Avg Cost: •••••"
             else:
-                unit_label = "USD ($)"
-                ta_curr_symbol = "$"
+                pos_val_str = f"OPEN • {unreal_pct:+.2f}%"
+                pos_sub_str = f"Avg Cost: {ta_curr_symbol}{ta_avg_cost:,.2f}"
+        elif selected_ta_ticker in portfolio_transactions:
+            pos_cls = ""
+            pos_val_str = "CLOSED"
+            pos_sub_str = f"{len(portfolio_transactions[selected_ta_ticker])} historical entries"
+        else:
+            pos_cls = ""
+            pos_val_str = "WATCHLIST"
+            pos_sub_str = "Not held in portfolio"
 
-            ta_df["SMA20"] = ta_df["Close"].rolling(window=20).mean()
-            ta_df["SMA50"] = ta_df["Close"].rolling(window=50).mean()
+        fund_strip_html = "".join(
+            [
+                '<div class="fund-strip">',
+                f'<div class="fund-item"><span class="fund-lbl">Last Price</span><span class="fund-val {day_cls}">{ta_curr_symbol}{last_close:,.2f}</span><span class="fund-sub">{day_pct:+.2f}% (1D)</span></div>',
+                f'<div class="fund-item"><span class="fund-lbl">52W Range</span><span class="fund-val">{range_str}</span><span class="fund-sub">{range_sub}</span></div>',
+                f'<div class="fund-item"><span class="fund-lbl">RSI (14)</span><span class="fund-val {rsi_cls}">{rsi_val_str}</span><span class="fund-sub">{rsi_lbl}</span></div>',
+                f'<div class="fund-item"><span class="fund-lbl">Beta / Div Yield</span><span class="fund-val">{beta_str} / {div_str}</span><span class="fund-sub">{html.escape(str(pe_str))}</span></div>',
+                f'<div class="fund-item"><span class="fund-lbl">Portfolio Status</span><span class="fund-val {pos_cls}">{pos_val_str}</span><span class="fund-sub">{html.escape(pos_sub_str)}</span></div>',
+                "</div>",
+            ]
+        )
+        st.markdown(fund_strip_html, unsafe_allow_html=True)
 
-            is_candle = ta_chart_type == "Candlestick"
-            if is_candle:
-                ohlc_clean = ta_df.dropna(subset=["Open", "High", "Low", "Close"])
-                ta_series_data = [
+        # Build main series
+        is_candle = ta_chart_type == "Candlestick"
+        if is_candle:
+            ohlc_clean = ta_df.dropna(subset=["Open", "High", "Low", "Close"])
+            ta_series_data = [
+                {
+                    "time": dt.strftime("%Y-%m-%d"),
+                    "open": float(row["Open"]),
+                    "high": float(row["High"]),
+                    "low": float(row["Low"]),
+                    "close": float(row["Close"]),
+                }
+                for dt, row in ohlc_clean.iterrows()
+            ]
+        else:
+            close_clean = ta_df["Close"].dropna()
+            ta_series_data = [
+                {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
+                for dt, val in close_clean.items()
+            ]
+
+        # Build technical overlays
+        ta_overlays = []
+        if "SMA 20" in show_layers:
+            s = ta_df["SMA20"].dropna()
+            if not s.empty:
+                ta_overlays.append(
+                    {
+                        "name": "SMA 20",
+                        "data": [{"time": dt.strftime("%Y-%m-%d"), "value": float(v)} for dt, v in s.items()],
+                        "color": "#FFAB00",
+                        "line_style": "solid",
+                        "line_type": "curved",
+                        "line_width": 1.6,
+                        "role": "overlay",
+                    }
+                )
+        if "EMA 50" in show_layers:
+            s = ta_df["EMA50"].dropna()
+            if not s.empty:
+                ta_overlays.append(
+                    {
+                        "name": "EMA 50",
+                        "data": [{"time": dt.strftime("%Y-%m-%d"), "value": float(v)} for dt, v in s.items()],
+                        "color": "#00B0FF",
+                        "line_style": "solid",
+                        "line_type": "curved",
+                        "line_width": 1.6,
+                        "role": "overlay",
+                    }
+                )
+        if "EMA 200" in show_layers:
+            s = ta_df["EMA200"].dropna()
+            if not s.empty:
+                ta_overlays.append(
+                    {
+                        "name": "EMA 200",
+                        "data": [{"time": dt.strftime("%Y-%m-%d"), "value": float(v)} for dt, v in s.items()],
+                        "color": "#F97316",
+                        "line_style": "solid",
+                        "line_type": "curved",
+                        "line_width": 1.8,
+                        "role": "overlay",
+                    }
+                )
+        if "Bollinger (20,2)" in show_layers:
+            s_up = ta_df["BB_Upper"].dropna()
+            s_lo = ta_df["BB_Lower"].dropna()
+            if not s_up.empty and not s_lo.empty:
+                ta_overlays.append(
+                    {
+                        "name": "BB Upper",
+                        "data": [{"time": dt.strftime("%Y-%m-%d"), "value": float(v)} for dt, v in s_up.items()],
+                        "color": "#64748B",
+                        "line_style": "dotted",
+                        "line_type": "curved",
+                        "line_width": 1.2,
+                        "role": "overlay",
+                    }
+                )
+                ta_overlays.append(
+                    {
+                        "name": "BB Lower",
+                        "data": [{"time": dt.strftime("%Y-%m-%d"), "value": float(v)} for dt, v in s_lo.items()],
+                        "color": "#64748B",
+                        "line_style": "dotted",
+                        "line_type": "curved",
+                        "line_width": 1.2,
+                        "role": "overlay",
+                    }
+                )
+
+        # Volume Histogram
+        volume_data = []
+        if "Volume" in show_layers and "Volume" in ta_df.columns:
+            vol_df = ta_df.dropna(subset=["Volume", "Open", "Close"])
+            for dt, row in vol_df.iterrows():
+                vol_val = float(row["Volume"])
+                if vol_val <= 0:
+                    continue
+                col = (
+                    "rgba(0, 230, 118, 0.38)"
+                    if float(row["Close"]) >= float(row["Open"])
+                    else "rgba(255, 59, 105, 0.38)"
+                )
+                volume_data.append(
                     {
                         "time": dt.strftime("%Y-%m-%d"),
-                        "open": float(row["Open"]),
-                        "high": float(row["High"]),
-                        "low": float(row["Low"]),
-                        "close": float(row["Close"]),
+                        "value": vol_val,
+                        "color": col,
                     }
-                    for dt, row in ohlc_clean.iterrows()
-                ]
-            else:
-                close_clean = ta_df["Close"].dropna()
-                ta_series_data = [
-                    {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
-                    for dt, val in close_clean.items()
-                ]
+                )
 
-            ta_overlays = []
-            if "SMA 20" in show_layers:
-                sma20_clean = ta_df["SMA20"].dropna()
-                if not sma20_clean.empty:
-                    ta_overlays.append(
-                        {
-                            "name": "SMA 20",
-                            "data": [
-                                {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
-                                for dt, val in sma20_clean.items()
-                            ],
-                            "color": "#FFAB00",
-                            "line_style": "solid",
-                            "line_type": "curved",
-                            "line_width": 1.6,
-                            "role": "overlay",
-                        }
-                    )
-            if "SMA 50" in show_layers:
-                sma50_clean = ta_df["SMA50"].dropna()
-                if not sma50_clean.empty:
-                    ta_overlays.append(
-                        {
-                            "name": "SMA 50",
-                            "data": [
-                                {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
-                                for dt, val in sma50_clean.items()
-                            ],
-                            "color": "#00B0FF",
-                            "line_style": "solid",
-                            "line_type": "curved",
-                            "line_width": 1.6,
-                            "role": "overlay",
-                        }
-                    )
-
-            ta_markers = []
-            if (
-                "My Trade Markers" in show_layers
-                and selected_ta_ticker in portfolio_transactions
-                and not ta_df.empty
-            ):
-                marker_buckets = {}
-                for tx in portfolio_transactions[selected_ta_ticker]:
-                    tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
-                    if tx_dt >= ta_df.index.min():
-                        closest_idx = ta_df.index.get_indexer(
-                            [tx_dt], method="nearest"
-                        )[0]
-                        snap_str = ta_df.index[closest_idx].strftime("%Y-%m-%d")
-                        qty_val = tx.get("Quantity", 0)
-                        if qty_val > 0:
-                            key = (snap_str, "BUY")
-                            marker_buckets[key] = marker_buckets.get(key, 0) + 1
-                        elif qty_val < 0:
-                            key = (snap_str, "SELL")
-                            marker_buckets[key] = marker_buckets.get(key, 0) + 1
-
-                for (snap_str, side), count in sorted(marker_buckets.items()):
-                    if side == "BUY":
-                        ta_markers.append(
-                            {
-                                "time": snap_str,
-                                "position": "belowBar",
-                                "color": "#00E676",
-                                "shape": "arrowUp",
-                                "text": f"{count}× BUY" if count > 1 else "BUY",
-                            }
-                        )
-                    else:
-                        ta_markers.append(
-                            {
-                                "time": snap_str,
-                                "position": "aboveBar",
-                                "color": "#FF3B69",
-                                "shape": "arrowDown",
-                                "text": f"{count}× SELL" if count > 1 else "SELL",
-                            }
-                        )
-
-            render_terminal_timeseries_chart(
-                title=ASSET_NAMES.get(selected_ta_ticker, selected_ta_ticker),
-                subtitle=f"{unit_label} • Period: {period_labels.get(ta_period, ta_period.upper())}",
-                series_data=ta_series_data,
-                chart_type="candlestick" if is_candle else "area",
-                currency_symbol=ta_curr_symbol,
-                signed_value=False,
-                primary_name=selected_ta_ticker,
-                secondary_series=ta_overlays,
-                markers=ta_markers,
-                show_timeframes=False,
-                privacy_mode=False,
-                height=510,
+        # Horizontal Avg. Cost Price Line (hidden in Privacy Mode)
+        price_lines = []
+        if (
+            "Avg. Cost Line" in show_layers
+            and ta_avg_cost is not None
+            and ta_avg_cost > 0
+            and not privacy_mode
+        ):
+            price_lines.append(
+                {
+                    "price": round(ta_avg_cost, 4),
+                    "color": "#FFAB00",
+                    "title": "AVG COST",
+                    "line_style": "dashed",
+                    "line_width": 1.5,
+                }
             )
-        else:
-            st.warning("No historical chart data found for the selected instrument.")
+
+        # Distinct BUY / DRIP / SELL markers
+        ta_markers = []
+        if selected_ta_ticker in portfolio_transactions and not ta_df.empty:
+            ta_markers = build_ta_trade_markers(
+                portfolio_transactions[selected_ta_ticker],
+                ta_df.index,
+                show_buy_sell=("My Trades (BUY/SELL)" in show_layers),
+                show_drip=("DRIP Reinvestments" in show_layers),
+            )
+
+        # Synchronized bottom oscillator
+        osc_payload = None
+        if osc_choice == "RSI (14)":
+            rsi_pts = [
+                {"time": dt.strftime("%Y-%m-%d"), "value": float(v)}
+                for dt, v in ta_df["RSI14"].dropna().items()
+            ]
+            if len(rsi_pts) >= 2:
+                osc_payload = {
+                    "type": "rsi",
+                    "title": "RSI (14)",
+                    "data": rsi_pts,
+                    "overbought": 70.0,
+                    "oversold": 30.0,
+                }
+        elif osc_choice == "MACD (12, 26, 9)":
+            macd_pts = [
+                {"time": dt.strftime("%Y-%m-%d"), "value": float(v)}
+                for dt, v in ta_df["MACD"].dropna().items()
+            ]
+            sig_pts = [
+                {"time": dt.strftime("%Y-%m-%d"), "value": float(v)}
+                for dt, v in ta_df["MACD_Sig"].dropna().items()
+            ]
+            hist_pts = [
+                {
+                    "time": dt.strftime("%Y-%m-%d"),
+                    "value": float(v),
+                    "color": "rgba(0, 230, 118, 0.65)"
+                    if float(v) >= 0
+                    else "rgba(255, 59, 105, 0.65)",
+                }
+                for dt, v in ta_df["MACD_Hist"].dropna().items()
+            ]
+            if len(macd_pts) >= 2:
+                osc_payload = {
+                    "type": "macd",
+                    "title": "MACD (12, 26, 9)",
+                    "macd": macd_pts,
+                    "signal": sig_pts,
+                    "histogram": hist_pts,
+                }
+
+        render_terminal_timeseries_chart(
+            title=ASSET_NAMES.get(
+                selected_ta_ticker, watchlist_names.get(selected_ta_ticker, selected_ta_ticker)
+            ),
+            subtitle=f"{unit_label} • Period: {period_labels.get(ta_period, ta_period.upper())}",
+            series_data=ta_series_data,
+            chart_type="candlestick" if is_candle else "area",
+            currency_symbol=ta_curr_symbol,
+            signed_value=False,
+            primary_name=selected_ta_ticker,
+            secondary_series=ta_overlays,
+            markers=ta_markers,
+            volume_data=volume_data,
+            price_lines=price_lines,
+            oscillator=osc_payload,
+            show_timeframes=False,
+            privacy_mode=False,
+            height=660 if osc_payload else 520,
+        )
+
+        # Collapsible per-instrument Execution & DRIP Log
+        if selected_ta_ticker in portfolio_transactions:
+            txs = portfolio_transactions[selected_ta_ticker]
+            with st.expander(
+                f"Instrument Execution & DRIP History ({len(txs)} entries)",
+                expanded=False,
+            ):
+                log_rows = []
+                for tx in reversed(txs):
+                    act = str(tx.get("Action", "BUY")).upper()
+                    if act == "DRIP":
+                        act_lbl = "DRIP (DIV REINVEST)"
+                    elif act == "DIVIDEND":
+                        act_lbl = "DIVIDEND (CASH)"
+                    else:
+                        act_lbl = act
+
+                    qty_v = float(tx.get("Quantity", 0.0))
+                    avg_v = float(tx.get("Running_Avg_Cost", 0.0))
+                    pnl_v = float(tx.get("Realized_Profit", 0.0))
+                    div_v = float(tx.get("Dividend", 0.0))
+
+                    log_rows.append(
+                        {
+                            "Date": tx["Date"],
+                            "Action": act_lbl,
+                            "Quantity": PRIVACY_MASK if privacy_mode else qty_v,
+                            "Post-Trade Avg. Cost ($)": PRIVACY_MASK
+                            if privacy_mode
+                            else avg_v,
+                            "Realized P/L ($)": PRIVACY_MASK if privacy_mode else pnl_v,
+                            "Dividend / DRIP ($)": PRIVACY_MASK if privacy_mode else div_v,
+                            "Note": PRIVACY_MASK if privacy_mode else tx.get("Note", ""),
+                        }
+                    )
+                df_inst_log = pd.DataFrame(log_rows)
+                if privacy_mode:
+                    try:
+                        styled_inst = df_inst_log.style.map(style_tx_type, subset=["Action"])
+                    except AttributeError:
+                        styled_inst = df_inst_log.style.applymap(style_tx_type, subset=["Action"])
+                else:
+                    try:
+                        styled_inst = (
+                            df_inst_log.style.map(style_tx_type, subset=["Action"]).map(
+                                style_pnl_cells, subset=["Realized P/L ($)"]
+                            )
+                        )
+                    except AttributeError:
+                        styled_inst = (
+                            df_inst_log.style.applymap(style_tx_type, subset=["Action"]).applymap(
+                                style_pnl_cells, subset=["Realized P/L ($)"]
+                            )
+                        )
+                st.dataframe(styled_inst, use_container_width=True, hide_index=True)
+
     except Exception as exc:
         st.error(f"Error loading technical analysis chart: {str(exc)}")

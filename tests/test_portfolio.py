@@ -1,8 +1,18 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+import math
 import pathlib
 import unittest
+import pandas as pd
 
+from config.settings import ASSET_NAMES, RISK_FREE_RATE
 from core.accounting import run_accounting_engine
+from core.analytics import (
+    build_ta_trade_markers,
+    classify_watchlist_alert,
+    compute_trade_scorecard,
+    compute_twr_and_risk,
+    compute_xirr,
+)
 from core.formatters import (
     PRIVACY_MASK,
     fmt_currency,
@@ -10,6 +20,14 @@ from core.formatters import (
     fmt_pct,
     fmt_qty,
     style_pnl_cells,
+)
+from core.indicators import (
+    classify_rsi_signal,
+    compute_bollinger_bands,
+    compute_ema,
+    compute_macd,
+    compute_rsi,
+    compute_sma,
 )
 from core.market_hours import get_market_statuses
 from data.transactions import RAW_PORTFOLIO_TRANSACTIONS
@@ -56,29 +74,24 @@ class AccountingParityTest(unittest.TestCase):
 
 class MarketHoursTest(unittest.TestCase):
     def test_us_and_bist_sessions(self):
-        # Wednesday Dec 9, 2026: 12:00 UTC -> US 07:00 EST (PRE-MKT), TR 15:00 TRT (BIST OPEN)
         dt_pre_us_open_bist = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
         st_1 = get_market_statuses(dt_pre_us_open_bist)
         self.assertEqual(st_1["US"]["label"], "PRE-MKT")
         self.assertEqual(st_1["BIST"]["label"], "OPEN")
 
-        # Wednesday Dec 9, 2026: 15:30 UTC -> US 10:30 EST (OPEN), TR 18:30 TRT (BIST CLOSED)
         dt_open_us_closed_bist = datetime(2026, 12, 9, 15, 30, tzinfo=timezone.utc)
         st_2 = get_market_statuses(dt_open_us_closed_bist)
         self.assertEqual(st_2["US"]["label"], "OPEN")
         self.assertEqual(st_2["BIST"]["label"], "CLOSED")
 
-        # Wednesday Dec 9, 2026: 22:00 UTC -> US 17:00 EST (AFTER-HRS)
         dt_after_us = datetime(2026, 12, 9, 22, 0, tzinfo=timezone.utc)
         st_3 = get_market_statuses(dt_after_us)
         self.assertEqual(st_3["US"]["label"], "AFTER-HRS")
 
-        # Wednesday Dec 9, 2026: 06:50 UTC -> TR 09:50 TRT (PRE-OPEN)
         dt_pre_bist = datetime(2026, 12, 9, 6, 50, tzinfo=timezone.utc)
         st_4 = get_market_statuses(dt_pre_bist)
         self.assertEqual(st_4["BIST"]["label"], "PRE-OPEN")
 
-        # Saturday Dec 12, 2026: both closed
         dt_weekend = datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
         st_5 = get_market_statuses(dt_weekend)
         self.assertEqual(st_5["US"]["label"], "CLOSED")
@@ -129,6 +142,139 @@ class SparklineAndKeepAliveTest(unittest.TestCase):
         self.assertIn('SECONDARY_MARKER = "TERMINAL SETTINGS"', keep_alive_src)
         self.assertIn("LIVE PORTFOLIO PRO", header_src)
         self.assertIn("TERMINAL SETTINGS", header_src)
+
+
+class Phase2AnalyticsAndIndicatorsTest(unittest.TestCase):
+    def test_xirr_synthetic_and_real_ledger(self):
+        # Synthetic 365-day +20.0% cash flow
+        synth = {
+            "TEST": [
+                {"Date": "2025-01-01", "Action": "BUY", "Quantity": 1.0, "Total_Cost": 100.0, "Realized_Profit": 0.0, "Dividend": 0.0},
+            ]
+        }
+        xirr_synth = compute_xirr(synth, active_portfolio_value_usd=120.0, as_of_date=date(2026, 1, 1))
+        self.assertIsNotNone(xirr_synth)
+        self.assertAlmostEqual(xirr_synth, 20.0, places=2)
+
+        # Real ledger sanity check
+        processed = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS)
+        xirr_real = compute_xirr(processed, active_portfolio_value_usd=815.89, as_of_date=date(2026, 12, 12))
+        self.assertIsNotNone(xirr_real)
+        self.assertTrue(math.isfinite(xirr_real))
+
+    def test_twr_drawdown_and_benchmark_metrics(self):
+        idx = pd.date_range("2026-01-01", periods=6, freq="B")
+        # Capital 100; portfolio moves: 100 -> 110 -> 121 -> 108.9 (-10% DD) -> 119.79 -> 131.769
+        vals = [100.0, 110.0, 121.0, 108.9, 119.79, 131.769]
+        df_hist = pd.DataFrame(
+            {
+                "Active_Cost": [100.0] * 6,
+                "Active_Value": vals,
+                "Total_Net_Profit": [v - 100.0 for v in vals],
+                "Benchmark (%)": [(v - 100.0) for v in vals],
+            },
+            index=idx,
+        )
+        tx = {"TEST": [{"Date": "2026-01-01", "Action": "BUY", "Total_Cost": 100.0}]}
+        res = compute_twr_and_risk(df_hist, tx, risk_free_rate=RISK_FREE_RATE)
+        m = res["metrics"]
+        self.assertAlmostEqual(m["twr_total_pct"], 31.769, places=2)
+        self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=2)
+        self.assertIsNotNone(m["recovery_date"])
+        self.assertAlmostEqual(m["beta"], 1.0, places=4)
+        self.assertEqual(m["trough_date"], idx[3])
+
+    def test_trade_scorecard_real_ledger(self):
+        processed = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS)
+        sc = compute_trade_scorecard(processed, ASSET_NAMES)
+        self.assertEqual(sc["total_sells"], 20)
+        self.assertEqual(sc["wins"], 18)
+        self.assertEqual(sc["losses"], 2)
+        self.assertAlmostEqual(sc["win_rate_pct"], 90.0, places=2)
+        self.assertEqual(sc["best_trade"]["ticker"], "GC=F")
+        self.assertEqual(sc["worst_trade"]["ticker"], "PPS")
+        self.assertGreater(sc["profit_factor"], 10.0)
+
+    def test_technical_indicators(self):
+        s_up = pd.Series([float(i) for i in range(100, 150)])
+        s_dn = pd.Series([float(i) for i in range(150, 100, -1)])
+        s_flat = pd.Series([100.0] * 40)
+
+        sma20 = compute_sma(s_up, 20)
+        ema50 = compute_ema(s_up, 50)
+        self.assertEqual(len(sma20), 50)
+        self.assertEqual(len(ema50), 50)
+
+        upper, mid, lower = compute_bollinger_bands(s_up, 20, 2.0)
+        valid_bb = upper.notna() & mid.notna() & lower.notna()
+        self.assertTrue((upper[valid_bb] >= mid[valid_bb]).all())
+        self.assertTrue((mid[valid_bb] >= lower[valid_bb]).all())
+
+        rsi_up = compute_rsi(s_up, 14).dropna()
+        rsi_dn = compute_rsi(s_dn, 14).dropna()
+        rsi_fl = compute_rsi(s_flat, 14).dropna()
+        self.assertTrue(((rsi_up >= 0.0) & (rsi_up <= 100.0)).all())
+        self.assertGreater(float(rsi_up.iloc[-1]), 95.0)
+        self.assertLess(float(rsi_dn.iloc[-1]), 5.0)
+        self.assertAlmostEqual(float(rsi_fl.iloc[-1]), 50.0, places=4)
+
+        macd_l, sig_l, hist_l = compute_macd(s_up)
+        valid_m = macd_l.notna() & sig_l.notna() & hist_l.notna()
+        diff = (macd_l[valid_m] - sig_l[valid_m] - hist_l[valid_m]).abs().max()
+        self.assertLess(float(diff), 1e-9)
+
+        self.assertEqual(classify_rsi_signal(25.0)[0], "OVERSOLD")
+        self.assertEqual(classify_rsi_signal(75.0)[0], "OVERBOUGHT")
+        self.assertEqual(classify_rsi_signal(50.0)[0], "NEUTRAL")
+
+    def test_drip_and_buy_markers_distinct(self):
+        processed = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS)
+        grid_txs = processed["GRID"]
+        ta_idx = pd.date_range("2026-01-01", "2026-12-12", freq="B")
+
+        markers_all = build_ta_trade_markers(grid_txs, ta_idx, show_buy_sell=True, show_drip=True)
+        drip_markers = [m for m in markers_all if "DRIP" in m["text"]]
+        buy_markers = [m for m in markers_all if "BUY" in m["text"]]
+        sell_markers = [m for m in markers_all if "SELL" in m["text"]]
+
+        self.assertEqual(len(drip_markers), 2)
+        self.assertEqual(len(buy_markers), 6)
+        self.assertEqual(len(sell_markers), 2)
+
+        for dm in drip_markers:
+            self.assertEqual(dm["shape"], "circle")
+            self.assertEqual(dm["color"], "#00B0FF")
+            self.assertEqual(dm["text"], "DRIP")
+        self.assertEqual([dm["time"] for dm in drip_markers], ["2026-07-01", "2026-09-30"])
+
+        for bm in buy_markers:
+            self.assertEqual(bm["shape"], "arrowUp")
+            self.assertEqual(bm["color"], "#00E676")
+
+        for sm in sell_markers:
+            self.assertEqual(sm["shape"], "arrowDown")
+            self.assertEqual(sm["color"], "#FF3B69")
+
+        # Toggling DRIP off leaves only manual BUY & SELL
+        markers_no_drip = build_ta_trade_markers(grid_txs, ta_idx, show_buy_sell=True, show_drip=False)
+        self.assertFalse(any("DRIP" in m["text"] for m in markers_no_drip))
+        self.assertEqual(len(markers_no_drip), 8)
+
+    def test_watchlist_alert_classification(self):
+        st_buy, dist_buy = classify_watchlist_alert(140.0, 145.0, 200.0)
+        self.assertEqual(st_buy, "BUY ZONE")
+        self.assertLess(dist_buy, 0.0)
+
+        st_near, dist_near = classify_watchlist_alert(150.0, 145.0, 200.0)
+        self.assertEqual(st_near, "NEAR TARGET")
+        self.assertGreater(dist_near, 0.0)
+        self.assertLessEqual(dist_near, 5.0)
+
+        st_sell, _ = classify_watchlist_alert(205.0, 145.0, 200.0)
+        self.assertEqual(st_sell, "SELL ZONE")
+
+        st_watch, _ = classify_watchlist_alert(175.0, 145.0, 200.0)
+        self.assertEqual(st_watch, "WATCHING")
 
 
 if __name__ == "__main__":

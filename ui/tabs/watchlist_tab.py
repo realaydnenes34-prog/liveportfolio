@@ -1,0 +1,232 @@
+import pandas as pd
+import streamlit as st
+
+from core.analytics import classify_watchlist_alert
+from core.formatters import style_pnl_cells
+from core.indicators import classify_rsi_signal
+from services.market_data import fetch_watchlist_data
+
+
+def _style_alert_cells(val) -> str:
+    s = str(val or "")
+    if s == "BUY ZONE":
+        return "color: #00E676; font-weight: 700;"
+    if s == "NEAR TARGET":
+        return "color: #FFAB00; font-weight: 700;"
+    if s == "SELL ZONE":
+        return "color: #FF3B69; font-weight: 700;"
+    return "color: #9AA4B2; font-weight: 600;"
+
+
+def _style_rsi_signal(val) -> str:
+    s = str(val or "")
+    if s == "OVERSOLD":
+        return "color: #00E676; font-weight: 700;"
+    if s == "OVERBOUGHT":
+        return "color: #FF3B69; font-weight: 700;"
+    return "color: #9AA4B2;"
+
+
+def render_watchlist_tab(
+    watchlist_items: list[dict],
+    open_tickers: set[str],
+    default_watchlist: list[dict],
+) -> None:
+    """Render Tab 4: Live Watchlist & Target Price Monitor."""
+    st.markdown("#### Live Watchlist & Target Price Monitor")
+
+    symbols = tuple(item["ticker"] for item in watchlist_items if item.get("ticker"))
+    quotes = fetch_watchlist_data(symbols)
+
+    rows = []
+    buy_zone_cnt = 0
+    oversold_cnt = 0
+    overbought_cnt = 0
+
+    for item in watchlist_items:
+        tkr = item["ticker"]
+        q = quotes.get(tkr)
+        t_buy = item.get("target_buy")
+        t_sell = item.get("target_sell")
+        is_held = tkr in open_tickers
+
+        if q:
+            price = float(q["price"])
+            c_1d = float(q["change_1d_pct"])
+            c_1m = float(q["change_1m_pct"])
+            rsi_val = q.get("rsi_14")
+            rsi_lbl, _ = classify_rsi_signal(rsi_val)
+            alert_lbl, dist_buy = classify_watchlist_alert(price, t_buy, t_sell)
+            spark = q.get("sparkline_30d") or []
+            curr = q.get("currency", "$")
+
+            if alert_lbl == "BUY ZONE":
+                buy_zone_cnt += 1
+            if rsi_lbl == "OVERSOLD":
+                oversold_cnt += 1
+            elif rsi_lbl == "OVERBOUGHT":
+                overbought_cnt += 1
+        else:
+            price = None
+            c_1d = None
+            c_1m = None
+            rsi_val = None
+            rsi_lbl = "-"
+            alert_lbl = "WATCHING"
+            dist_buy = None
+            spark = []
+            curr = "₺" if tkr.endswith(".IS") else "$"
+
+        rows.append(
+            {
+                "Symbol": tkr,
+                "Asset": item.get("name", tkr),
+                "Class": item.get("asset_class", "Equity"),
+                "Position": "HELD" if is_held else "WATCHING",
+                "Price": f"{curr}{price:,.2f}" if price is not None else "N/A",
+                "1D (%)": round(c_1d, 2) if c_1d is not None else None,
+                "1M (%)": round(c_1m, 2) if c_1m is not None else None,
+                "RSI (14)": round(rsi_val, 1) if rsi_val is not None else None,
+                "RSI Signal": rsi_lbl,
+                "Target Buy": f"{curr}{float(t_buy):,.2f}" if t_buy else "-",
+                "Target Sell": f"{curr}{float(t_sell):,.2f}" if t_sell else "-",
+                "Buy Dist (%)": round(dist_buy, 2) if dist_buy is not None else None,
+                "Alert": alert_lbl,
+                "30D Trend": spark if len(spark) >= 2 else [],
+            }
+        )
+
+    wl_kpi_html = "".join(
+        [
+            '<div class="kpi-grid">',
+            f'<div class="kpi-card"><div class="kpi-title">Tracked Symbols</div><div class="kpi-value">{len(watchlist_items)}</div><div class="kpi-sub neu-badge">US &amp; BIST Instruments</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">In Buy Zone</div><div class="kpi-value">{buy_zone_cnt}</div><div class="kpi-sub {"pos-badge" if buy_zone_cnt > 0 else "neu-badge"}">At or Below Target Buy</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">RSI Oversold (&lt;30)</div><div class="kpi-value">{oversold_cnt}</div><div class="kpi-sub {"pos-badge" if oversold_cnt > 0 else "neu-badge"}">Potential Value Entries</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">RSI Overbought (&gt;70)</div><div class="kpi-value">{overbought_cnt}</div><div class="kpi-sub {"neg-badge" if overbought_cnt > 0 else "neu-badge"}">Extended Momentum</div></div>',
+            "</div>",
+        ]
+    )
+    st.markdown(wl_kpi_html, unsafe_allow_html=True)
+
+    if rows:
+        df_wl = pd.DataFrame(rows)
+        try:
+            styled_wl = (
+                df_wl.style.map(style_pnl_cells, subset=["1D (%)", "1M (%)"])
+                .map(_style_alert_cells, subset=["Alert"])
+                .map(_style_rsi_signal, subset=["RSI Signal"])
+            )
+        except AttributeError:
+            styled_wl = (
+                df_wl.style.applymap(style_pnl_cells, subset=["1D (%)", "1M (%)"])
+                .applymap(_style_alert_cells, subset=["Alert"])
+                .applymap(_style_rsi_signal, subset=["RSI Signal"])
+            )
+
+        st.dataframe(
+            styled_wl,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Symbol": st.column_config.TextColumn("Symbol"),
+                "Asset": st.column_config.TextColumn("Asset"),
+                "Class": st.column_config.TextColumn("Class"),
+                "Position": st.column_config.TextColumn("Position"),
+                "Price": st.column_config.TextColumn("Market Price"),
+                "1D (%)": st.column_config.NumberColumn("1D (%)", format="%.2f%%"),
+                "1M (%)": st.column_config.NumberColumn("1M (%)", format="%.2f%%"),
+                "RSI (14)": st.column_config.NumberColumn("RSI (14)", format="%.1f"),
+                "RSI Signal": st.column_config.TextColumn("RSI Signal"),
+                "Target Buy": st.column_config.TextColumn("Target Buy"),
+                "Target Sell": st.column_config.TextColumn("Target Sell"),
+                "Buy Dist (%)": st.column_config.NumberColumn(
+                    "Dist to Buy (%)", format="%.2f%%"
+                ),
+                "Alert": st.column_config.TextColumn("Alert Status"),
+                "30D Trend": st.column_config.LineChartColumn("30D Trend"),
+            },
+        )
+    else:
+        st.info("Your watchlist is currently empty.")
+
+    with st.expander("Add / Update / Remove Watchlist Symbols", expanded=False):
+        m_col1, m_col2 = st.columns([1.3, 1.0])
+
+        with m_col1:
+            with st.form("watchlist_add_form", clear_on_submit=False):
+                st.markdown("##### Add or Update Watchlist Symbol")
+                c1, c2 = st.columns(2)
+                new_tkr = (
+                    c1.text_input("Yahoo Symbol (e.g. MSFT, TUPRS.IS)", value="MSFT")
+                    .upper()
+                    .strip()
+                )
+                new_class = c2.selectbox(
+                    "Asset Class",
+                    options=["US Equity", "US ETF", "BIST Equity", "Commodity"],
+                )
+                new_name = st.text_input(
+                    "Display Name (Optional)", value=""
+                ).strip()
+                c3, c4 = st.columns(2)
+                new_buy = c3.number_input(
+                    "Target Buy Price (0 = None)",
+                    min_value=0.0,
+                    value=0.0,
+                    step=1.0,
+                    format="%.2f",
+                )
+                new_sell = c4.number_input(
+                    "Target Sell Price (0 = None)",
+                    min_value=0.0,
+                    value=0.0,
+                    step=1.0,
+                    format="%.2f",
+                )
+                submitted = st.form_submit_button(
+                    "Save Symbol to Watchlist", use_container_width=True
+                )
+                if submitted and new_tkr:
+                    t_buy_val = float(new_buy) if new_buy > 0 else None
+                    t_sell_val = float(new_sell) if new_sell > 0 else None
+                    updated = False
+                    for item in st.session_state["watchlist"]:
+                        if item["ticker"] == new_tkr:
+                            if new_name:
+                                item["name"] = new_name
+                            item["asset_class"] = new_class
+                            item["target_buy"] = t_buy_val
+                            item["target_sell"] = t_sell_val
+                            updated = True
+                            break
+                    if not updated:
+                        st.session_state["watchlist"].append(
+                            {
+                                "ticker": new_tkr,
+                                "name": new_name or new_tkr,
+                                "asset_class": new_class,
+                                "target_buy": t_buy_val,
+                                "target_sell": t_sell_val,
+                            }
+                        )
+                    st.rerun()
+
+        with m_col2:
+            st.markdown("##### Remove or Reset")
+            if st.session_state["watchlist"]:
+                rem_tkr = st.selectbox(
+                    "Select Symbol to Remove",
+                    options=[x["ticker"] for x in st.session_state["watchlist"]],
+                )
+                if st.button("Remove Selected Symbol", use_container_width=True):
+                    st.session_state["watchlist"] = [
+                        x
+                        for x in st.session_state["watchlist"]
+                        if x["ticker"] != rem_tkr
+                    ]
+                    st.rerun()
+            if st.button("Reset Watchlist to Defaults", use_container_width=True):
+                st.session_state["watchlist"] = [
+                    dict(item) for item in default_watchlist
+                ]
+                st.rerun()

@@ -138,3 +138,57 @@ PLOTLY_CONFIG = {
 # Institutional non-purple color palettes
 ALLOCATION_COLORS = ["#2962FF", "#00E676", "#FFAB00", "#00B0FF", "#F97316", "#14B8A6"]
 TAX_COLORS = ["#FF3B69", "#FFAB00", "#00B0FF", "#64748B"]
+
+RISK_FREE_RATE = 0.04
+
+DEFAULT_WATCHLIST = [
+    {
+        "ticker": "SPY",
+        "name": "SPDR S&P 500 ETF Trust",
+        "asset_class": "US ETF",
+        "target_buy": 650.0,
+        "target_sell": None,
+    },
+    {
+        "ticker": "QQQ",
+        "name": "Invesco QQQ Trust (NASDAQ 100)",
+        "asset_class": "US ETF",
+        "target_buy": 560.0,
+        "target_sell": None,
+    },
+    {
+        "ticker": "NVDA",
+        "name": "NVIDIA Corporation",
+        "asset_class": "US Equity",
+        "target_buy": 140.0,
+        "target_sell": None,
+    },
+    {
+        "ticker": "AAPL",
+        "name": "Apple Inc.",
+        "asset_class": "US Equity",
+        "target_buy": 220.0,
+        "target_sell": None,
+    },
+    {
+        "ticker": "GRID",
+        "name": "First Trust NASDAQ Clean Edge ETF",
+        "asset_class": "US ETF",
+        "target_buy": 145.0,
+        "target_sell": 200.0,
+    },
+    {
+        "ticker": "THYAO.IS",
+        "name": "Turkish Airlines",
+        "asset_class": "BIST Equity",
+        "target_buy": 280.0,
+        "target_sell": None,
+    },
+    {
+        "ticker": "ASELS.IS",
+        "name": "Aselsan Defense Industries",
+        "asset_class": "BIST Equity",
+        "target_buy": 310.0,
+        "target_sell": None,
+    },
+]

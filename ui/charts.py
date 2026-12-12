@@ -75,6 +75,35 @@ def _clean_series_points(points, chart_type: str = "area") -> list[dict]:
     return [by_date[k] for k in sorted(by_date.keys())]
 
 
+def _clean_histogram_points(points) -> list[dict]:
+    """Clean and sort histogram points ({time, value, color}) ascending by time."""
+    if not points:
+        return []
+
+    by_date: dict[str, dict] = {}
+    for pt in points:
+        if not isinstance(pt, dict):
+            continue
+        raw_time = pt.get("time")
+        if raw_time is None:
+            continue
+        time_str = str(raw_time).strip()[:10]
+        if len(time_str) != 10:
+            continue
+        try:
+            v = float(pt["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(v):
+            continue
+        item = {"time": time_str, "value": round(v, 4)}
+        if pt.get("color"):
+            item["color"] = str(pt["color"])
+        by_date[time_str] = item
+
+    return [by_date[k] for k in sorted(by_date.keys())]
+
+
 def _clean_markers(markers) -> list[dict]:
     """Clean and strictly sort Lightweight Charts markers ascending by time."""
     if not markers:
@@ -102,6 +131,62 @@ def _clean_markers(markers) -> list[dict]:
 
     cleaned.sort(key=lambda item: item["time"])
     return cleaned
+
+
+def _clean_price_lines(lines) -> list[dict]:
+    """Clean horizontal price line configurations."""
+    cleaned = []
+    for ln in lines or []:
+        if not isinstance(ln, dict):
+            continue
+        try:
+            p = float(ln["price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(p):
+            continue
+        cleaned.append(
+            {
+                "price": round(p, 4),
+                "color": str(ln.get("color", "#FFAB00")),
+                "title": str(ln.get("title", "")),
+                "line_style": str(ln.get("line_style", "dashed")),
+                "line_width": float(ln.get("line_width", 1.5)),
+            }
+        )
+    return cleaned
+
+
+def _clean_oscillator(osc: dict | None) -> dict | None:
+    """Clean optional bottom oscillator config (RSI or MACD)."""
+    if not isinstance(osc, dict):
+        return None
+    osc_type = str(osc.get("type", "")).lower()
+    if osc_type == "rsi":
+        pts = _clean_series_points(osc.get("data", []), chart_type="area")
+        if len(pts) < 2:
+            return None
+        return {
+            "type": "rsi",
+            "title": str(osc.get("title", "RSI (14)")),
+            "data": pts,
+            "overbought": float(osc.get("overbought", 70.0)),
+            "oversold": float(osc.get("oversold", 30.0)),
+        }
+    if osc_type == "macd":
+        macd_pts = _clean_series_points(osc.get("macd", []), chart_type="area")
+        sig_pts = _clean_series_points(osc.get("signal", []), chart_type="area")
+        hist_pts = _clean_histogram_points(osc.get("histogram", []))
+        if len(macd_pts) < 2:
+            return None
+        return {
+            "type": "macd",
+            "title": str(osc.get("title", "MACD (12, 26, 9)")),
+            "macd": macd_pts,
+            "signal": sig_pts,
+            "histogram": hist_pts,
+        }
+    return None
 
 
 def build_sparkline_svg(
@@ -396,6 +481,33 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
     width: 100%;
     position: relative;
   }
+  .tv-osc-sep {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 6px 2px 3px 2px;
+    margin-top: 4px;
+    flex-shrink: 0;
+    font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace;
+    font-size: 0.70rem;
+  }
+  .tv-osc-title {
+    color: #8E9BAE;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+  .tv-osc-val {
+    color: #E2E8F0;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .tv-osc-wrap {
+    height: 120px;
+    width: 100%;
+    flex-shrink: 0;
+    position: relative;
+  }
   .tv-fallback {
     display: flex;
     align-items: center;
@@ -452,6 +564,11 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
     <div class="tv-canvas-wrap" id="tv-canvas-wrap"></div>
+    <div class="tv-osc-sep" id="tv-osc-sep" style="display:none;">
+      <span class="tv-osc-title" id="tv-osc-title"></span>
+      <span class="tv-osc-val" id="tv-osc-val">-</span>
+    </div>
+    <div class="tv-osc-wrap" id="tv-osc-wrap" style="display:none;"></div>
   </div>
 
   <script>
@@ -469,6 +586,10 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
       const chipsEl = document.getElementById('tv-chips');
       const datePillEl = document.getElementById('tv-date-pill');
       const canvasWrap = document.getElementById('tv-canvas-wrap');
+      const oscSepEl = document.getElementById('tv-osc-sep');
+      const oscTitleEl = document.getElementById('tv-osc-title');
+      const oscValEl = document.getElementById('tv-osc-val');
+      const oscWrap = document.getElementById('tv-osc-wrap');
 
       titleEl.textContent = CONFIG.title || '';
       if (CONFIG.subtitle) {
@@ -594,6 +715,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
         return mp;
       });
       const costIndex = secondaryConfigs.findIndex((s) => s.role === 'cost');
+      const benchIndex = secondaryConfigs.findIndex((s) => s.role === 'benchmark');
 
       const chipEls = secondaryConfigs.map((sec) => {
         const chip = document.createElement('span');
@@ -612,6 +734,52 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
         chipsEl.appendChild(chip);
         return valSpan;
       });
+
+      const oscCfg = CONFIG.oscillator || null;
+      const rsiMap = new Map();
+      const macdMap = new Map();
+      const sigMap = new Map();
+      const histMap = new Map();
+      if (oscCfg) {
+        oscSepEl.style.display = 'flex';
+        oscWrap.style.display = 'block';
+        oscTitleEl.textContent = oscCfg.title || '';
+        if (oscCfg.type === 'rsi') {
+          (oscCfg.data || []).forEach((pt) => rsiMap.set(pt.time, pt.value));
+        } else if (oscCfg.type === 'macd') {
+          (oscCfg.macd || []).forEach((pt) => macdMap.set(pt.time, pt.value));
+          (oscCfg.signal || []).forEach((pt) => sigMap.set(pt.time, pt.value));
+          (oscCfg.histogram || []).forEach((pt) => histMap.set(pt.time, pt.value));
+        }
+      }
+
+      function updateOscReadout(tKey) {
+        if (!oscCfg) return;
+        const targetKey = tKey || primaryData[primaryData.length - 1].time;
+        if (oscCfg.type === 'rsi') {
+          let val = rsiMap.get(targetKey);
+          if (val === undefined && oscCfg.data.length) {
+            val = oscCfg.data[oscCfg.data.length - 1].value;
+          }
+          if (val === undefined || !Number.isFinite(val)) {
+            oscValEl.textContent = '-';
+            return;
+          }
+          let tag = 'NEUTRAL';
+          let col = '#CBD5E1';
+          if (val >= (oscCfg.overbought || 70)) { tag = 'OVERBOUGHT'; col = '#FF3B69'; }
+          else if (val <= (oscCfg.oversold || 30)) { tag = 'OVERSOLD'; col = '#00E676'; }
+          oscValEl.innerHTML = val.toFixed(1) + ' <span style="color:' + col + ';">• ' + tag + '</span>';
+        } else if (oscCfg.type === 'macd') {
+          const m = macdMap.get(targetKey);
+          const s = sigMap.get(targetKey);
+          const h = histMap.get(targetKey);
+          const mTxt = (m !== undefined && Number.isFinite(m)) ? m.toFixed(2) : '-';
+          const sTxt = (s !== undefined && Number.isFinite(s)) ? s.toFixed(2) : '-';
+          const hTxt = (h !== undefined && Number.isFinite(h)) ? (h >= 0 ? '+' : '') + h.toFixed(2) : '-';
+          oscValEl.textContent = 'MACD: ' + mTxt + '  |  SIG: ' + sTxt + '  |  HIST: ' + hTxt;
+        }
+      }
 
       function getStartIndexForRange(rangeKey) {
         if (!primaryData.length || rangeKey === 'ALL') return 0;
@@ -669,7 +837,8 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
 
         secondaryConfigs.forEach((sec, idx) => {
           const sv = secondaryVals[idx];
-          chipEls[idx].textContent = sv !== null && sv !== undefined ? formatValue(sv, sym, false, false) : '-';
+          const signedChip = CONFIG.valueSuffix === '%';
+          chipEls[idx].textContent = sv !== null && sv !== undefined ? formatValue(sv, sym, signedChip, false) : '-';
         });
 
         deltaPillEl.classList.remove('pos', 'neg', 'neu');
@@ -680,6 +849,12 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           const pctTxt = pct !== null ? ' (' + (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%)' : '';
           deltaPillEl.textContent = formatValue(diff, sym, true, false) + pctTxt + ' Open P/L';
           deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
+          deltaPillEl.style.display = 'inline-flex';
+        } else if (benchIndex >= 0 && secondaryVals[benchIndex] !== null && secondaryVals[benchIndex] !== undefined && val !== null) {
+          const bVal = secondaryVals[benchIndex];
+          const spread = val - bVal;
+          deltaPillEl.textContent = (spread >= 0 ? '+' : '') + spread.toFixed(2) + '% vs Benchmark';
+          deltaPillEl.classList.add(spread > 1e-4 ? 'pos' : (spread < -1e-4 ? 'neg' : 'neu'));
           deltaPillEl.style.display = 'inline-flex';
         } else if (!isHover && primaryData.length >= 2) {
           const startIdx = getStartIndexForRange(activeRange);
@@ -742,14 +917,23 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
       function renderDefaultHeader() {
         const lastPt = primaryData[primaryData.length - 1];
         updateHeader(lastPt, getLatestSecondaryValues(), TF_LABELS[activeRange] || '', false);
+        updateOscReadout(lastPt.time);
       }
 
       renderDefaultHeader();
 
       let chart = null;
+      let oscChart = null;
       let primarySeries = null;
       let secondarySeriesObjs = [];
       let initializedRange = false;
+      let isSyncingRange = false;
+
+      function resolveLineStyle(LWC, styleName) {
+        if (styleName === 'dashed') return (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2;
+        if (styleName === 'dotted') return (LWC.LineStyle && LWC.LineStyle.Dotted) ?? 1;
+        return (LWC.LineStyle && LWC.LineStyle.Solid) ?? 0;
+      }
 
       function applyTimeframe(rangeKey) {
         if (!chart) return;
@@ -766,6 +950,10 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
                 to: primaryData[primaryData.length - 1].time,
               });
             }
+          }
+          if (oscChart) {
+            const lr = chart.timeScale().getVisibleLogicalRange();
+            if (lr) oscChart.timeScale().setVisibleLogicalRange(lr);
           }
         } catch (err) {
           try { chart.timeScale().fitContent(); } catch (e) {}
@@ -785,6 +973,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
         if (chart || !window.LightweightCharts) return;
         const LWC = window.LightweightCharts;
         const sym = CONFIG.currencySymbol || '$';
+        const hasVol = Array.isArray(CONFIG.volumeData) && CONFIG.volumeData.length > 0;
 
         chart = LWC.createChart(canvasWrap, {
           width: w,
@@ -802,7 +991,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           },
           rightPriceScale: {
             borderVisible: false,
-            scaleMargins: { top: 0.12, bottom: 0.08 },
+            scaleMargins: hasVol ? { top: 0.10, bottom: 0.25 } : { top: 0.12, bottom: 0.08 },
           },
           timeScale: {
             borderVisible: false,
@@ -810,6 +999,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
             fixLeftEdge: true,
             fixRightEdge: true,
             timeVisible: false,
+            visible: !oscCfg,
           },
           crosshair: {
             mode: CONFIG.chartType === 'candlestick'
@@ -876,6 +1066,20 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           primarySeries.setData(primaryData);
         }
 
+        if (hasVol) {
+          const volSeries = chart.addHistogramSeries({
+            priceFormat: { type: 'volume' },
+            priceScaleId: 'volume',
+            lastValueVisible: false,
+            priceLineVisible: false,
+          });
+          chart.priceScale('volume').applyOptions({
+            scaleMargins: { top: 0.78, bottom: 0.0 },
+            borderVisible: false,
+          });
+          volSeries.setData(CONFIG.volumeData);
+        }
+
         if (CONFIG.showZeroLine && primarySeries) {
           primarySeries.createPriceLine({
             price: 0,
@@ -887,10 +1091,20 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           });
         }
 
+        (CONFIG.priceLines || []).forEach((pl) => {
+          if (!primarySeries) return;
+          primarySeries.createPriceLine({
+            price: pl.price,
+            color: pl.color || '#FFAB00',
+            lineWidth: pl.line_width || 1.5,
+            lineStyle: resolveLineStyle(LWC, pl.line_style || 'dashed'),
+            axisLabelVisible: true,
+            title: pl.title || '',
+          });
+        });
+
         secondarySeriesObjs = secondaryConfigs.map((sec) => {
-          const lineStyle = sec.line_style === 'dashed'
-            ? ((LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2)
-            : ((LWC.LineStyle && LWC.LineStyle.Solid) ?? 0);
+          const lineStyle = resolveLineStyle(LWC, sec.line_style);
           const lineType = sec.line_type === 'steps'
             ? ((LWC.LineType && LWC.LineType.WithSteps) ?? 1)
             : ((LWC.LineType && LWC.LineType.Curved) ?? 2);
@@ -914,6 +1128,137 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           } catch (e) {}
         }
 
+        if (oscCfg) {
+          const oscRect = oscWrap.getBoundingClientRect();
+          const ow = Math.max(Math.floor(oscRect.width), w);
+          const oh = Math.max(Math.floor(oscRect.height), 110);
+          oscChart = LWC.createChart(oscWrap, {
+            width: ow,
+            height: oh,
+            layout: {
+              background: { type: (LWC.ColorType && LWC.ColorType.Solid) || 'solid', color: '#141824' },
+              textColor: '#9AA4B2',
+              fontFamily: "'SF Mono', 'Roboto Mono', ui-monospace, monospace",
+              fontSize: 10,
+              attributionLogo: false,
+            },
+            grid: {
+              vertLines: { visible: false },
+              horzLines: { color: 'rgba(148, 163, 184, 0.06)' },
+            },
+            rightPriceScale: {
+              borderVisible: false,
+              scaleMargins: { top: 0.12, bottom: 0.12 },
+            },
+            timeScale: {
+              borderVisible: false,
+              rightOffset: 4,
+              fixLeftEdge: true,
+              fixRightEdge: true,
+              timeVisible: false,
+            },
+            crosshair: {
+              mode: (LWC.CrosshairMode && LWC.CrosshairMode.Magnet) ?? 1,
+              vertLine: {
+                color: 'rgba(154, 164, 178, 0.35)',
+                width: 1,
+                style: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+                labelBackgroundColor: '#242B3D',
+              },
+              horzLine: {
+                color: 'rgba(154, 164, 178, 0.35)',
+                width: 1,
+                style: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+                labelBackgroundColor: '#242B3D',
+              },
+            },
+            localization: {
+              locale: 'en-US',
+              timeFormatter: formatTimeStr,
+            },
+            handleScroll: {
+              mouseWheel: false,
+              pressedMouseMove: true,
+              horzTouchDrag: true,
+              vertTouchDrag: false,
+            },
+            handleScale: {
+              mouseWheel: false,
+              pinch: true,
+              axisPressedMouseMove: { time: true, price: false },
+              axisDoubleClickReset: { time: true, price: true },
+            },
+          });
+
+          if (oscCfg.type === 'rsi') {
+            const rsiSeries = oscChart.addLineSeries({
+              color: '#00B0FF',
+              lineWidth: 2,
+              priceLineVisible: false,
+              lastValueVisible: true,
+            });
+            rsiSeries.setData(oscCfg.data || []);
+            rsiSeries.createPriceLine({
+              price: oscCfg.overbought || 70,
+              color: 'rgba(255, 59, 105, 0.55)',
+              lineWidth: 1,
+              lineStyle: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+              axisLabelVisible: true,
+              title: '70',
+            });
+            rsiSeries.createPriceLine({
+              price: oscCfg.oversold || 30,
+              color: 'rgba(0, 230, 118, 0.55)',
+              lineWidth: 1,
+              lineStyle: (LWC.LineStyle && LWC.LineStyle.Dashed) ?? 2,
+              axisLabelVisible: true,
+              title: '30',
+            });
+          } else if (oscCfg.type === 'macd') {
+            const histSeries = oscChart.addHistogramSeries({
+              priceLineVisible: false,
+              lastValueVisible: false,
+            });
+            histSeries.setData(oscCfg.histogram || []);
+            const macdLine = oscChart.addLineSeries({
+              color: '#2962FF',
+              lineWidth: 1.8,
+              priceLineVisible: false,
+              lastValueVisible: true,
+            });
+            macdLine.setData(oscCfg.macd || []);
+            const sigLine = oscChart.addLineSeries({
+              color: '#FFAB00',
+              lineWidth: 1.5,
+              priceLineVisible: false,
+              lastValueVisible: false,
+            });
+            sigLine.setData(oscCfg.signal || []);
+          }
+
+          chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+            if (!oscChart || isSyncingRange || !range) return;
+            isSyncingRange = true;
+            try { oscChart.timeScale().setVisibleLogicalRange(range); } catch (e) {}
+            finally { isSyncingRange = false; }
+          });
+
+          oscChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+            if (!chart || isSyncingRange || !range) return;
+            isSyncingRange = true;
+            try { chart.timeScale().setVisibleLogicalRange(range); } catch (e) {}
+            finally { isSyncingRange = false; }
+          });
+
+          oscChart.subscribeCrosshairMove((param) => {
+            if (!param || !param.time) {
+              updateOscReadout(null);
+              return;
+            }
+            updateOscReadout(timeKey(param.time));
+          });
+        }
+
         chart.subscribeCrosshairMove((param) => {
           if (!param || !param.time || !param.point || param.point.x < 0 || param.point.y < 0) {
             renderDefaultHeader();
@@ -931,6 +1276,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
             return secondaryMaps[idx].has(tKey) ? secondaryMaps[idx].get(tKey) : null;
           });
           updateHeader(Object.assign({}, pData, { time: tKey }), secVals, '', true);
+          updateOscReadout(tKey);
         });
 
         canvasWrap.addEventListener('dblclick', () => {
@@ -960,6 +1306,13 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
                   initChart(nw, nh);
                 } else {
                   chart.applyOptions({ width: nw, height: nh });
+                  if (oscChart) {
+                    const oRect = oscWrap.getBoundingClientRect();
+                    oscChart.applyOptions({
+                      width: Math.max(Math.floor(oRect.width), nw),
+                      height: Math.max(Math.floor(oRect.height), 110),
+                    });
+                  }
                   if (!initializedRange) {
                     initializedRange = true;
                     applyTimeframe(activeRange);
@@ -976,6 +1329,13 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
             const r2 = canvasWrap.getBoundingClientRect();
             if (chart && r2.width > 20 && r2.height > 20) {
               chart.applyOptions({ width: Math.floor(r2.width), height: Math.floor(r2.height) });
+            }
+            if (oscChart) {
+              const oRect = oscWrap.getBoundingClientRect();
+              oscChart.applyOptions({
+                width: Math.max(Math.floor(oRect.width), Math.floor(r2.width)),
+                height: Math.max(Math.floor(oRect.height), 110),
+              });
             }
           });
         }
@@ -1028,6 +1388,9 @@ def render_terminal_timeseries_chart(
     primary_color: str | None = None,
     secondary_series: list[dict] | None = None,
     markers: list[dict] | None = None,
+    volume_data: list[dict] | None = None,
+    price_lines: list[dict] | None = None,
+    oscillator: dict | None = None,
     show_timeframes: bool = True,
     show_zero_line: bool = False,
     privacy_mode: bool = False,
@@ -1095,14 +1458,26 @@ def render_terminal_timeseries_chart(
         if not show_timeframes and sec_name:
             passive_tags.append({"label": sec_name, "color": sec_color})
 
+    cleaned_price_lines = _clean_price_lines(price_lines)
+    if not show_timeframes:
+        for pl in cleaned_price_lines:
+            if pl.get("title"):
+                passive_tags.append({"label": pl["title"], "color": pl["color"]})
+
     cleaned_markers = _clean_markers(markers or [])
     if not show_timeframes and cleaned_markers:
         has_buy = any(m["shape"] == "arrowUp" for m in cleaned_markers)
+        has_drip = any(m["shape"] == "circle" for m in cleaned_markers)
         has_sell = any(m["shape"] == "arrowDown" for m in cleaned_markers)
         if has_buy:
             passive_tags.append({"label": "BUY", "color": "#00E676"})
+        if has_drip:
+            passive_tags.append({"label": "DRIP (DIV)", "color": "#00B0FF"})
         if has_sell:
             passive_tags.append({"label": "SELL", "color": "#FF3B69"})
+
+    cleaned_volume = _clean_histogram_points(volume_data)
+    cleaned_osc = _clean_oscillator(oscillator)
 
     payload = {
         "title": title or "",
@@ -1117,6 +1492,9 @@ def render_terminal_timeseries_chart(
         "bottomColor": _hex_to_rgba(resolved_color, 0.0),
         "secondarySeries": cleaned_secondary,
         "markers": cleaned_markers,
+        "volumeData": cleaned_volume,
+        "priceLines": cleaned_price_lines,
+        "oscillator": cleaned_osc,
         "showTimeframes": bool(show_timeframes),
         "showZeroLine": bool(show_zero_line),
         "privacyMode": bool(privacy_mode),

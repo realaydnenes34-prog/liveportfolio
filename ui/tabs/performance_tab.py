@@ -1,10 +1,23 @@
+import html
+import math
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from config.settings import BENCHMARK_OPTIONS, PLOTLY_CONFIG
-from core.formatters import PRIVACY_MASK, fmt_currency
+from config.settings import (
+    ASSET_METADATA,
+    ASSET_NAMES,
+    BENCHMARK_OPTIONS,
+    PLOTLY_CONFIG,
+    RISK_FREE_RATE,
+)
+from core.analytics import (
+    compute_trade_scorecard,
+    compute_twr_and_risk,
+    compute_xirr,
+)
+from core.formatters import PRIVACY_MASK, badge_class, fmt_currency
 from services.market_data import fetch_historical_chart_data
 from ui.charts import (
     apply_dark_plotly_theme,
@@ -13,14 +26,24 @@ from ui.charts import (
 )
 
 
+def _fmt_date_short(dt) -> str:
+    if dt is None:
+        return "-"
+    try:
+        return pd.Timestamp(dt).strftime("%b %d, %Y")
+    except Exception:
+        return str(dt)
+
+
 def render_performance_tab(
     portfolio_transactions: dict,
+    df: pd.DataFrame,
     benchmark_choice: str,
     fx_multiplier: float,
     curr_symbol: str,
     privacy_mode: bool,
 ) -> None:
-    """Render Tab 2: Cumulative net profit, portfolio vs cost, benchmark ref, and heatmap."""
+    """Render Tab 2: Institutional TWR/XIRR, Risk/Drawdown, Benchmark Alpha/Beta, Scorecard & Heatmap."""
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
     df_history = fetch_historical_chart_data(portfolio_transactions, selected_b_ticker)
 
@@ -28,7 +51,301 @@ def render_performance_tab(
         st.info("No historical performance data available.")
         return
 
-    # 1. Cumulative Net Profit
+    active_value_usd = (
+        float(df["Current Value"].sum()) / fx_multiplier
+        if (df is not None and not df.empty and fx_multiplier > 0)
+        else 0.0
+    )
+
+    twr_res = compute_twr_and_risk(
+        df_history, portfolio_transactions, risk_free_rate=RISK_FREE_RATE
+    )
+    series_df = twr_res["series"]
+    m = twr_res["metrics"]
+    xirr_pct = compute_xirr(portfolio_transactions, active_value_usd)
+    scorecard = compute_trade_scorecard(portfolio_transactions, ASSET_NAMES)
+
+    # 1. Institutional Performance & Risk KPI Strip
+    twr_cls = badge_class(m["twr_total_pct"])
+    xirr_val_str = f"{xirr_pct:+.2f}%" if xirr_pct is not None else "N/A"
+    xirr_cls = badge_class(xirr_pct) if xirr_pct is not None else "neu-badge"
+    dd_cls = "neg-badge" if m["max_drawdown_pct"] < -1e-4 else "neu-badge"
+    sharpe_cls = (
+        "pos-badge"
+        if m["sharpe_ratio"] >= 1.0
+        else ("neu-badge" if m["sharpe_ratio"] >= 0 else "neg-badge")
+    )
+    wr_cls = "pos-badge" if scorecard["win_rate_pct"] >= 50.0 else "neg-badge"
+
+    pf = scorecard["profit_factor"]
+    pf_str = "∞" if math.isinf(pf) else f"{pf:.2f}"
+    pf_cls = "pos-badge" if pf >= 1.5 else ("neu-badge" if pf >= 1.0 else "neg-badge")
+
+    peak_lbl = _fmt_date_short(m["peak_date"])
+    trough_lbl = _fmt_date_short(m["trough_date"])
+    rec_txt = (
+        f"Recovered {m['recovery_days']}d"
+        if m["recovery_days"] is not None
+        else f"Current DD: {m['current_drawdown_pct']:.2f}%"
+    )
+
+    risk_kpi_html = "".join(
+        [
+            '<div class="kpi-grid">',
+            f'<div class="kpi-card"><div class="kpi-title">Time-Weighted Return (TWR)</div><div class="kpi-value">{m["twr_total_pct"]:+.2f}%</div><div class="kpi-sub {twr_cls}">Annualized: {m["twr_ann_pct"]:+.2f}%</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Money-Weighted (XIRR)</div><div class="kpi-value">{xirr_val_str}</div><div class="kpi-sub {xirr_cls}">Cash-Flow Adjusted IRR</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Max Drawdown</div><div class="kpi-value">{m["max_drawdown_pct"]:.2f}%</div><div class="kpi-sub {dd_cls}">{peak_lbl} &rarr; {trough_lbl}</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Sharpe / Sortino</div><div class="kpi-value">{m["sharpe_ratio"]:.2f} / {m["sortino_ratio"]:.2f}</div><div class="kpi-sub {sharpe_cls}">Ann. Vol: {m["ann_vol_pct"]:.1f}% &bull; Rf 4.0%</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Realized Win Rate</div><div class="kpi-value">{scorecard["win_rate_pct"]:.1f}%</div><div class="kpi-sub {wr_cls}">{scorecard["wins"]}W / {scorecard["losses"]}L &bull; Avg {scorecard["avg_holding_days"]:.0f}d</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Profit Factor</div><div class="kpi-value">{pf_str}</div><div class="kpi-sub {pf_cls}">Payoff Ratio: {scorecard["payoff_ratio"]:.2f}x</div></div>',
+            "</div>",
+        ]
+    )
+    st.markdown(risk_kpi_html, unsafe_allow_html=True)
+
+    # 2. Portfolio TWR vs. Benchmark Overlay + Alpha/Beta Strip
+    twr_points = [
+        {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
+        for dt, val in series_df["TWR_Pct"].dropna().items()
+    ]
+
+    if selected_b_ticker:
+        if (
+            "Benchmark_Pct" in series_df.columns
+            and not series_df["Benchmark_Pct"].dropna().empty
+        ):
+            bench_points = [
+                {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
+                for dt, val in series_df["Benchmark_Pct"].dropna().items()
+            ]
+            spread = m["relative_spread_pct"] or 0.0
+            bench_tot = m["benchmark_total_pct"] or 0.0
+            beta_val = m["beta"] if m["beta"] is not None else 0.0
+            alpha_val = m["alpha_ann_pct"] if m["alpha_ann_pct"] is not None else 0.0
+
+            spread_cls = "pos" if spread > 1e-4 else ("neg" if spread < -1e-4 else "")
+            alpha_cls = "pos" if alpha_val > 1e-4 else ("neg" if alpha_val < -1e-4 else "")
+
+            bench_strip_html = "".join(
+                [
+                    '<div class="benchmark-strip">',
+                    f'<div class="bench-item"><span class="bench-lbl">Portfolio TWR</span><span class="bench-val">{m["twr_total_pct"]:+.2f}%</span><span class="bench-sub">Ann: {m["twr_ann_pct"]:+.2f}%</span></div>',
+                    f'<div class="bench-item"><span class="bench-lbl">{html.escape(benchmark_choice)}</span><span class="bench-val">{bench_tot:+.2f}%</span><span class="bench-sub">Same Timeline</span></div>',
+                    f'<div class="bench-item"><span class="bench-lbl">Excess Return (Spread)</span><span class="bench-val {spread_cls}">{spread:+.2f}%</span><span class="bench-sub">{"Outperformance" if spread >= 0 else "Underperformance"}</span></div>',
+                    f'<div class="bench-item"><span class="bench-lbl">Beta / Ann. Alpha</span><span class="bench-val {alpha_cls}">{beta_val:.2f} / {alpha_val:+.2f}%</span><span class="bench-sub">Calmar: {m["calmar_ratio"]:.2f}</span></div>',
+                    "</div>",
+                ]
+            )
+            st.markdown(bench_strip_html, unsafe_allow_html=True)
+
+            render_terminal_timeseries_chart(
+                title=f"PORTFOLIO TWR VS. {benchmark_choice.upper()}",
+                subtitle="Time-Weighted Return (%) overlaid against selected market benchmark",
+                series_data=twr_points,
+                chart_type="area",
+                currency_symbol="",
+                signed_value=True,
+                primary_name="Portfolio TWR",
+                primary_color="#2962FF",
+                secondary_series=[
+                    {
+                        "name": benchmark_choice,
+                        "data": bench_points,
+                        "color": "#FFAB00",
+                        "line_style": "dashed",
+                        "line_type": "curved",
+                        "line_width": 2.0,
+                        "role": "benchmark",
+                    }
+                ],
+                show_timeframes=True,
+                show_zero_line=True,
+                privacy_mode=False,
+                value_suffix="%",
+                height=430,
+            )
+        else:
+            st.warning(
+                f"Benchmark data for {benchmark_choice} is temporarily unavailable."
+            )
+    else:
+        render_terminal_timeseries_chart(
+            title="PORTFOLIO TIME-WEIGHTED RETURN (TWR)",
+            subtitle="Cash-flow adjusted cumulative return (%) • Select a benchmark in the sidebar for Alpha & Beta overlay",
+            series_data=twr_points,
+            chart_type="area",
+            currency_symbol="",
+            signed_value=True,
+            primary_name="Portfolio TWR",
+            primary_color="#2962FF",
+            show_timeframes=True,
+            show_zero_line=True,
+            privacy_mode=False,
+            value_suffix="%",
+            height=410,
+        )
+
+    # 3. Underwater Drawdown Curve
+    dd_points = [
+        {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
+        for dt, val in series_df["Drawdown_Pct"].dropna().items()
+    ]
+    render_terminal_timeseries_chart(
+        title="DRAWDOWN (UNDERWATER CURVE)",
+        subtitle=f"Max Drawdown: {m['max_drawdown_pct']:.2f}% ({peak_lbl} → {trough_lbl}) • {rec_txt} • Calmar: {m['calmar_ratio']:.2f}",
+        series_data=dd_points,
+        chart_type="area",
+        currency_symbol="",
+        signed_value=True,
+        primary_name="Drawdown",
+        primary_color="#FF3B69",
+        show_timeframes=True,
+        show_zero_line=True,
+        privacy_mode=False,
+        value_suffix="%",
+        height=320,
+    )
+
+    # 4. Realized Trade Execution Scorecard
+    if scorecard["total_sells"] > 0:
+        sc_col1, sc_col2 = st.columns([1.0, 1.35])
+
+        with sc_col1:
+            best = scorecard["best_trade"]
+            worst = scorecard["worst_trade"]
+
+            def _short_name(tkr: str, fallback: str) -> str:
+                return ASSET_METADATA.get(tkr, {}).get(
+                    "short", fallback.split(" • ")[0]
+                )
+
+            best_name = html.escape(_short_name(best["ticker"], best["asset"]))
+            worst_name = html.escape(_short_name(worst["ticker"], worst["asset"]))
+
+            best_val_str = (
+                f"{fmt_currency(best['pnl_usd'] * fx_multiplier, curr_symbol, privacy_mode)} "
+                f"({best['roi_pct']:+.1f}%)"
+            )
+            worst_val_str = (
+                f"{fmt_currency(worst['pnl_usd'] * fx_multiplier, curr_symbol, privacy_mode)} "
+                f"({worst['roi_pct']:+.1f}%)"
+            )
+            avg_win_str = (
+                f"{fmt_currency(scorecard['avg_win_usd'] * fx_multiplier, curr_symbol, privacy_mode)} "
+                f"({scorecard['avg_win_pct']:+.1f}%)"
+            )
+            avg_loss_amt = (
+                PRIVACY_MASK
+                if privacy_mode
+                else f"-{curr_symbol}{scorecard['avg_loss_usd'] * fx_multiplier:,.2f}"
+            )
+            avg_loss_str = f"{avg_loss_amt} ({scorecard['avg_loss_pct']:+.1f}%)"
+
+            scorecard_html = "".join(
+                [
+                    '<div class="scorecard-panel">',
+                    '<div class="chart-card-titles">',
+                    '<div class="chart-card-title">REALIZED TRADE EXECUTION SCORECARD</div>',
+                    f'<div class="chart-card-sub">{scorecard["total_sells"]} sell executions ({scorecard["wins"]} wins, {scorecard["losses"]} losses)</div>',
+                    "</div>",
+                    '<div class="trade-hl-row">',
+                    '<div class="trade-hl-left"><span class="trade-hl-kicker">Best Realized Trade</span>'
+                    f'<span class="trade-hl-name">{best_name}</span>'
+                    f'<span class="trade-hl-meta">{best["date"]} &bull; {best["holding_days"]}d hold</span></div>',
+                    f'<div class="trade-hl-val pos">{best_val_str}</div>',
+                    "</div>",
+                    '<div class="trade-hl-row">',
+                    '<div class="trade-hl-left"><span class="trade-hl-kicker">Worst Realized Trade</span>'
+                    f'<span class="trade-hl-name">{worst_name}</span>'
+                    f'<span class="trade-hl-meta">{worst["date"]} &bull; {worst["holding_days"]}d hold</span></div>',
+                    f'<div class="trade-hl-val neg">{worst_val_str}</div>',
+                    "</div>",
+                    '<div class="trade-hl-row">',
+                    '<div class="trade-hl-left"><span class="trade-hl-kicker">Avg Winning Trade</span>'
+                    f'<span class="trade-hl-meta">{scorecard["wins"]} profitable exits</span></div>',
+                    f'<div class="trade-hl-val pos">{avg_win_str}</div>',
+                    "</div>",
+                    '<div class="trade-hl-row">',
+                    '<div class="trade-hl-left"><span class="trade-hl-kicker">Avg Losing Trade</span>'
+                    f'<span class="trade-hl-meta">{scorecard["losses"]} losing exits</span></div>',
+                    f'<div class="trade-hl-val neg">{avg_loss_str}</div>',
+                    "</div>",
+                    '<div class="trade-hl-row">',
+                    '<div class="trade-hl-left"><span class="trade-hl-kicker">Holding &amp; Payoff Efficiency</span>'
+                    f'<span class="trade-hl-meta">Avg Hold: {scorecard["avg_holding_days"]:.0f} days</span></div>',
+                    f'<div class="trade-hl-val">{scorecard["payoff_ratio"]:.2f}x Payoff</div>',
+                    "</div>",
+                    "</div>",
+                ]
+            )
+            st.markdown(scorecard_html, unsafe_allow_html=True)
+
+        with sc_col2:
+            with st.container(key="chart_card_scorecard"):
+                render_chart_card_header(
+                    "REALIZED TRADE ROI (%) BY EXECUTION",
+                    "Percentage return per closed or partial sale execution",
+                )
+                trades_df = pd.DataFrame(scorecard["trades"])
+                trades_df["Short"] = trades_df["ticker"].map(
+                    lambda t: ASSET_METADATA.get(t, {}).get("short", t)
+                )
+                trades_df["Label"] = [
+                    f"{row['Short']} ({row['date'][2:]})"
+                    for _, row in trades_df.iterrows()
+                ]
+                trades_df["PnL_Str"] = [
+                    PRIVACY_MASK
+                    if privacy_mode
+                    else fmt_currency(p * fx_multiplier, curr_symbol)
+                    for p in trades_df["pnl_usd"]
+                ]
+                bar_colors = [
+                    "#00E676" if r >= 0 else "#FF3B69" for r in trades_df["roi_pct"]
+                ]
+
+                fig_sc = go.Figure(
+                    go.Bar(
+                        x=trades_df["Label"],
+                        y=trades_df["roi_pct"],
+                        marker_color=bar_colors,
+                        customdata=np.stack(
+                            [
+                                trades_df["asset"],
+                                trades_df["date"],
+                                trades_df["holding_days"],
+                                trades_df["PnL_Str"],
+                            ],
+                            axis=-1,
+                        ),
+                        hovertemplate=(
+                            "<b>%{customdata[0]}</b><br>"
+                            "Date: %{customdata[1]} (Hold: %{customdata[2]}d)<br>"
+                            "Trade ROI: %{y:+.2f}%<br>"
+                            "Net P/L: %{customdata[3]}<extra></extra>"
+                        ),
+                    )
+                )
+                fig_sc.update_layout(
+                    showlegend=False,
+                    xaxis_title="",
+                    yaxis_title="Realized ROI (%)",
+                    yaxis=dict(
+                        zeroline=True,
+                        zerolinecolor="rgba(148, 163, 184, 0.35)",
+                        zerolinewidth=1.5,
+                    ),
+                    xaxis=dict(tickangle=-35, automargin=True),
+                )
+                apply_dark_plotly_theme(
+                    fig_sc,
+                    height=380,
+                    margin=dict(t=10, b=30, l=10, r=10),
+                    lock_axes=True,
+                )
+                st.plotly_chart(fig_sc, use_container_width=True, config=PLOTLY_CONFIG)
+
+    # 5. Cumulative Net Profit
     profit_series = (df_history["Total_Net_Profit"] * fx_multiplier).dropna()
     profit_points = [
         {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
@@ -45,10 +362,10 @@ def render_performance_tab(
         show_timeframes=True,
         show_zero_line=True,
         privacy_mode=privacy_mode,
-        height=445,
+        height=430,
     )
 
-    # 2. Active Portfolio Value vs Invested Cost Basis
+    # 6. Active Portfolio Value vs Invested Cost Basis
     val_series = (df_history["Active_Value"] * fx_multiplier).dropna()
     cost_series = (df_history["Active_Cost"] * fx_multiplier).dropna()
     val_points = [
@@ -81,36 +398,10 @@ def render_performance_tab(
         ],
         show_timeframes=True,
         privacy_mode=privacy_mode,
-        height=460,
+        height=440,
     )
 
-    # 3. Benchmark Reference Performance (when selected in sidebar)
-    if selected_b_ticker:
-        if "Benchmark (%)" in df_history.columns and not df_history["Benchmark (%)"].dropna().empty:
-            bench_series = df_history["Benchmark (%)"].dropna()
-            bench_points = [
-                {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
-                for dt, val in bench_series.items()
-            ]
-            render_terminal_timeseries_chart(
-                title=f"BENCHMARK REFERENCE • {benchmark_choice.upper()}",
-                subtitle="Cumulative benchmark return (%) over portfolio timeline • TWR/XIRR alpha overlay coming in Phase 2",
-                series_data=bench_points,
-                chart_type="area",
-                currency_symbol="",
-                signed_value=True,
-                primary_name=benchmark_choice,
-                primary_color="#00B0FF",
-                show_timeframes=True,
-                show_zero_line=True,
-                privacy_mode=False,
-                value_suffix="%",
-                height=400,
-            )
-        else:
-            st.warning(f"Benchmark data for {benchmark_choice} is temporarily unavailable.")
-
-    # 4. Monthly Net Return Heatmap
+    # 7. Monthly Net Return Heatmap
     monthly_cum = (df_history["Total_Net_Profit"] * fx_multiplier).resample("ME").last()
     monthly_delta = monthly_cum.diff()
     monthly_delta.iloc[0] = monthly_cum.iloc[0]
@@ -138,14 +429,15 @@ def render_performance_tab(
         "Dec",
     ]
     pivot_hm = df_hm.pivot(index="Year", columns="Month", values="Net_PnL")
-    for m in range(1, 13):
-        if m not in pivot_hm.columns:
-            pivot_hm[m] = np.nan
+    for mo in range(1, 13):
+        if mo not in pivot_hm.columns:
+            pivot_hm[mo] = np.nan
     pivot_hm = pivot_hm[range(1, 13)]
     pivot_hm.columns = month_names
 
     z_vals = pivot_hm.values
     if privacy_mode:
+
         def _masked_cell(v):
             if v > 0.05:
                 return "+•••"

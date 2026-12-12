@@ -1,0 +1,536 @@
+from datetime import date, datetime
+import math
+import numpy as np
+import pandas as pd
+
+from config.settings import RISK_FREE_RATE
+
+
+def compute_xirr(
+    portfolio_transactions: dict,
+    active_portfolio_value_usd: float,
+    as_of_date: date | None = None,
+) -> float | None:
+    """Compute money-weighted annualized return (XIRR %) from external USD cash flows."""
+    by_day: dict[date, float] = {}
+    max_tx_dt: date | None = None
+
+    for _ticker, txs in portfolio_transactions.items():
+        for tx in txs:
+            dt = datetime.strptime(tx["Date"], "%Y-%m-%d").date()
+            if max_tx_dt is None or dt > max_tx_dt:
+                max_tx_dt = dt
+            action = str(tx.get("Action", "BUY")).upper()
+
+            if action == "BUY":
+                cf = -float(tx.get("Total_Cost", 0.0))
+            elif action == "SELL":
+                if "Net_Proceeds" in tx:
+                    cf = float(tx["Net_Proceeds"])
+                else:
+                    cf = abs(float(tx.get("Total_Cost", 0.0))) + float(
+                        tx.get("Realized_Profit", 0.0)
+                    )
+            elif action == "DIVIDEND" and float(tx.get("Quantity", 0.0)) == 0.0:
+                cf = float(tx.get("Dividend", 0.0))
+            else:
+                # DRIP stays internal and is reflected in terminal value
+                cf = 0.0
+
+            if abs(cf) > 1e-9:
+                by_day[dt] = by_day.get(dt, 0.0) + cf
+
+    if not by_day:
+        return None
+
+    terminal_dt = as_of_date or date.today()
+    if max_tx_dt is not None and terminal_dt < max_tx_dt:
+        terminal_dt = max_tx_dt
+
+    if active_portfolio_value_usd > 1e-4:
+        by_day[terminal_dt] = by_day.get(terminal_dt, 0.0) + float(
+            active_portfolio_value_usd
+        )
+
+    flows = sorted(
+        ((dt, amt) for dt, amt in by_day.items() if abs(amt) > 1e-9),
+        key=lambda x: x[0],
+    )
+    if len(flows) < 2:
+        return None
+
+    has_pos = any(amt > 0 for _, amt in flows)
+    has_neg = any(amt < 0 for _, amt in flows)
+    if not (has_pos and has_neg):
+        return None
+
+    d0 = flows[0][0]
+    if (flows[-1][0] - d0).days < 1:
+        return None
+
+    t_flows = [((dt - d0).days / 365.0, amt) for dt, amt in flows]
+
+    def _npv(rate: float) -> float:
+        base = 1.0 + rate
+        if base <= 1e-9:
+            return float("inf")
+        total = 0.0
+        for t_yr, amt in t_flows:
+            try:
+                total += amt / (base**t_yr)
+            except OverflowError:
+                return float("inf") if amt > 0 else float("-inf")
+        return total
+
+    def _dnpv(rate: float) -> float:
+        base = 1.0 + rate
+        if base <= 1e-9:
+            return 0.0
+        total = 0.0
+        for t_yr, amt in t_flows:
+            if t_yr == 0.0:
+                continue
+            try:
+                total -= (t_yr * amt) / (base ** (t_yr + 1.0))
+            except OverflowError:
+                continue
+        return total
+
+    # Newton-Raphson with safe bounds
+    rate = 0.15
+    for _ in range(50):
+        f_val = _npv(rate)
+        if not math.isfinite(f_val):
+            break
+        if abs(f_val) < 1e-7:
+            return rate * 100.0
+        df_val = _dnpv(rate)
+        if abs(df_val) < 1e-12:
+            break
+        next_rate = rate - f_val / df_val
+        if next_rate <= -0.99 or next_rate > 10.0 or not math.isfinite(next_rate):
+            break
+        if abs(next_rate - rate) < 1e-8:
+            return next_rate * 100.0
+        rate = next_rate
+
+    # Bisection fallback across [-0.99, 10.0]
+    lo, hi = -0.99, 10.0
+    f_lo, f_hi = _npv(lo), _npv(hi)
+    if not (math.isfinite(f_lo) and math.isfinite(f_hi)):
+        # Narrow upper/lower away from singularity
+        lo = -0.95
+        f_lo = _npv(lo)
+    if f_lo * f_hi > 0:
+        # Scan sub-grid for sign change
+        grid = [-0.95 + i * 0.05 for i in range(220)]
+        found = False
+        prev_r = grid[0]
+        prev_f = _npv(prev_r)
+        for r_cand in grid[1:]:
+            cur_f = _npv(r_cand)
+            if math.isfinite(prev_f) and math.isfinite(cur_f) and prev_f * cur_f <= 0:
+                lo, hi = prev_r, r_cand
+                f_lo, f_hi = prev_f, cur_f
+                found = True
+                break
+            prev_r, prev_f = r_cand, cur_f
+        if not found:
+            return None
+
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        f_mid = _npv(mid)
+        if not math.isfinite(f_mid):
+            return None
+        if abs(f_mid) < 1e-7 or (hi - lo) < 1e-8:
+            return mid * 100.0
+        if f_lo * f_mid <= 0:
+            hi = mid
+        else:
+            lo = mid
+            f_lo = f_mid
+
+    return 0.5 * (lo + hi) * 100.0
+
+
+def compute_twr_and_risk(
+    df_history: pd.DataFrame,
+    portfolio_transactions: dict,
+    risk_free_rate: float = RISK_FREE_RATE,
+) -> dict:
+    """Compute cash-flow-adjusted daily TWR series, drawdown, Sharpe, Sortino, and Benchmark Alpha/Beta."""
+    empty_metrics = {
+        "twr_total_pct": 0.0,
+        "twr_ann_pct": 0.0,
+        "ann_vol_pct": 0.0,
+        "max_drawdown_pct": 0.0,
+        "current_drawdown_pct": 0.0,
+        "peak_date": None,
+        "trough_date": None,
+        "recovery_date": None,
+        "recovery_days": None,
+        "sharpe_ratio": 0.0,
+        "sortino_ratio": 0.0,
+        "calmar_ratio": 0.0,
+        "beta": None,
+        "alpha_ann_pct": None,
+        "benchmark_total_pct": None,
+        "relative_spread_pct": None,
+        "active_days": 0,
+    }
+    if df_history is None or df_history.empty:
+        return {"series": pd.DataFrame(), "metrics": empty_metrics}
+
+    idx = df_history.index
+    daily_buys = pd.Series(0.0, index=idx)
+    for _ticker, txs in portfolio_transactions.items():
+        for tx in txs:
+            if str(tx.get("Action", "")).upper() == "BUY":
+                tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+                pos = int(idx.searchsorted(tx_dt))
+                if pos < len(idx):
+                    daily_buys.iloc[pos] += float(tx.get("Total_Cost", 0.0))
+
+    total_net = df_history["Total_Net_Profit"].astype(float)
+    delta_pnl = total_net.diff()
+    delta_pnl.iloc[0] = total_net.iloc[0]
+    delta_pnl = delta_pnl.fillna(0.0)
+
+    prev_val = df_history["Active_Value"].astype(float).shift(1).fillna(0.0)
+    active_cost = df_history["Active_Cost"].astype(float)
+    cap_base = np.maximum(prev_val + daily_buys.to_numpy(), active_cost.to_numpy())
+
+    raw_r = np.where(cap_base >= 1.0, delta_pnl.to_numpy() / cap_base, 0.0)
+    r = np.clip(raw_r, -0.50, 0.50)
+
+    wealth = pd.Series(1.0 + r, index=idx).cumprod()
+    twr_pct = (wealth - 1.0) * 100.0
+    running_peak = wealth.cummax()
+    drawdown_pct = ((wealth / running_peak) - 1.0) * 100.0
+
+    active_mask = cap_base >= 1.0
+    r_active = r[active_mask]
+    n_active = int(len(r_active))
+
+    max_dd_pct = float(drawdown_pct.min())
+    current_dd_pct = float(drawdown_pct.iloc[-1])
+    trough_date = drawdown_pct.idxmin()
+    peak_slice = wealth.loc[:trough_date]
+    peak_date = peak_slice.idxmax()
+
+    recovery_date = None
+    recovery_days = None
+    if max_dd_pct < -1e-6:
+        post_trough = wealth.loc[trough_date:].iloc[1:]
+        peak_level = float(wealth.loc[peak_date])
+        rec_hits = post_trough[post_trough >= peak_level - 1e-9]
+        if not rec_hits.empty:
+            recovery_date = rec_hits.index[0]
+            recovery_days = int((recovery_date - peak_date).days)
+
+    twr_total_pct = float(twr_pct.iloc[-1])
+    final_wealth = float(wealth.iloc[-1])
+    if n_active >= 20 and final_wealth > 0:
+        twr_ann_pct = ((final_wealth ** (252.0 / n_active)) - 1.0) * 100.0
+    else:
+        twr_ann_pct = twr_total_pct
+
+    ann_vol_pct = (
+        float(np.std(r_active, ddof=1) * np.sqrt(252.0) * 100.0)
+        if n_active >= 2
+        else 0.0
+    )
+
+    rf_daily = risk_free_rate / 252.0
+    excess_daily = r_active - rf_daily
+    if n_active >= 2:
+        ex_std = float(np.std(excess_daily, ddof=1))
+        sharpe = (
+            float((np.mean(excess_daily) / ex_std) * np.sqrt(252.0))
+            if ex_std > 1e-12
+            else 0.0
+        )
+        downside = np.minimum(excess_daily, 0.0)
+        down_dev = float(np.sqrt(np.mean(downside**2)))
+        sortino = (
+            float((np.mean(excess_daily) / down_dev) * np.sqrt(252.0))
+            if down_dev > 1e-12
+            else 0.0
+        )
+    else:
+        sharpe = 0.0
+        sortino = 0.0
+
+    calmar = float(twr_ann_pct / abs(max_dd_pct)) if max_dd_pct < -1e-6 else 0.0
+
+    series_df = pd.DataFrame(
+        {
+            "TWR_Pct": twr_pct,
+            "Drawdown_Pct": drawdown_pct,
+        },
+        index=idx,
+    )
+
+    beta = None
+    alpha_ann_pct = None
+    benchmark_total_pct = None
+    relative_spread_pct = None
+
+    if "Benchmark (%)" in df_history.columns and not df_history["Benchmark (%)"].dropna().empty:
+        bench_pct = df_history["Benchmark (%)"].ffill().bfill().astype(float)
+        series_df["Benchmark_Pct"] = bench_pct
+        bench_wealth = 1.0 + (bench_pct / 100.0)
+        b_r = bench_wealth.pct_change().fillna(0.0).to_numpy()
+
+        b_active = b_r[active_mask]
+        if len(b_active) >= 2:
+            var_b = float(np.var(b_active, ddof=1))
+            beta = (
+                float(np.cov(r_active, b_active, ddof=1)[0, 1] / var_b)
+                if var_b > 1e-12
+                else 0.0
+            )
+            final_b_wealth = float(bench_wealth.iloc[-1])
+            if n_active >= 20 and final_b_wealth > 0:
+                bench_ann_pct = ((final_b_wealth ** (252.0 / n_active)) - 1.0) * 100.0
+            else:
+                bench_ann_pct = float(bench_pct.iloc[-1])
+            rf_pct = risk_free_rate * 100.0
+            alpha_ann_pct = twr_ann_pct - (rf_pct + beta * (bench_ann_pct - rf_pct))
+        else:
+            beta = 0.0
+            alpha_ann_pct = 0.0
+
+        benchmark_total_pct = float(bench_pct.iloc[-1])
+        relative_spread_pct = twr_total_pct - benchmark_total_pct
+
+    metrics = {
+        "twr_total_pct": twr_total_pct,
+        "twr_ann_pct": twr_ann_pct,
+        "ann_vol_pct": ann_vol_pct,
+        "max_drawdown_pct": max_dd_pct,
+        "current_drawdown_pct": current_dd_pct,
+        "peak_date": peak_date,
+        "trough_date": trough_date,
+        "recovery_date": recovery_date,
+        "recovery_days": recovery_days,
+        "sharpe_ratio": sharpe,
+        "sortino_ratio": sortino,
+        "calmar_ratio": calmar,
+        "beta": beta,
+        "alpha_ann_pct": alpha_ann_pct,
+        "benchmark_total_pct": benchmark_total_pct,
+        "relative_spread_pct": relative_spread_pct,
+        "active_days": n_active,
+    }
+    return {"series": series_df, "metrics": metrics}
+
+
+def compute_trade_scorecard(portfolio_transactions: dict, asset_names: dict) -> dict:
+    """Compute realized win rate, profit factor, payoff ratio, holding period, and best/worst trades."""
+    trades = []
+
+    for ticker, txs in portfolio_transactions.items():
+        first_buy_dt = None
+        for tx in txs:
+            action = str(tx.get("Action", "")).upper()
+            dt = datetime.strptime(tx["Date"], "%Y-%m-%d").date()
+
+            if action == "BUY" and first_buy_dt is None:
+                first_buy_dt = dt
+            elif action == "SELL":
+                cost_removed = abs(float(tx.get("Total_Cost", 0.0)))
+                pnl_usd = float(tx.get("Realized_Profit", 0.0))
+                roi_pct = (pnl_usd / cost_removed * 100.0) if cost_removed > 0 else 0.0
+                hold_days = (dt - first_buy_dt).days if first_buy_dt is not None else 0
+                trades.append(
+                    {
+                        "ticker": ticker,
+                        "asset": asset_names.get(ticker, ticker),
+                        "date": tx["Date"],
+                        "pnl_usd": pnl_usd,
+                        "cost_removed_usd": cost_removed,
+                        "roi_pct": roi_pct,
+                        "holding_days": max(0, hold_days),
+                        "sell_ratio_pct": float(tx.get("Sell_Ratio_Pct", 100.0)),
+                    }
+                )
+                if float(tx.get("Running_Qty", 0.0)) <= 1e-6:
+                    first_buy_dt = None
+
+    total_sells = len(trades)
+    if total_sells == 0:
+        return {
+            "total_sells": 0,
+            "wins": 0,
+            "losses": 0,
+            "breakeven": 0,
+            "win_rate_pct": 0.0,
+            "gross_win_usd": 0.0,
+            "gross_loss_usd": 0.0,
+            "profit_factor": 0.0,
+            "avg_win_usd": 0.0,
+            "avg_loss_usd": 0.0,
+            "avg_win_pct": 0.0,
+            "avg_loss_pct": 0.0,
+            "payoff_ratio": 0.0,
+            "avg_holding_days": 0.0,
+            "best_trade": None,
+            "worst_trade": None,
+            "trades": [],
+        }
+
+    wins = [t for t in trades if t["pnl_usd"] > 1e-4]
+    losses = [t for t in trades if t["pnl_usd"] < -1e-4]
+    breakeven = total_sells - len(wins) - len(losses)
+
+    gross_win = sum(t["pnl_usd"] for t in wins)
+    gross_loss = abs(sum(t["pnl_usd"] for t in losses))
+    win_rate = (len(wins) / total_sells) * 100.0
+
+    if gross_loss > 1e-9:
+        profit_factor = gross_win / gross_loss
+    elif gross_win > 0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = 0.0
+
+    avg_win_usd = (gross_win / len(wins)) if wins else 0.0
+    avg_loss_usd = (gross_loss / len(losses)) if losses else 0.0
+    avg_win_pct = (sum(t["roi_pct"] for t in wins) / len(wins)) if wins else 0.0
+    avg_loss_pct = (
+        (sum(t["roi_pct"] for t in losses) / len(losses)) if losses else 0.0
+    )
+    payoff_ratio = (avg_win_usd / avg_loss_usd) if avg_loss_usd > 1e-9 else 0.0
+    avg_holding_days = sum(t["holding_days"] for t in trades) / total_sells
+
+    best_trade = max(trades, key=lambda t: t["pnl_usd"])
+    worst_trade = min(trades, key=lambda t: t["pnl_usd"])
+
+    trades_sorted = sorted(trades, key=lambda t: t["date"])
+    return {
+        "total_sells": total_sells,
+        "wins": len(wins),
+        "losses": len(losses),
+        "breakeven": breakeven,
+        "win_rate_pct": win_rate,
+        "gross_win_usd": gross_win,
+        "gross_loss_usd": gross_loss,
+        "profit_factor": profit_factor,
+        "avg_win_usd": avg_win_usd,
+        "avg_loss_usd": avg_loss_usd,
+        "avg_win_pct": avg_win_pct,
+        "avg_loss_pct": avg_loss_pct,
+        "payoff_ratio": payoff_ratio,
+        "avg_holding_days": avg_holding_days,
+        "best_trade": best_trade,
+        "worst_trade": worst_trade,
+        "trades": trades_sorted,
+    }
+
+
+def classify_watchlist_alert(
+    price: float | None,
+    target_buy: float | None,
+    target_sell: float | None,
+) -> tuple[str, float | None]:
+    """Return (alert_status, dist_to_buy_pct)."""
+    if price is None or not math.isfinite(float(price)) or float(price) <= 0:
+        return ("WATCHING", None)
+
+    p = float(price)
+    dist_to_buy_pct = None
+    if target_buy is not None and float(target_buy) > 0:
+        tb = float(target_buy)
+        dist_to_buy_pct = ((p - tb) / tb) * 100.0
+        if p <= tb:
+            return ("BUY ZONE", dist_to_buy_pct)
+
+    if target_sell is not None and float(target_sell) > 0:
+        ts = float(target_sell)
+        if p >= ts:
+            return ("SELL ZONE", dist_to_buy_pct)
+
+    if dist_to_buy_pct is not None and 0.0 < dist_to_buy_pct <= 5.0:
+        return ("NEAR TARGET", dist_to_buy_pct)
+
+    return ("WATCHING", dist_to_buy_pct)
+
+
+def build_ta_trade_markers(
+    tx_list: list[dict],
+    ta_index: pd.DatetimeIndex,
+    show_buy_sell: bool = True,
+    show_drip: bool = True,
+) -> list[dict]:
+    """Build distinct TradingView markers for manual BUY, DRIP dividend reinvestment, and SELL."""
+    if not tx_list or ta_index is None or len(ta_index) == 0:
+        return []
+
+    min_dt = ta_index.min()
+    marker_buckets: dict[tuple[str, str], int] = {}
+
+    for tx in tx_list:
+        tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+        if tx_dt < min_dt:
+            continue
+
+        action = str(tx.get("Action", "")).upper()
+        if action == "DRIP":
+            if not show_drip:
+                continue
+            side = "DRIP"
+        elif action == "BUY":
+            if not show_buy_sell:
+                continue
+            side = "BUY"
+        elif action == "SELL":
+            if not show_buy_sell:
+                continue
+            side = "SELL"
+        else:
+            continue
+
+        closest_idx = int(ta_index.get_indexer([tx_dt], method="nearest")[0])
+        snap_str = ta_index[closest_idx].strftime("%Y-%m-%d")
+        key = (snap_str, side)
+        marker_buckets[key] = marker_buckets.get(key, 0) + 1
+
+    side_priority = {"BUY": 0, "DRIP": 1, "SELL": 2}
+    markers = []
+    for (snap_str, side), count in sorted(
+        marker_buckets.items(), key=lambda kv: (kv[0][0], side_priority.get(kv[0][1], 9))
+    ):
+        if side == "BUY":
+            markers.append(
+                {
+                    "time": snap_str,
+                    "position": "belowBar",
+                    "color": "#00E676",
+                    "shape": "arrowUp",
+                    "text": f"{count}× BUY" if count > 1 else "BUY",
+                }
+            )
+        elif side == "DRIP":
+            markers.append(
+                {
+                    "time": snap_str,
+                    "position": "belowBar",
+                    "color": "#00B0FF",
+                    "shape": "circle",
+                    "text": f"{count}× DRIP" if count > 1 else "DRIP",
+                }
+            )
+        else:
+            markers.append(
+                {
+                    "time": snap_str,
+                    "position": "aboveBar",
+                    "color": "#FF3B69",
+                    "shape": "arrowDown",
+                    "text": f"{count}× SELL" if count > 1 else "SELL",
+                }
+            )
+
+    return markers

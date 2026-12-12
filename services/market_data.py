@@ -5,10 +5,12 @@ import yfinance as yf
 
 from config.settings import ASSET_CLASSES, ASSET_NAMES, NON_YF_TICKERS
 from core.accounting import clean_zero
+from core.indicators import compute_rsi
 
 # In-process resilience cache so transient Yahoo timeouts do not wipe active quotes
 _LAST_GOOD_PULSE: dict[str, dict] = {}
 _LAST_GOOD_SNAP: dict[str, dict] = {}
+_LAST_GOOD_WATCHLIST: dict[str, dict] = {}
 
 
 def _extract_symbol_df(batch_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
@@ -579,3 +581,140 @@ def fetch_ta_history(ticker: str, period: str) -> pd.DataFrame:
     if hist is None or hist.empty:
         raise ValueError(f"Empty history for {ticker} ({period})")
     return hist
+
+
+def _safe_float(val) -> float | None:
+    try:
+        if val is None or pd.isna(val):
+            return None
+        f = float(val)
+        return f if np.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_instrument_fundamentals(ticker: str) -> dict:
+    """Safely fetch optional fundamental stats (Beta, Yield, P/E, 52W) for TA snapshot strip."""
+    out = {
+        "beta": None,
+        "dividend_yield_pct": None,
+        "trailing_pe": None,
+        "expense_ratio_pct": None,
+        "market_cap": None,
+        "fifty_two_week_high": None,
+        "fifty_two_week_low": None,
+        "sector": None,
+        "currency": None,
+    }
+    try:
+        info = yf.Ticker(ticker).info or {}
+    except Exception:
+        return out
+
+    out["beta"] = _safe_float(info.get("beta") or info.get("beta3Year"))
+    out["trailing_pe"] = _safe_float(info.get("trailingPE"))
+    out["market_cap"] = _safe_float(info.get("marketCap") or info.get("totalAssets"))
+    out["sector"] = info.get("sector") or info.get("category") or info.get("quoteType")
+    out["currency"] = info.get("currency")
+
+    # Normalize dividend yield across equity & ETF info fields
+    div_y = _safe_float(info.get("dividendYield"))
+    trail_y = _safe_float(info.get("trailingAnnualDividendYield"))
+    etf_y = _safe_float(info.get("yield"))
+    if trail_y is not None and 0 < trail_y < 0.25:
+        out["dividend_yield_pct"] = trail_y * 100.0
+    elif div_y is not None:
+        out["dividend_yield_pct"] = div_y if div_y >= 0.25 else div_y * 100.0
+    elif etf_y is not None:
+        out["dividend_yield_pct"] = etf_y * 100.0 if etf_y < 0.25 else etf_y
+
+    exp = _safe_float(
+        info.get("netExpenseRatio") or info.get("annualReportExpenseRatio")
+    )
+    if exp is not None:
+        out["expense_ratio_pct"] = exp if exp >= 0.05 else exp * 100.0
+
+    hi_52 = _safe_float(info.get("fiftyTwoWeekHigh"))
+    lo_52 = _safe_float(info.get("fiftyTwoWeekLow"))
+    if ticker == "GC=F":
+        if hi_52 is not None:
+            hi_52 /= 31.1035
+        if lo_52 is not None:
+            lo_52 /= 31.1035
+    out["fifty_two_week_high"] = hi_52
+    out["fifty_two_week_low"] = lo_52
+    return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
+    """Fetch 6M history in a single batch for Watchlist price, 1D/1M %, RSI(14), and sparklines."""
+    clean_syms = [s.strip().upper() for s in symbols if s and s.strip()]
+    if not clean_syms:
+        return {}
+
+    try:
+        batch_df = yf.download(
+            clean_syms,
+            period="6mo",
+            group_by="ticker",
+            threads=False,
+            progress=False,
+        )
+    except Exception:
+        batch_df = pd.DataFrame()
+
+    results: dict[str, dict] = {}
+    for sym in clean_syms:
+        sub = _extract_symbol_df(batch_df, sym)
+        if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
+            sub = _fetch_single_history_fallback(sym, period="6mo")
+
+        if sub is None or sub.empty or "Close" not in sub.columns:
+            if sym in _LAST_GOOD_WATCHLIST:
+                results[sym] = _LAST_GOOD_WATCHLIST[sym]
+            continue
+
+        closes = sub["Close"].dropna().astype(float)
+        if closes.empty:
+            if sym in _LAST_GOOD_WATCHLIST:
+                results[sym] = _LAST_GOOD_WATCHLIST[sym]
+            continue
+
+        price = float(closes.iloc[-1])
+        prev = float(closes.iloc[-2]) if len(closes) > 1 else price
+        change_1d = ((price - prev) / prev) * 100.0 if prev > 0 else 0.0
+
+        idx_1m = -22 if len(closes) > 21 else 0
+        base_1m = float(closes.iloc[idx_1m])
+        change_1m = ((price - base_1m) / base_1m) * 100.0 if base_1m > 0 else 0.0
+
+        rsi_series = compute_rsi(closes, period=14).dropna()
+        rsi_val = float(rsi_series.iloc[-1]) if not rsi_series.empty else None
+
+        low_6m = (
+            float(sub["Low"].dropna().min())
+            if "Low" in sub.columns and not sub["Low"].dropna().empty
+            else float(closes.min())
+        )
+        high_6m = (
+            float(sub["High"].dropna().max())
+            if "High" in sub.columns and not sub["High"].dropna().empty
+            else float(closes.max())
+        )
+
+        entry = {
+            "price": price,
+            "change_1d_pct": change_1d,
+            "change_1m_pct": change_1m,
+            "rsi_14": rsi_val,
+            "sparkline_30d": [round(float(v), 4) for v in closes.tail(30).tolist()],
+            "low_6m": low_6m,
+            "high_6m": high_6m,
+            "currency": "₺" if sym.endswith(".IS") else "$",
+        }
+        _LAST_GOOD_WATCHLIST[sym] = entry
+        results[sym] = entry
+
+    return results
