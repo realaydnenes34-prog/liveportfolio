@@ -5,7 +5,11 @@ import streamlit as st
 from config.settings import ASSET_NAMES, PLOTLY_CONFIG, TAX_COLORS
 from core.accounting import run_accounting_engine
 from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money
-from ui.charts import apply_dark_plotly_theme, render_chart_card_header
+from ui.charts import (
+    apply_dark_plotly_theme,
+    render_chart_card_header,
+    render_donut_chart,
+)
 
 
 def render_tax_passive_tab(
@@ -63,21 +67,23 @@ def render_tax_passive_tab(
     total_fees_val = (
         (df_fees["Amount_USD"].sum() * fx_multiplier) if not df_fees.empty else 0.0
     )
-    total_stopaj_try = (
-        df_fees[df_fees["Category"] == "Withholding Tax"]["Original_TRY"].sum()
-        if not df_fees.empty
-        else 0.0
-    )
-    total_us_comm_usd = (
-        df_fees[df_fees["Category"] == "US Brokerage Commission"]["Amount_USD"].sum()
-        if not df_fees.empty
-        else 0.0
-    )
-    total_aninda_try = (
-        df_fees[df_fees["Category"] == "Instant Cash & Commission"]["Original_TRY"].sum()
-        if not df_fees.empty
-        else 0.0
-    )
+    if not df_fees.empty:
+        cat_lower = df_fees["Category"].astype(str).str.lower()
+        is_withholding = cat_lower.str.contains("withholding|stopaj", regex=True)
+
+        df_wh = df_fees[is_withholding]
+        df_other = df_fees[~is_withholding]
+
+        wh_try = float(df_wh["Original_TRY"].sum())
+        wh_usd_only = float(
+            df_wh.loc[df_wh["Original_TRY"] <= 0, "Amount_USD"].sum()
+        )
+        other_try = float(df_other["Original_TRY"].sum())
+        other_usd_only = float(
+            df_other.loc[df_other["Original_TRY"] <= 0, "Amount_USD"].sum()
+        )
+    else:
+        wh_try, wh_usd_only, other_try, other_usd_only = 0.0, 0.0, 0.0, 0.0
 
     gross_profit_before_fees = all_time_net_profit + total_fees_val
     fee_drag_pct = (
@@ -90,14 +96,24 @@ def render_tax_passive_tab(
     fees_str = (
         PRIVACY_MASK if privacy_mode else f"-{curr_symbol}{total_fees_val:,.2f}"
     )
-    withhold_str = (
-        PRIVACY_MASK if privacy_mode else f"₺{total_stopaj_try:,.2f}"
-    )
-    comm_str = (
-        PRIVACY_MASK
-        if privacy_mode
-        else f"${total_us_comm_usd:,.2f} + ₺{total_aninda_try:,.2f}"
-    )
+
+    if privacy_mode:
+        withhold_str = PRIVACY_MASK
+        comm_str = PRIVACY_MASK
+    else:
+        if wh_try > 0 and wh_usd_only > 0:
+            withhold_str = f"₺{wh_try:,.2f} + ${wh_usd_only:,.2f}"
+        elif wh_usd_only > 0:
+            withhold_str = f"${wh_usd_only:,.2f}"
+        else:
+            withhold_str = f"₺{wh_try:,.2f}"
+
+        if other_usd_only > 0 and other_try > 0:
+            comm_str = f"${other_usd_only:,.2f} + ₺{other_try:,.2f}"
+        elif other_try > 0:
+            comm_str = f"₺{other_try:,.2f}"
+        else:
+            comm_str = f"${other_usd_only:,.2f}"
 
     kpi_html = "".join(
         [
@@ -105,11 +121,15 @@ def render_tax_passive_tab(
             f'<div class="kpi-card"><div class="kpi-title">Gross Profit (Pre-Fee)</div><div class="kpi-value">{gross_str}</div><div class="kpi-sub pos-badge">All-Time Gross Generation</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Total Tax &amp; Commissions</div><div class="kpi-value">{fees_str}</div><div class="kpi-sub neg-badge">{fee_drag_pct:.2f}% Fee Drag on Gross Profit</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Fund &amp; Yield Withholding Tax</div><div class="kpi-value">{withhold_str}</div><div class="kpi-sub neu-badge">Official Statutory Tax Deducted</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">US Brokerage &amp; Instant Cash Fees</div><div class="kpi-value">{comm_str}</div><div class="kpi-sub neu-badge">Execution &amp; Settlement Charges</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Brokerage &amp; Settlement Fees</div><div class="kpi-value">{comm_str}</div><div class="kpi-sub neu-badge">Execution, BIST &amp; Instant Cash Charges</div></div>',
             "</div>",
         ]
     )
     st.markdown(kpi_html, unsafe_allow_html=True)
+    if curr_symbol == "₺":
+        st.caption(
+            "Monetary totals in TRY mode convert USD-recorded fees at spot USD/TRY; the Original TRY (₺) column preserves exact historical lira amounts."
+        )
 
     # Cost Basis Tax Comparison Strip (WAC vs FIFO)
     wac_txs = run_accounting_engine(raw_transactions, method="WAC")
@@ -165,13 +185,6 @@ def render_tax_passive_tab(
                 df_fee_grp["Display_Amount"] = (
                     df_fee_grp["Amount_USD"] * fx_multiplier
                 )
-                fig_tax = px.pie(
-                    df_fee_grp,
-                    values="Display_Amount",
-                    names="Category",
-                    hole=0.62,
-                    color_discrete_sequence=TAX_COLORS,
-                )
                 hover_tax = (
                     "<b>%{label}</b><br>Share: %{percent}<extra></extra>"
                     if privacy_mode
@@ -182,45 +195,18 @@ def render_tax_passive_tab(
                     if privacy_mode
                     else f"-{curr_symbol}{total_fees_val:,.2f}"
                 )
-                fig_tax.update_traces(
-                    textposition="inside",
-                    textinfo="percent",
-                    insidetextorientation="horizontal",
-                    marker=dict(line=dict(color="#141824", width=2.5)),
-                    hovertemplate=hover_tax,
-                )
-                fig_tax.update_layout(
-                    showlegend=True,
-                    uniformtext=dict(minsize=10, mode="hide"),
-                    legend=dict(
-                        orientation="h",
-                        yanchor="top",
-                        y=-0.02,
-                        xanchor="center",
-                        x=0.5,
-                        font=dict(color="#CBD5E1", size=11),
-                    ),
-                    annotations=[
-                        dict(
-                            text=f"<b>{center_tax}</b><br><span style='font-size:10px;color:#9AA4B2'>TOTAL FEES</span>",
-                            x=0.5,
-                            y=0.5,
-                            font=dict(
-                                size=15,
-                                color="#FFFFFF",
-                                family="SF Mono, Roboto Mono, monospace",
-                            ),
-                            showarrow=False,
-                        )
-                    ],
-                )
-                apply_dark_plotly_theme(
-                    fig_tax,
+                render_donut_chart(
+                    df_pie=df_fee_grp,
+                    values_col="Display_Amount",
+                    names_col="Category",
+                    center_value=center_tax,
+                    center_label="TOTAL FEES",
+                    hover_template=hover_tax,
+                    colors=TAX_COLORS,
                     height=360,
                     margin=dict(t=10, b=35, l=10, r=10),
-                    lock_axes=False,
+                    center_font_size=15,
                 )
-                st.plotly_chart(fig_tax, use_container_width=True, config=PLOTLY_CONFIG)
             else:
                 st.info("No fee or tax records found.")
 

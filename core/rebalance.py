@@ -1,9 +1,15 @@
 import pandas as pd
 
+from config.settings import DEFAULT_USD_TRY_FALLBACK
+
 
 def compute_cash_balances(cash_ledger: list[dict], usd_try_rate: float) -> dict:
     """Compute USD, TRY, and consolidated USD cash balances from cash ledger entries."""
-    fx = float(usd_try_rate) if usd_try_rate and usd_try_rate > 0 else 46.85
+    fx = (
+        float(usd_try_rate)
+        if usd_try_rate and usd_try_rate > 0
+        else DEFAULT_USD_TRY_FALLBACK
+    )
     usd_cash = 0.0
     try_cash = 0.0
     total_deposits_usd = 0.0
@@ -62,7 +68,11 @@ def compute_exposure_breakdown(
     asset_metadata: dict,
 ) -> dict:
     """Compute Asset Class and Currency (USD vs TRY) exposure DataFrames in display currency."""
-    fx = float(usd_try_rate) if usd_try_rate and usd_try_rate > 0 else 46.85
+    fx = (
+        float(usd_try_rate)
+        if usd_try_rate and usd_try_rate > 0
+        else DEFAULT_USD_TRY_FALLBACK
+    )
     class_totals: dict[str, float] = {}
     curr_totals: dict[str, float] = {"USD": 0.0, "TRY": 0.0}
 
@@ -176,9 +186,9 @@ def compute_rebalance_plan(
     for c in all_classes:
         cur_v = current_vals[c]
         cur_pct = (cur_v / current_total * 100.0) if current_total > 0 else 0.0
-        tgt_pct = target_pcts[c]
+        eff_tgt_pct = (target_pcts[c] * norm_factor) if target_sum_pct > 0 else 0.0
         tgt_v = target_vals[c]
-        drift_pct = cur_pct - tgt_pct
+        drift_pct = cur_pct - eff_tgt_pct
         delta = deltas[c]
 
         if buy_only:
@@ -196,7 +206,7 @@ def compute_rebalance_plan(
                 "Asset Class": c,
                 "Current Value": round(cur_v, 2),
                 "Current (%)": round(cur_pct, 2),
-                "Target (%)": round(tgt_pct, 2),
+                "Target (%)": round(eff_tgt_pct, 2),
                 "Target Value": round(tgt_v, 2),
                 "Drift (%)": round(drift_pct, 2),
                 "Trade Delta": round(delta, 2),

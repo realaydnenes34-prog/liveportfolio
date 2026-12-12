@@ -1,4 +1,5 @@
 from services.market_data import (
+    clear_market_caches,
     fetch_historical_chart_data,
     fetch_instrument_fundamentals,
     fetch_portfolio_data,
@@ -7,6 +8,7 @@ from services.market_data import (
 )
 
 __all__ = [
+    "clear_market_caches",
     "fetch_historical_chart_data",
     "fetch_instrument_fundamentals",
     "fetch_portfolio_data",

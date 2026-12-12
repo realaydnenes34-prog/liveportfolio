@@ -42,12 +42,23 @@ def render_performance_tab(
     fx_multiplier: float,
     curr_symbol: str,
     privacy_mode: bool,
+    analytics_bundle: dict | None = None,
 ) -> None:
     """Render Tab 2: Institutional TWR/XIRR, Risk/Drawdown, Benchmark Alpha/Beta, Scorecard & Heatmap."""
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
-    df_history = fetch_historical_chart_data(portfolio_transactions, selected_b_ticker)
 
-    if df_history.empty:
+    if analytics_bundle is not None:
+        df_history = analytics_bundle.get("df_history")
+        twr_res = analytics_bundle.get("twr_res")
+        xirr_pct = analytics_bundle.get("xirr_pct")
+        scorecard = analytics_bundle.get("scorecard")
+    else:
+        df_history = fetch_historical_chart_data(portfolio_transactions, selected_b_ticker)
+        twr_res = None
+        xirr_pct = None
+        scorecard = None
+
+    if df_history is None or df_history.empty:
         st.info("No historical performance data available.")
         return
 
@@ -57,13 +68,16 @@ def render_performance_tab(
         else 0.0
     )
 
-    twr_res = compute_twr_and_risk(
-        df_history, portfolio_transactions, risk_free_rate=RISK_FREE_RATE
-    )
+    if twr_res is None:
+        twr_res = compute_twr_and_risk(
+            df_history, portfolio_transactions, risk_free_rate=RISK_FREE_RATE
+        )
     series_df = twr_res["series"]
     m = twr_res["metrics"]
-    xirr_pct = compute_xirr(portfolio_transactions, active_value_usd)
-    scorecard = compute_trade_scorecard(portfolio_transactions, ASSET_NAMES)
+    if analytics_bundle is None:
+        xirr_pct = compute_xirr(portfolio_transactions, active_value_usd)
+    if scorecard is None:
+        scorecard = compute_trade_scorecard(portfolio_transactions, ASSET_NAMES)
 
     # 1. Institutional Performance & Risk KPI Strip
     twr_cls = badge_class(m["twr_total_pct"])
@@ -102,6 +116,18 @@ def render_performance_tab(
         ]
     )
     st.markdown(risk_kpi_html, unsafe_allow_html=True)
+
+    notes = []
+    if selected_b_ticker and str(selected_b_ticker).upper().endswith(".IS"):
+        notes.append(
+            f"{benchmark_choice} is FX-adjusted to USD for apples-to-apples comparison against USD-basis portfolio TWR."
+        )
+    if curr_symbol == "₺":
+        notes.append(
+            "TWR, XIRR, Drawdown, and risk ratios are computed on a USD basis; monetary charts convert USD values at spot USD/TRY."
+        )
+    if notes:
+        st.caption(" • ".join(notes))
 
     # 2. Portfolio TWR vs. Benchmark Overlay + Alpha/Beta Strip
     twr_points = [

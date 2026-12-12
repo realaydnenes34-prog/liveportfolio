@@ -4,11 +4,13 @@ import math
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 from openpyxl import load_workbook
 import pandas as pd
+from streamlit.testing.v1 import AppTest
 
-from config.settings import ASSET_NAMES, RISK_FREE_RATE
-from core.accounting import run_accounting_engine
+from config.settings import ASSET_NAMES, RISK_FREE_RATE, TROY_OUNCE_TO_GRAM
+from core.accounting import compute_available_qty, run_accounting_engine
 from core.analytics import (
     build_ta_trade_markers,
     classify_watchlist_alert,
@@ -18,6 +20,7 @@ from core.analytics import (
 )
 from core.formatters import (
     PRIVACY_MASK,
+    apply_table_styles,
     fmt_currency,
     fmt_money,
     fmt_pct,
@@ -40,9 +43,15 @@ from data.store import (
     merge_transactions,
     parse_csv_transactions,
     save_portfolio_store,
+    validate_transaction_entry,
 )
 from data.transactions import RAW_PORTFOLIO_TRANSACTIONS
-from ui.charts import build_sparkline_svg
+import services.market_data as market_data_svc
+from ui.charts import _load_ts_chart_template, build_sparkline_svg
+import ui.tabs.ledger_tab as ledger_tab_mod
+import ui.tabs.performance_tab as performance_tab_mod
+import ui.tabs.technical_tab as technical_tab_mod
+import ui.tabs.watchlist_tab as watchlist_tab_mod
 
 
 BASELINE_PER_TICKER = {
@@ -458,6 +467,333 @@ class Phase3DataFifoRebalanceReportTest(unittest.TestCase):
             )
             self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
             self.assertGreater(len(pdf_bytes), 1500)
+
+
+def _mock_yf_multi_df(symbol_series: dict[str, tuple[pd.DatetimeIndex, list[float]]]) -> pd.DataFrame:
+    cols = []
+    data = {}
+    base_idx = next(iter(symbol_series.values()))[0]
+    for sym, (idx, closes) in symbol_series.items():
+        s = pd.Series(closes, index=idx, dtype=float)
+        for field, mult in [
+            ("Open", 1.0),
+            ("High", 1.1),
+            ("Low", 0.9),
+            ("Close", 1.0),
+            ("Volume", 1000.0),
+        ]:
+            cols.append((sym, field))
+            data[(sym, field)] = (s * mult) if field != "Volume" else pd.Series(1000.0, index=idx)
+    df = pd.DataFrame(data, index=base_idx)
+    df.columns = pd.MultiIndex.from_tuples(cols)
+    return df
+
+
+class Phase4AccuracyAndIntegrityTest(unittest.TestCase):
+    def setUp(self):
+        market_data_svc._LAST_GOOD_PULSE.clear()
+        market_data_svc._LAST_GOOD_SNAP.clear()
+        market_data_svc._LAST_GOOD_WATCHLIST.clear()
+        market_data_svc.fetch_portfolio_data.clear()
+        market_data_svc.fetch_historical_chart_data.clear()
+        market_data_svc.fetch_watchlist_data.clear()
+
+    def test_closed_drip_does_not_double_count_return(self):
+        raw = {
+            "DRIPTEST": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                {"Date": "2026-06-01", "Action": "DRIP", "Quantity": 0.10, "Dividend": 10.0, "Fee": 0.0},
+                {"Date": "2026-09-01", "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 2.0, "Fee": 0.0},
+                {"Date": "2026-10-01", "Action": "SELL", "Quantity": 1.10, "Gross_Proceeds": 110.0, "Fee": 0.0},
+            ]
+        }
+        processed = run_accounting_engine(raw, method="WAC")
+        idx = pd.date_range("2026-12-01", periods=5, freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (idx, [50.0] * 5),
+                "GC=F": (idx, [3110.35] * 5),
+                "^GSPC": (idx, [6000.0] * 5),
+                "XU100.IS": (idx, [10000.0] * 5),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            results, errors, _fx, _pulse = market_data_svc.fetch_portfolio_data(processed)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        row = results[0]
+        self.assertEqual(row["Status"], "CLOSED")
+        self.assertAlmostEqual(row["Realized P/L"], 10.0, places=2)
+        self.assertAlmostEqual(row["Dividends"], 12.0, places=2)
+        # Must NOT double-count the $10 DRIP (realized $10 + cash div $2 = $12, not $22)
+        self.assertAlmostEqual(row["Total Net Return"], 12.0, places=2)
+
+    def test_xu100_benchmark_fx_adjusted_to_usd(self):
+        raw = {
+            "GRID": [
+                {"Date": "2026-12-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}
+            ]
+        }
+        processed = run_accounting_engine(raw, method="WAC")
+        idx = pd.date_range("2026-12-01", max(pd.Timestamp("2026-12-11"), pd.Timestamp.now().normalize()), freq="B")
+        n = len(idx)
+        usd_vals = [40.0 + (20.0 * i / max(n - 1, 1)) for i in range(n)]  # 40 -> 60 (+50%)
+        xu_vals = [10000.0 + (5000.0 * i / max(n - 1, 1)) for i in range(n)]  # 10000 -> 15000 (+50%)
+        grid_vals = [100.0 + (10.0 * i / max(n - 1, 1)) for i in range(n)]
+
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (idx, usd_vals),
+                "GRID": (idx, grid_vals),
+                "XU100.IS": (idx, xu_vals),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            df_hist = market_data_svc.fetch_historical_chart_data(processed, benchmark_ticker="XU100.IS")
+
+        self.assertIn("Benchmark (%)", df_hist.columns)
+        self.assertAlmostEqual(float(df_hist["Benchmark (%)"].iloc[-1]), 0.0, places=4)
+
+        # Verify +100% TRY index vs +25% USD/TRY => +60% USD benchmark return
+        market_data_svc.fetch_historical_chart_data.clear()
+        usd_vals_2 = [40.0 + (10.0 * i / max(n - 1, 1)) for i in range(n)]  # 40 -> 50 (+25%)
+        xu_vals_2 = [10000.0 + (10000.0 * i / max(n - 1, 1)) for i in range(n)]  # 10000 -> 20000 (+100%)
+        mock_batch_2 = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (idx, usd_vals_2),
+                "GRID": (idx, grid_vals),
+                "XU100.IS": (idx, xu_vals_2),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch_2):
+            df_hist_2 = market_data_svc.fetch_historical_chart_data(processed, benchmark_ticker="XU100.IS")
+        self.assertAlmostEqual(float(df_hist_2["Benchmark (%)"].iloc[-1]), 60.0, places=4)
+
+    def test_twr_underwater_capital_base_and_day0_anchor(self):
+        idx = pd.date_range("2026-01-01", periods=4, freq="B")
+        df_hist = pd.DataFrame(
+            {
+                "Active_Cost": [1000.0, 1000.0, 1000.0, 1000.0],
+                "Active_Value": [1000.0, 800.0, 720.0, 800.0],
+                "Total_Net_Profit": [0.0, -200.0, -280.0, -200.0],
+            },
+            index=idx,
+        )
+        tx = {"TEST": [{"Date": "2026-01-01", "Action": "BUY", "Total_Cost": 1000.0}]}
+        res = compute_twr_and_risk(df_hist, tx, risk_free_rate=RISK_FREE_RATE)
+        m = res["metrics"]
+        self.assertAlmostEqual(m["twr_total_pct"], -20.0, places=4)
+        self.assertAlmostEqual(m["max_drawdown_pct"], -28.0, places=4)
+        self.assertEqual(m["active_days"], 3)
+
+    def test_oversell_validation_same_day_seq_and_fifo_precision(self):
+        oversell_tx = {"Date": "2026-05-01", "Action": "SELL", "Quantity": 2.5, "Gross_Proceeds": 250.0, "Fee": 0.0}
+        errs = validate_transaction_entry("AAPL", oversell_tx, available_qty=2.0)
+        self.assertTrue(any("exceeds available" in e for e in errs))
+        self.assertEqual(
+            validate_transaction_entry(
+                "AAPL",
+                {"Date": "2026-05-01", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 200.0, "Fee": 0.0},
+                available_qty=2.0,
+            ),
+            [],
+        )
+
+        hist_txs = [
+            {"Date": "2026-01-01", "Action": "BUY", "Quantity": 5.0, "Gross_Amount": 500.0, "Fee": 0.0},
+            {"Date": "2026-01-10", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 220.0, "Fee": 0.0},
+            {"Date": "2026-02-01", "Action": "BUY", "Quantity": 3.0, "Gross_Amount": 330.0, "Fee": 0.0},
+        ]
+        self.assertAlmostEqual(compute_available_qty(hist_txs, as_of_date="2026-01-15"), 3.0, places=6)
+        self.assertAlmostEqual(compute_available_qty(hist_txs), 6.0, places=6)
+
+        # Same-day Seq ordering: SELL (Seq=1) before BUY (Seq=2)
+        seq_raw = {
+            "SEQ": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 0.0, "Seq": 1},
+                {"Date": "2026-01-05", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 240.0, "Fee": 0.0, "Seq": 1},
+                {"Date": "2026-01-05", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 260.0, "Fee": 0.0, "Seq": 2},
+            ]
+        }
+        seq_proc = run_accounting_engine(seq_raw, method="FIFO")["SEQ"]
+        self.assertEqual(seq_proc[1]["Action"], "SELL")
+        self.assertAlmostEqual(seq_proc[1]["Realized_Profit"], 40.0, places=4)
+        self.assertEqual(seq_proc[2]["Action"], "BUY")
+        self.assertAlmostEqual(seq_proc[2]["Running_Qty"], 2.0, places=4)
+        self.assertAlmostEqual(seq_proc[2]["Running_Avg_Cost"], 130.0, places=4)
+
+        # Multi-partial-sell FIFO precision preserves exact remaining lot cost
+        fifo_raw = {
+            "PREC": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 3.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 3.0, "Gross_Amount": 200.0, "Fee": 0.0},
+                {"Date": "2026-02-01", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 50.0, "Fee": 0.0},
+                {"Date": "2026-02-02", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 50.0, "Fee": 0.0},
+                {"Date": "2026-02-03", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 50.0, "Fee": 0.0},
+            ]
+        }
+        fifo_proc = run_accounting_engine(fifo_raw, method="FIFO")["PREC"]
+        rem_cost = sum(r["Total_Cost"] for r in fifo_proc)
+        self.assertAlmostEqual(fifo_proc[-1]["Running_Qty"], 3.0, places=6)
+        self.assertAlmostEqual(rem_cost, 200.0, places=4)
+        self.assertAlmostEqual(fifo_proc[-1]["Running_Avg_Cost"], 200.0 / 3.0, places=4)
+
+    def test_rebalance_drift_with_unnormalized_targets(self):
+        reb = compute_rebalance_plan(
+            {"US ETF": 500.0, "Cash": 500.0},
+            {"US ETF": 60.0, "Cash": 60.0},
+            new_cash_amount=0.0,
+            buy_only=False,
+        )
+        for row in reb["rows"]:
+            self.assertAlmostEqual(row["Target (%)"], 50.0, places=2)
+            self.assertAlmostEqual(row["Drift (%)"], 0.0, places=2)
+            self.assertAlmostEqual(row["Trade Delta"], 0.0, places=2)
+            self.assertEqual(row["Action"], "ON TARGET")
+
+    def test_watchlist_gcf_gram_conversion(self):
+        idx = pd.date_range("2026-10-01", periods=30, freq="B")
+        oz_price = 100.0 * TROY_OUNCE_TO_GRAM
+        mock_batch = _mock_yf_multi_df({"GC=F": (idx, [oz_price] * 30)})
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            res = market_data_svc.fetch_watchlist_data(("GC=F",))
+
+        self.assertIn("GC=F", res)
+        self.assertAlmostEqual(res["GC=F"]["price"], 100.0, places=2)
+        self.assertAlmostEqual(res["GC=F"]["low_6m"], 90.0, places=2)
+        self.assertAlmostEqual(res["GC=F"]["high_6m"], 110.0, places=2)
+        self.assertAlmostEqual(res["GC=F"]["sparkline_30d"][-1], 100.0, places=2)
+
+
+class Phase5PerformanceAndRefactorTest(unittest.TestCase):
+    def setUp(self):
+        market_data_svc._LAST_GOOD_PULSE.clear()
+        market_data_svc._LAST_GOOD_SNAP.clear()
+        market_data_svc._LAST_GOOD_WATCHLIST.clear()
+        market_data_svc.clear_market_caches(scope="all")
+
+    def test_external_ts_chart_template_loads(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        tpl_path = root / "ui" / "templates" / "timeseries_chart.html"
+        self.assertTrue(tpl_path.exists())
+        tpl = _load_ts_chart_template()
+        self.assertIn("<!DOCTYPE html>", tpl)
+        self.assertIn("__CHART_CONFIG_JSON__", tpl)
+        self.assertIn("LightweightCharts", tpl)
+
+    def test_apply_table_styles_helper(self):
+        df = pd.DataFrame(
+            {
+                "Action": ["BUY", "SELL"],
+                "P/L": [125.0, -40.0],
+                "Masked": [PRIVACY_MASK, PRIVACY_MASK],
+            }
+        )
+        styler = apply_table_styles(
+            df,
+            [
+                (style_pnl_cells, ["P/L", "Masked"]),
+            ],
+        )
+        html_out = styler.to_html()
+        self.assertIn("#00E676", html_out)
+        self.assertIn("#FF3B69", html_out)
+
+    def test_targeted_cache_invalidation(self):
+        with patch.object(market_data_svc.fetch_portfolio_data, "clear") as c_port, \
+             patch.object(market_data_svc.fetch_historical_chart_data, "clear") as c_hist, \
+             patch.object(market_data_svc.fetch_watchlist_data, "clear") as c_wl, \
+             patch.object(market_data_svc.fetch_ta_history, "clear") as c_ta, \
+             patch.object(market_data_svc.fetch_instrument_fundamentals, "clear") as c_fund:
+
+            market_data_svc.clear_market_caches(scope="portfolio")
+            self.assertEqual(c_port.call_count, 1)
+            self.assertEqual(c_hist.call_count, 1)
+            self.assertEqual(c_wl.call_count, 0)
+            self.assertEqual(c_ta.call_count, 0)
+            self.assertEqual(c_fund.call_count, 0)
+
+            market_data_svc.clear_market_caches(scope="live")
+            self.assertEqual(c_port.call_count, 2)
+            self.assertEqual(c_hist.call_count, 2)
+            self.assertEqual(c_wl.call_count, 1)
+            self.assertEqual(c_ta.call_count, 1)
+            self.assertEqual(c_fund.call_count, 0)
+
+            market_data_svc.clear_market_caches(scope="all")
+            self.assertEqual(c_fund.call_count, 1)
+
+    def test_lazy_landing_screen_avoids_eager_heavy_work(self):
+        idx = pd.date_range("2024-10-30", "2026-12-12", freq="B")
+        n = len(idx)
+        syms = {
+            "USDTRY=X": (idx, [45.0] * n),
+            "GC=F": (idx, [3110.35] * n),
+            "^GSPC": (idx, [6000.0] * n),
+            "XU100.IS": (idx, [10000.0] * n),
+            "GRID": (idx, [150.0 + (i % 5) for i in range(n)]),
+            "ASELS.IS": (idx, [380.0] * n),
+            "CCOLA.IS": (idx, [60.0] * n),
+            "CGCAM.IS": (idx, [25.0] * n),
+            "ALTIN.IS": (idx, [48.0] * n),
+        }
+        mock_batch = _mock_yf_multi_df(syms)
+
+        def _fake_ticker(_sym):
+            m = MagicMock()
+            m.fast_info.last_price = None
+            m.history.return_value = pd.DataFrame()
+            return m
+
+        spy_hist = MagicMock(wraps=market_data_svc.fetch_historical_chart_data)
+        spy_ta = MagicMock(wraps=market_data_svc.fetch_ta_history)
+        spy_fund = MagicMock(wraps=market_data_svc.fetch_instrument_fundamentals)
+        spy_wl = MagicMock(wraps=market_data_svc.fetch_watchlist_data)
+        spy_pdf = MagicMock(wraps=generate_pdf_statement)
+        spy_xlsx = MagicMock(wraps=generate_excel_report)
+
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_fake_ticker), \
+             patch("streamlit_autorefresh.st_autorefresh", return_value=0), \
+             patch.object(market_data_svc, "fetch_historical_chart_data", spy_hist), \
+             patch.object(performance_tab_mod, "fetch_historical_chart_data", spy_hist), \
+             patch.object(market_data_svc, "fetch_ta_history", spy_ta), \
+             patch.object(technical_tab_mod, "fetch_ta_history", spy_ta), \
+             patch.object(market_data_svc, "fetch_instrument_fundamentals", spy_fund), \
+             patch.object(technical_tab_mod, "fetch_instrument_fundamentals", spy_fund), \
+             patch.object(market_data_svc, "fetch_watchlist_data", spy_wl), \
+             patch.object(watchlist_tab_mod, "fetch_watchlist_data", spy_wl), \
+             patch.object(ledger_tab_mod, "generate_pdf_statement", spy_pdf), \
+             patch.object(ledger_tab_mod, "generate_excel_report", spy_xlsx):
+
+            at = AppTest.from_file("canli.py").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            # Keep-alive markers remain visible on default landing screen
+            self.assertTrue(any("LIVE PORTFOLIO PRO" in m.value for m in at.markdown))
+            self.assertTrue(any("TERMINAL SETTINGS" in m.value for m in at.sidebar.markdown))
+
+            # Default PORTFOLIO landing must skip all heavy analytics, TA, Watchlist, and PDF/Excel work
+            self.assertEqual(spy_hist.call_count, 0)
+            self.assertEqual(spy_ta.call_count, 0)
+            self.assertEqual(spy_fund.call_count, 0)
+            self.assertEqual(spy_wl.call_count, 0)
+            self.assertEqual(spy_pdf.call_count, 0)
+            self.assertEqual(spy_xlsx.call_count, 0)
+
+            # Switching to PERFORMANCE computes history exactly once (no double calculation)
+            at.button_group("primary_nav").set_value("PERFORMANCE").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(spy_hist.call_count, 1)
+            self.assertEqual(spy_pdf.call_count, 0)
+            self.assertEqual(spy_xlsx.call_count, 0)
+
+            # Switching to TRADES & REPORTS renders Ledger & Reports with deferred exports (still 0 PDF/Excel calls)
+            at.button_group("primary_nav").set_value("TRADES & REPORTS").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(spy_pdf.call_count, 0)
+            self.assertEqual(spy_xlsx.call_count, 0)
 
 
 if __name__ == "__main__":

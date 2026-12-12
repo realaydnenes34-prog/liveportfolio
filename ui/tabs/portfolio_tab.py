@@ -1,12 +1,12 @@
 import html
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
 from config.settings import ALLOCATION_COLORS, ASSET_METADATA, PLOTLY_CONFIG
 from core.formatters import (
     PRIVACY_MASK,
+    apply_table_styles,
     fmt_currency,
     fmt_money,
     fmt_qty,
@@ -17,6 +17,7 @@ from ui.charts import (
     apply_dark_plotly_theme,
     build_sparkline_svg,
     render_chart_card_header,
+    render_donut_chart,
 )
 
 
@@ -167,8 +168,8 @@ def _render_active_position_cards(
 def render_portfolio_tab(
     df: pd.DataFrame,
     curr_symbol: str,
-    hide_closed: bool,
     privacy_mode: bool,
+    hide_closed: bool = False,
 ) -> None:
     """Render Tab 1: Active position cards, holdings table, and allocation/return charts."""
     df_open = df[df["Status"] == "OPEN"].sort_values("Current Value", ascending=False)
@@ -325,18 +326,13 @@ def render_portfolio_tab(
                 ),
             }
 
-        try:
-            styled_table = (
-                df_table.style.map(style_pnl_cells, subset=pnl_cols).map(
-                    style_status_cells, subset=["Status"]
-                )
-            )
-        except AttributeError:
-            styled_table = (
-                df_table.style.applymap(style_pnl_cells, subset=pnl_cols).applymap(
-                    style_status_cells, subset=["Status"]
-                )
-            )
+        styled_table = apply_table_styles(
+            df_table,
+            [
+                (style_pnl_cells, pnl_cols),
+                (style_status_cells, ["Status"]),
+            ],
+        )
 
         st.dataframe(
             styled_table,
@@ -379,13 +375,6 @@ def render_portfolio_tab(
             )
             if not df_pie.empty:
                 total_pie_val = float(df_pie["Current Value"].sum())
-                fig_pie = px.pie(
-                    df_pie,
-                    values="Current Value",
-                    names="Asset",
-                    hole=0.62,
-                    color_discrete_sequence=ALLOCATION_COLORS,
-                )
                 hover_tpl = (
                     "<b>%{label}</b><br>Share: %{percent}<extra></extra>"
                     if privacy_mode
@@ -394,45 +383,18 @@ def render_portfolio_tab(
                 center_val = (
                     PRIVACY_MASK if privacy_mode else f"{curr_symbol}{total_pie_val:,.2f}"
                 )
-                fig_pie.update_traces(
-                    textposition="inside",
-                    textinfo="percent",
-                    insidetextorientation="horizontal",
-                    marker=dict(line=dict(color="#141824", width=2.5)),
-                    hovertemplate=hover_tpl,
-                )
-                fig_pie.update_layout(
-                    showlegend=True,
-                    uniformtext=dict(minsize=10, mode="hide"),
-                    legend=dict(
-                        orientation="h",
-                        yanchor="top",
-                        y=-0.02,
-                        xanchor="center",
-                        x=0.5,
-                        font=dict(color="#CBD5E1", size=11),
-                    ),
-                    annotations=[
-                        dict(
-                            text=f"<b>{center_val}</b><br><span style='font-size:10px;color:#9AA4B2'>TOTAL VALUE</span>",
-                            x=0.5,
-                            y=0.5,
-                            font=dict(
-                                size=15,
-                                color="#FFFFFF",
-                                family="SF Mono, Roboto Mono, monospace",
-                            ),
-                            showarrow=False,
-                        )
-                    ],
-                )
-                apply_dark_plotly_theme(
-                    fig_pie,
+                render_donut_chart(
+                    df_pie=df_pie,
+                    values_col="Current Value",
+                    names_col="Asset",
+                    center_value=center_val,
+                    center_label="TOTAL VALUE",
+                    hover_template=hover_tpl,
+                    colors=ALLOCATION_COLORS,
                     height=450,
                     margin=dict(t=15, b=40, l=10, r=10),
-                    lock_axes=False,
+                    center_font_size=15,
                 )
-                st.plotly_chart(fig_pie, use_container_width=True, config=PLOTLY_CONFIG)
             else:
                 st.info("No active positions currently open.")
 

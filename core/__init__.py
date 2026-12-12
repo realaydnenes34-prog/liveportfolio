@@ -1,4 +1,4 @@
-from core.accounting import clean_zero, run_accounting_engine
+from core.accounting import clean_zero, compute_available_qty, run_accounting_engine
 from core.analytics import (
     build_ta_trade_markers,
     classify_watchlist_alert,
@@ -8,6 +8,7 @@ from core.analytics import (
 )
 from core.formatters import (
     PRIVACY_MASK,
+    apply_table_styles,
     badge_class,
     fmt_currency,
     fmt_money,
@@ -35,11 +36,13 @@ from core.reports import generate_excel_report, generate_pdf_statement
 
 __all__ = [
     "PRIVACY_MASK",
+    "apply_table_styles",
     "badge_class",
     "build_ta_trade_markers",
     "classify_rsi_signal",
     "classify_watchlist_alert",
     "clean_zero",
+    "compute_available_qty",
     "compute_bollinger_bands",
     "compute_cash_balances",
     "compute_ema",

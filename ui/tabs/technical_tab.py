@@ -3,8 +3,9 @@ import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_NAMES, TA_SUPPORTED_TICKERS
+from core.accounting import clean_zero
 from core.analytics import build_ta_trade_markers
-from core.formatters import PRIVACY_MASK, style_pnl_cells, style_tx_type
+from core.formatters import PRIVACY_MASK, apply_table_styles, style_pnl_cells, style_tx_type
 from core.indicators import (
     classify_rsi_signal,
     compute_bollinger_bands,
@@ -41,7 +42,8 @@ def render_technical_tab(
     df: pd.DataFrame,
     fx_multiplier: float,
     usd_try_rate: float,
-    privacy_mode: bool,
+    curr_symbol: str = "$",
+    privacy_mode: bool = False,
     watchlist_items: list[dict] | None = None,
 ) -> None:
     """Render Tab 3: Pro Technical Analysis Terminal with Distinct BUY / DRIP / SELL Markers."""
@@ -452,6 +454,9 @@ def render_technical_tab(
                 f"Instrument Execution & DRIP History ({len(txs)} entries)",
                 expanded=False,
             ):
+                avg_col = f"Post-Trade Avg. Cost ({curr_symbol})"
+                pnl_col = f"Realized P/L ({curr_symbol})"
+                div_col = f"Dividend / DRIP ({curr_symbol})"
                 log_rows = []
                 for tx in reversed(txs):
                     act = str(tx.get("Action", "BUY")).upper()
@@ -462,43 +467,31 @@ def render_technical_tab(
                     else:
                         act_lbl = act
 
-                    qty_v = float(tx.get("Quantity", 0.0))
-                    avg_v = float(tx.get("Running_Avg_Cost", 0.0))
-                    pnl_v = float(tx.get("Realized_Profit", 0.0))
-                    div_v = float(tx.get("Dividend", 0.0))
+                    qty_v = clean_zero(float(tx.get("Quantity", 0.0)))
+                    avg_v = clean_zero(
+                        float(tx.get("Running_Avg_Cost", 0.0)) * fx_multiplier
+                    )
+                    pnl_v = clean_zero(
+                        float(tx.get("Realized_Profit", 0.0)) * fx_multiplier
+                    )
+                    div_v = clean_zero(float(tx.get("Dividend", 0.0)) * fx_multiplier)
 
                     log_rows.append(
                         {
                             "Date": tx["Date"],
                             "Action": act_lbl,
                             "Quantity": PRIVACY_MASK if privacy_mode else qty_v,
-                            "Post-Trade Avg. Cost ($)": PRIVACY_MASK
-                            if privacy_mode
-                            else avg_v,
-                            "Realized P/L ($)": PRIVACY_MASK if privacy_mode else pnl_v,
-                            "Dividend / DRIP ($)": PRIVACY_MASK if privacy_mode else div_v,
+                            avg_col: PRIVACY_MASK if privacy_mode else avg_v,
+                            pnl_col: PRIVACY_MASK if privacy_mode else pnl_v,
+                            div_col: PRIVACY_MASK if privacy_mode else div_v,
                             "Note": PRIVACY_MASK if privacy_mode else tx.get("Note", ""),
                         }
                     )
                 df_inst_log = pd.DataFrame(log_rows)
-                if privacy_mode:
-                    try:
-                        styled_inst = df_inst_log.style.map(style_tx_type, subset=["Action"])
-                    except AttributeError:
-                        styled_inst = df_inst_log.style.applymap(style_tx_type, subset=["Action"])
-                else:
-                    try:
-                        styled_inst = (
-                            df_inst_log.style.map(style_tx_type, subset=["Action"]).map(
-                                style_pnl_cells, subset=["Realized P/L ($)"]
-                            )
-                        )
-                    except AttributeError:
-                        styled_inst = (
-                            df_inst_log.style.applymap(style_tx_type, subset=["Action"]).applymap(
-                                style_pnl_cells, subset=["Realized P/L ($)"]
-                            )
-                        )
+                style_rules = [(style_tx_type, ["Action"])]
+                if not privacy_mode:
+                    style_rules.append((style_pnl_cells, [pnl_col]))
+                styled_inst = apply_table_styles(df_inst_log, style_rules)
                 st.dataframe(styled_inst, use_container_width=True, hide_index=True)
 
     except Exception as exc:

@@ -3,6 +3,7 @@ import streamlit as st
 
 from config.settings import BENCHMARK_OPTIONS
 from core.formatters import PRIVACY_MASK, badge_class, fmt_currency, fmt_money
+from services.market_data import clear_market_caches
 
 
 def render_sidebar() -> dict:
@@ -32,8 +33,6 @@ def render_sidebar() -> dict:
             help="Hides personal balances, cost basis, and monetary P/L while keeping percentages and market prices visible.",
         )
 
-        hide_closed = st.checkbox("Hide Closed Positions", value=False)
-
         benchmark_choice = st.selectbox(
             "Benchmark Reference",
             options=list(BENCHMARK_OPTIONS.keys()),
@@ -42,7 +41,7 @@ def render_sidebar() -> dict:
         st.markdown("---")
         auto_refresh = st.toggle("Live Market Feed (60s)", value=True)
         if st.button("Sync Data Now", use_container_width=True):
-            st.cache_data.clear()
+            clear_market_caches(scope="live")
             st.rerun()
 
     return {
@@ -50,7 +49,6 @@ def render_sidebar() -> dict:
         "curr_symbol": curr_symbol,
         "cost_method": cost_method,
         "privacy_mode": privacy_mode,
-        "hide_closed": hide_closed,
         "benchmark_choice": benchmark_choice,
         "auto_refresh": auto_refresh,
     }

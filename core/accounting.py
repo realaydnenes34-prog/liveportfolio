@@ -17,13 +17,21 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
 
     for ticker, raw_list in raw_tx_dict.items():
         action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
-        sorted_txs = sorted(
-            raw_list,
-            key=lambda x: (
-                datetime.strptime(x["Date"], "%Y-%m-%d"),
-                action_priority.get(x.get("Action", "BUY"), 5),
-            ),
-        )
+
+        def _tx_sort_key(tx: dict):
+            dt = datetime.strptime(tx["Date"], "%Y-%m-%d")
+            if "Seq" in tx and tx["Seq"] is not None:
+                try:
+                    return (dt, 0, float(tx["Seq"]))
+                except (TypeError, ValueError):
+                    pass
+            return (
+                dt,
+                1,
+                float(action_priority.get(str(tx.get("Action", "BUY")).upper(), 5)),
+            )
+
+        sorted_txs = sorted(raw_list, key=_tx_sort_key)
 
         running_qty = 0.0
         running_cost = 0.0
@@ -38,6 +46,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
             fee_try = tx.get("Fee_TRY", None)
             fee_type = tx.get("Fee_Type", None)
             note = tx.get("Note", "")
+            is_sim = bool(tx.get("__sim__", False))
 
             if "Fee" in tx:
                 fee = float(tx["Fee"])
@@ -64,25 +73,26 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     lots.append({"qty": qty, "cost": total_cost_added})
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
 
-                processed_list.append(
-                    {
-                        "Date": date_str,
-                        "Action": "BUY",
-                        "Quantity": qty,
-                        "Total_Cost": total_cost_added,
-                        "Realized_Profit": 0.0,
-                        "Dividend": 0.0,
-                        "Fee": fee,
-                        "Fee_TRY": fee_try,
-                        "Fee_Type": fee_type,
-                        "Sell_Ratio_Pct": 0.0,
-                        "Running_Qty": running_qty,
-                        "Running_Avg_Cost": avg_cost_now,
-                        "TRY_Amount": try_amt,
-                        "Note": note,
-                        "Cost_Method": cost_method,
-                    }
-                )
+                entry = {
+                    "Date": date_str,
+                    "Action": "BUY",
+                    "Quantity": qty,
+                    "Total_Cost": total_cost_added,
+                    "Realized_Profit": 0.0,
+                    "Dividend": 0.0,
+                    "Fee": fee,
+                    "Fee_TRY": fee_try,
+                    "Fee_Type": fee_type,
+                    "Sell_Ratio_Pct": 0.0,
+                    "Running_Qty": running_qty,
+                    "Running_Avg_Cost": avg_cost_now,
+                    "TRY_Amount": try_amt,
+                    "Note": note,
+                    "Cost_Method": cost_method,
+                }
+                if is_sim:
+                    entry["__sim__"] = True
+                processed_list.append(entry)
 
             elif action == "DRIP":
                 div_amt = float(tx.get("Dividend", 0.0))
@@ -91,25 +101,26 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     lots.append({"qty": qty, "cost": 0.0})
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
 
-                processed_list.append(
-                    {
-                        "Date": date_str,
-                        "Action": "DRIP",
-                        "Quantity": qty,
-                        "Total_Cost": 0.0,
-                        "Realized_Profit": 0.0,
-                        "Dividend": div_amt,
-                        "Fee": 0.0,
-                        "Fee_TRY": None,
-                        "Fee_Type": None,
-                        "Sell_Ratio_Pct": 0.0,
-                        "Running_Qty": running_qty,
-                        "Running_Avg_Cost": avg_cost_now,
-                        "TRY_Amount": try_amt,
-                        "Note": note,
-                        "Cost_Method": cost_method,
-                    }
-                )
+                entry = {
+                    "Date": date_str,
+                    "Action": "DRIP",
+                    "Quantity": qty,
+                    "Total_Cost": 0.0,
+                    "Realized_Profit": 0.0,
+                    "Dividend": div_amt,
+                    "Fee": 0.0,
+                    "Fee_TRY": None,
+                    "Fee_Type": None,
+                    "Sell_Ratio_Pct": 0.0,
+                    "Running_Qty": running_qty,
+                    "Running_Avg_Cost": avg_cost_now,
+                    "TRY_Amount": try_amt,
+                    "Note": note,
+                    "Cost_Method": cost_method,
+                }
+                if is_sim:
+                    entry["__sim__"] = True
+                processed_list.append(entry)
 
             elif action == "SELL":
                 avg_cost_before_sale = (
@@ -117,36 +128,46 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 )
                 sell_ratio = (qty / running_qty) if running_qty > 0 else 1.0
                 sell_ratio = min(sell_ratio, 1.0)
+                prev_running_cost = running_cost
 
                 if abs(running_qty - qty) < 1e-6:
-                    cost_removed = round(running_cost, 2)
                     lots.clear()
+                    if cost_method == "FIFO":
+                        new_running_cost = 0.0
+                        cost_removed = round(prev_running_cost, 4)
+                    else:
+                        cost_removed = round(prev_running_cost, 2)
+                        new_running_cost = round(prev_running_cost - cost_removed, 2)
                 elif cost_method == "FIFO":
                     rem_to_sell = qty
-                    consumed_cost = 0.0
                     while rem_to_sell > 1e-9 and lots:
                         head = lots[0]
                         if head["qty"] <= rem_to_sell + 1e-9:
-                            consumed_cost += head["cost"]
                             rem_to_sell -= head["qty"]
                             lots.popleft()
                         else:
                             frac = rem_to_sell / head["qty"]
                             part_cost = head["cost"] * frac
-                            consumed_cost += part_cost
                             head["qty"] -= rem_to_sell
                             head["cost"] -= part_cost
                             rem_to_sell = 0.0
-                    cost_removed = round(consumed_cost, 2)
+                    new_running_cost = round(sum(lot["cost"] for lot in lots), 4)
+                    cost_removed = round(prev_running_cost - new_running_cost, 4)
                 else:
-                    cost_removed = round(running_cost * sell_ratio, 2)
+                    cost_removed = round(prev_running_cost * sell_ratio, 2)
+                    new_running_cost = round(prev_running_cost - cost_removed, 2)
 
                 gross_proceeds = float(tx.get("Gross_Proceeds", 0.0))
-                net_proceeds = round(gross_proceeds - fee, 2)
-                realized_pnl = round(net_proceeds - cost_removed, 2)
+                if cost_method == "FIFO":
+                    net_proceeds = round(gross_proceeds - fee, 4)
+                    realized_pnl = round(net_proceeds - cost_removed, 4)
+                else:
+                    net_proceeds = round(gross_proceeds - fee, 2)
+                    realized_pnl = round(net_proceeds - cost_removed, 2)
 
                 running_qty -= qty
-                running_cost = round(running_cost - cost_removed, 2)
+                running_cost = new_running_cost
+
                 if running_qty < 1e-6:
                     running_qty = 0.0
                     running_cost = 0.0
@@ -158,51 +179,75 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     else avg_cost_before_sale
                 )
 
-                processed_list.append(
-                    {
-                        "Date": date_str,
-                        "Action": "SELL",
-                        "Quantity": -qty,
-                        "Total_Cost": -cost_removed,
-                        "Realized_Profit": realized_pnl,
-                        "Dividend": 0.0,
-                        "Fee": fee,
-                        "Fee_TRY": fee_try,
-                        "Fee_Type": fee_type,
-                        "Gross_Proceeds": gross_proceeds,
-                        "Net_Proceeds": net_proceeds,
-                        "Sell_Ratio_Pct": sell_ratio * 100.0,
-                        "Running_Qty": running_qty,
-                        "Running_Avg_Cost": avg_cost_after,
-                        "TRY_Amount": -abs(try_amt) if try_amt is not None else None,
-                        "Note": note,
-                        "Cost_Method": cost_method,
-                    }
-                )
+                entry = {
+                    "Date": date_str,
+                    "Action": "SELL",
+                    "Quantity": -qty,
+                    "Total_Cost": -cost_removed,
+                    "Realized_Profit": realized_pnl,
+                    "Dividend": 0.0,
+                    "Fee": fee,
+                    "Fee_TRY": fee_try,
+                    "Fee_Type": fee_type,
+                    "Gross_Proceeds": gross_proceeds,
+                    "Net_Proceeds": net_proceeds,
+                    "Sell_Ratio_Pct": sell_ratio * 100.0,
+                    "Running_Qty": running_qty,
+                    "Running_Avg_Cost": avg_cost_after,
+                    "TRY_Amount": -abs(try_amt) if try_amt is not None else None,
+                    "Note": note,
+                    "Cost_Method": cost_method,
+                }
+                if is_sim:
+                    entry["__sim__"] = True
+                processed_list.append(entry)
 
             elif action == "DIVIDEND":
                 div_amt = round(float(tx.get("Dividend", 0.0)) - fee, 4)
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
-                processed_list.append(
-                    {
-                        "Date": date_str,
-                        "Action": "DIVIDEND",
-                        "Quantity": 0.0,
-                        "Total_Cost": 0.0,
-                        "Realized_Profit": 0.0,
-                        "Dividend": div_amt,
-                        "Fee": fee,
-                        "Fee_TRY": fee_try,
-                        "Fee_Type": fee_type,
-                        "Sell_Ratio_Pct": 0.0,
-                        "Running_Qty": running_qty,
-                        "Running_Avg_Cost": avg_cost_now,
-                        "TRY_Amount": try_amt,
-                        "Note": note,
-                        "Cost_Method": cost_method,
-                    }
-                )
+                entry = {
+                    "Date": date_str,
+                    "Action": "DIVIDEND",
+                    "Quantity": 0.0,
+                    "Total_Cost": 0.0,
+                    "Realized_Profit": 0.0,
+                    "Dividend": div_amt,
+                    "Fee": fee,
+                    "Fee_TRY": fee_try,
+                    "Fee_Type": fee_type,
+                    "Sell_Ratio_Pct": 0.0,
+                    "Running_Qty": running_qty,
+                    "Running_Avg_Cost": avg_cost_now,
+                    "TRY_Amount": try_amt,
+                    "Note": note,
+                    "Cost_Method": cost_method,
+                }
+                if is_sim:
+                    entry["__sim__"] = True
+                processed_list.append(entry)
 
         processed_dict[ticker] = processed_list
 
     return processed_dict
+
+
+def compute_available_qty(
+    raw_txs: list[dict] | None, as_of_date: str | None = None
+) -> float:
+    """Return available holding quantity from raw transactions up to as_of_date inclusive."""
+    if not raw_txs:
+        return 0.0
+
+    filtered = list(raw_txs)
+    if as_of_date is not None:
+        cutoff = str(as_of_date).strip()
+        filtered = [
+            tx for tx in filtered if str(tx.get("Date", "")).strip() <= cutoff
+        ]
+    if not filtered:
+        return 0.0
+
+    processed = run_accounting_engine({"_T": filtered}, method="WAC").get("_T", [])
+    if not processed:
+        return 0.0
+    return float(processed[-1].get("Running_Qty", 0.0))

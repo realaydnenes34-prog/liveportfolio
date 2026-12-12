@@ -103,7 +103,9 @@ def save_portfolio_store(
         return False, f"Disk save unavailable ({exc}); active in session memory."
 
 
-def validate_transaction_entry(ticker: str, tx: dict) -> list[str]:
+def validate_transaction_entry(
+    ticker: str, tx: dict, available_qty: float | None = None
+) -> list[str]:
     """Validate a single transaction dict; returns list of error strings."""
     errs = []
     tkr = str(ticker or "").strip().upper()
@@ -148,6 +150,11 @@ def validate_transaction_entry(ticker: str, tx: dict) -> list[str]:
     elif action == "SELL":
         if qty <= 0:
             errs.append("SELL requires Quantity > 0.")
+        if available_qty is not None and math.isfinite(qty):
+            if qty > float(available_qty) + 1e-6:
+                errs.append(
+                    f"SELL quantity ({qty:.6f}) exceeds available holdings ({float(available_qty):.6f})."
+                )
         try:
             gp_val = float(tx.get("Gross_Proceeds", -1.0))
             if not math.isfinite(gp_val) or gp_val < 0:

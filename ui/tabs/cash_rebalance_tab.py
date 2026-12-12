@@ -1,18 +1,21 @@
 from datetime import datetime
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
 from config.settings import ALLOCATION_COLORS, ASSET_METADATA, PLOTLY_CONFIG, TZ_TR
-from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money
+from core.formatters import PRIVACY_MASK, apply_table_styles, fmt_currency, fmt_money
 from core.rebalance import (
     compute_cash_balances,
     compute_exposure_breakdown,
     compute_rebalance_plan,
 )
 from data.store import DEFAULT_TARGET_ALLOCATION, save_portfolio_store
-from ui.charts import apply_dark_plotly_theme, render_chart_card_header
+from ui.charts import (
+    apply_dark_plotly_theme,
+    render_chart_card_header,
+    render_donut_chart,
+)
 
 
 def _style_rebalance_action(val) -> str:
@@ -105,13 +108,6 @@ def render_cash_rebalance_tab(
                 "Capital allocation across equity ETFs, BIST, commodities, funds & cash",
             )
             if not df_class.empty:
-                fig_cls = px.pie(
-                    df_class,
-                    values="Value",
-                    names="Asset Class",
-                    hole=0.62,
-                    color_discrete_sequence=ALLOCATION_COLORS,
-                )
                 hover_cls = (
                     "<b>%{label}</b><br>Weight: %{percent}<extra></extra>"
                     if privacy_mode
@@ -122,45 +118,18 @@ def render_cash_rebalance_tab(
                     if privacy_mode
                     else f"{curr_symbol}{df_class['Value'].sum():,.2f}"
                 )
-                fig_cls.update_traces(
-                    textposition="inside",
-                    textinfo="percent",
-                    insidetextorientation="horizontal",
-                    marker=dict(line=dict(color="#141824", width=2.5)),
-                    hovertemplate=hover_cls,
-                )
-                fig_cls.update_layout(
-                    showlegend=True,
-                    uniformtext=dict(minsize=10, mode="hide"),
-                    legend=dict(
-                        orientation="h",
-                        yanchor="top",
-                        y=-0.02,
-                        xanchor="center",
-                        x=0.5,
-                        font=dict(color="#CBD5E1", size=11),
-                    ),
-                    annotations=[
-                        dict(
-                            text=f"<b>{center_cls}</b><br><span style='font-size:10px;color:#9AA4B2'>ACCOUNT</span>",
-                            x=0.5,
-                            y=0.5,
-                            font=dict(
-                                size=14,
-                                color="#FFFFFF",
-                                family="SF Mono, Roboto Mono, monospace",
-                            ),
-                            showarrow=False,
-                        )
-                    ],
-                )
-                apply_dark_plotly_theme(
-                    fig_cls,
+                render_donut_chart(
+                    df_pie=df_class,
+                    values_col="Value",
+                    names_col="Asset Class",
+                    center_value=center_cls,
+                    center_label="ACCOUNT",
+                    hover_template=hover_cls,
+                    colors=ALLOCATION_COLORS,
                     height=350,
                     margin=dict(t=10, b=35, l=10, r=10),
-                    lock_axes=False,
+                    center_font_size=14,
                 )
-                st.plotly_chart(fig_cls, use_container_width=True, config=PLOTLY_CONFIG)
             else:
                 st.info("No active holdings or cash balances yet.")
 
@@ -171,58 +140,23 @@ def render_cash_rebalance_tab(
                 "Underlying currency risk across active investments & idle cash",
             )
             if not df_ccy.empty:
-                fig_ccy = px.pie(
-                    df_ccy,
-                    values="Value",
-                    names="Currency",
-                    hole=0.62,
-                    color="Currency",
-                    color_discrete_map={"USD": "#2962FF", "TRY": "#FFAB00"},
-                )
                 hover_ccy = (
                     "<b>%{label}</b><br>Share: %{percent}<extra></extra>"
                     if privacy_mode
                     else f"<b>%{{label}}</b><br>Value: {curr_symbol}%{{value:,.2f}}<br>Share: %{{percent}}<extra></extra>"
                 )
-                fig_ccy.update_traces(
-                    textposition="inside",
-                    textinfo="percent",
-                    insidetextorientation="horizontal",
-                    marker=dict(line=dict(color="#141824", width=2.5)),
-                    hovertemplate=hover_ccy,
-                )
-                fig_ccy.update_layout(
-                    showlegend=True,
-                    uniformtext=dict(minsize=10, mode="hide"),
-                    legend=dict(
-                        orientation="h",
-                        yanchor="top",
-                        y=-0.02,
-                        xanchor="center",
-                        x=0.5,
-                        font=dict(color="#CBD5E1", size=11),
-                    ),
-                    annotations=[
-                        dict(
-                            text=f"<b>{usd_fx_pct:.0f}% USD</b><br><span style='font-size:10px;color:#9AA4B2'>{try_fx_pct:.0f}% TRY</span>",
-                            x=0.5,
-                            y=0.5,
-                            font=dict(
-                                size=14,
-                                color="#FFFFFF",
-                                family="SF Mono, Roboto Mono, monospace",
-                            ),
-                            showarrow=False,
-                        )
-                    ],
-                )
-                apply_dark_plotly_theme(
-                    fig_ccy,
+                render_donut_chart(
+                    df_pie=df_ccy,
+                    values_col="Value",
+                    names_col="Currency",
+                    center_value=f"{usd_fx_pct:.0f}% USD",
+                    center_label=f"{try_fx_pct:.0f}% TRY",
+                    hover_template=hover_ccy,
+                    color_discrete_map={"USD": "#2962FF", "TRY": "#FFAB00"},
                     height=350,
                     margin=dict(t=10, b=35, l=10, r=10),
-                    lock_axes=False,
+                    center_font_size=14,
                 )
-                st.plotly_chart(fig_ccy, use_container_width=True, config=PLOTLY_CONFIG)
             else:
                 st.info("No active holdings or cash balances to analyze FX exposure.")
 
@@ -277,7 +211,7 @@ def render_cash_rebalance_tab(
         if abs(weight_sum - 100.0) <= 0.1:
             st.success(f"Target Total: {weight_sum:.1f}%")
         else:
-            st.warning(f"Target Total: {weight_sum:.1f}% (100% ideal)")
+            st.warning(f"Target Total: {weight_sum:.1f}% (auto-normalized to 100%)")
     with ctrl4:
         st.markdown('<div style="height:28px;"></div>', unsafe_allow_html=True)
         if st.button("Save Target Weights", use_container_width=True):
@@ -372,10 +306,7 @@ def render_cash_rebalance_tab(
                 ],
             }
         )
-        try:
-            styled_reb = disp_reb.style.map(_style_rebalance_action, subset=["Action"])
-        except AttributeError:
-            styled_reb = disp_reb.style.applymap(_style_rebalance_action, subset=["Action"])
+        styled_reb = apply_table_styles(disp_reb, [(_style_rebalance_action, ["Action"])])
 
         st.dataframe(
             styled_reb,
@@ -411,10 +342,7 @@ def render_cash_rebalance_tab(
                 ],
             }
         )
-        try:
-            styled_cash = disp_cash.style.map(_style_cash_type, subset=["Type"])
-        except AttributeError:
-            styled_cash = disp_cash.style.applymap(_style_cash_type, subset=["Type"])
+        styled_cash = apply_table_styles(disp_cash, [(_style_cash_type, ["Type"])])
         st.dataframe(styled_cash, use_container_width=True, hide_index=True)
     else:
         st.info(

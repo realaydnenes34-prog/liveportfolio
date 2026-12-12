@@ -3,7 +3,13 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-from config.settings import ASSET_CLASSES, ASSET_NAMES, NON_YF_TICKERS
+from config.settings import (
+    ASSET_CLASSES,
+    ASSET_NAMES,
+    DEFAULT_USD_TRY_FALLBACK,
+    NON_YF_TICKERS,
+    TROY_OUNCE_TO_GRAM,
+)
 from core.accounting import clean_zero
 from core.indicators import compute_rsi
 
@@ -156,7 +162,9 @@ def fetch_portfolio_data(transactions_dict):
         dividends = sum(tx.get("Dividend", 0.0) for tx in txs)
         total_fees_paid = sum(tx.get("Fee", 0.0) for tx in txs)
         cash_dividends = sum(
-            tx.get("Dividend", 0.0) for tx in txs if tx.get("Quantity", 0.0) == 0
+            float(tx.get("Dividend", 0.0))
+            for tx in txs
+            if abs(float(tx.get("Quantity", 0.0))) < 1e-9
         )
         is_closed = abs(total_quantity) < 1e-6
         if is_closed:
@@ -197,12 +205,18 @@ def fetch_portfolio_data(transactions_dict):
             sub = _fetch_single_history_fallback(sym, period="1y")
         symbol_frames[sym] = sub
 
-    usd_quote = _pulse_from_df("USDTRY=X", symbol_frames.get("USDTRY=X"), 1.0, 46.85)
-    gold_quote = _pulse_from_df("GC=F", symbol_frames.get("GC=F"), 31.1035, 0.0)
+    usd_quote = _pulse_from_df(
+        "USDTRY=X", symbol_frames.get("USDTRY=X"), 1.0, DEFAULT_USD_TRY_FALLBACK
+    )
+    gold_quote = _pulse_from_df(
+        "GC=F", symbol_frames.get("GC=F"), TROY_OUNCE_TO_GRAM, 0.0
+    )
     sp_quote = _pulse_from_df("^GSPC", symbol_frames.get("^GSPC"), 1.0, 0.0)
     bist_quote = _pulse_from_df("XU100.IS", symbol_frames.get("XU100.IS"), 1.0, 0.0)
 
-    usd_try_rate = usd_quote["price"] if usd_quote["price"] > 0 else 46.85
+    usd_try_rate = (
+        usd_quote["price"] if usd_quote["price"] > 0 else DEFAULT_USD_TRY_FALLBACK
+    )
     market_pulse = {
         "USDTRY": {
             "price": usd_try_rate,
@@ -236,7 +250,8 @@ def fetch_portfolio_data(transactions_dict):
             asset_class = ASSET_CLASSES.get(ticker, "Other")
 
             if is_closed:
-                effective_div = dividends
+                # DRIP shares have $0 cost basis, so their sale proceeds are already inside realized_profit
+                effective_div = cash_dividends
                 total_net_ret = clean_zero(realized_profit + effective_div)
                 total_roi_pct = clean_zero(
                     (total_net_ret / total_invested_ever * 100.0)
@@ -290,7 +305,7 @@ def fetch_portfolio_data(transactions_dict):
                 prev_close = price_data
 
             if ticker == "GC=F":
-                divisor = 31.1035
+                divisor = TROY_OUNCE_TO_GRAM
             elif ticker.endswith(".IS"):
                 divisor = usd_try_rate
             else:
@@ -487,13 +502,13 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
         if closes is not None and not closes.empty:
             s = closes.copy()
             if ticker == "GC=F":
-                s = s / 31.1035
+                s = s / TROY_OUNCE_TO_GRAM
             elif ticker.endswith(".IS"):
                 if usd_hist is not None and not usd_hist.empty:
                     aligned_fx = usd_hist.reindex(s.index).ffill().bfill()
                     s = s / aligned_fx
                 else:
-                    s = s / 46.85
+                    s = s / DEFAULT_USD_TRY_FALLBACK
             all_prices[ticker] = s.reindex(full_date_index).ffill().bfill()
             fetched_yf = True
 
@@ -568,6 +583,12 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
 
     if benchmark_ticker and b_hist is not None and not b_hist.empty:
         aligned_b = b_hist.reindex(df_history.index).ffill().bfill()
+        if str(benchmark_ticker).upper().endswith(".IS"):
+            if usd_hist is not None and not usd_hist.empty:
+                aligned_fx = usd_hist.reindex(df_history.index).ffill().bfill()
+                aligned_b = aligned_b / aligned_fx
+            else:
+                aligned_b = aligned_b / DEFAULT_USD_TRY_FALLBACK
         first_val = aligned_b.iloc[0]
         if first_val > 0:
             df_history["Benchmark (%)"] = ((aligned_b - first_val) / first_val) * 100.0
@@ -639,9 +660,9 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
     lo_52 = _safe_float(info.get("fiftyTwoWeekLow"))
     if ticker == "GC=F":
         if hi_52 is not None:
-            hi_52 /= 31.1035
+            hi_52 /= TROY_OUNCE_TO_GRAM
         if lo_52 is not None:
-            lo_52 /= 31.1035
+            lo_52 /= TROY_OUNCE_TO_GRAM
     out["fifty_two_week_high"] = hi_52
     out["fifty_two_week_low"] = lo_52
     return out
@@ -682,6 +703,9 @@ def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
                 results[sym] = _LAST_GOOD_WATCHLIST[sym]
             continue
 
+        divisor = TROY_OUNCE_TO_GRAM if sym == "GC=F" else 1.0
+        closes = closes / divisor
+
         price = float(closes.iloc[-1])
         prev = float(closes.iloc[-2]) if len(closes) > 1 else price
         change_1d = ((price - prev) / prev) * 100.0 if prev > 0 else 0.0
@@ -694,12 +718,12 @@ def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
         rsi_val = float(rsi_series.iloc[-1]) if not rsi_series.empty else None
 
         low_6m = (
-            float(sub["Low"].dropna().min())
+            float(sub["Low"].dropna().min()) / divisor
             if "Low" in sub.columns and not sub["Low"].dropna().empty
             else float(closes.min())
         )
         high_6m = (
-            float(sub["High"].dropna().max())
+            float(sub["High"].dropna().max()) / divisor
             if "High" in sub.columns and not sub["High"].dropna().empty
             else float(closes.max())
         )
@@ -718,3 +742,25 @@ def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
         results[sym] = entry
 
     return results
+
+
+def clear_market_caches(scope: str = "portfolio") -> None:
+    """Selectively clear cached market/portfolio queries by scope ('portfolio', 'live', or 'all')."""
+    s = str(scope or "portfolio").strip().lower()
+    if s == "portfolio":
+        fetch_portfolio_data.clear()
+        fetch_historical_chart_data.clear()
+    elif s == "live":
+        fetch_portfolio_data.clear()
+        fetch_historical_chart_data.clear()
+        fetch_watchlist_data.clear()
+        fetch_ta_history.clear()
+    elif s == "all":
+        fetch_portfolio_data.clear()
+        fetch_historical_chart_data.clear()
+        fetch_watchlist_data.clear()
+        fetch_ta_history.clear()
+        fetch_instrument_fundamentals.clear()
+    else:
+        fetch_portfolio_data.clear()
+        fetch_historical_chart_data.clear()

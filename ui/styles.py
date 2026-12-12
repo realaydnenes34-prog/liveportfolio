@@ -466,6 +466,31 @@ def inject_global_styles() -> None:
         background: #2962FF;
     }
 
+    /* Primary & Sub Navigation Bars (Lazy Section Switchers) */
+    .st-key-primary_nav_wrap {
+        background: linear-gradient(180deg, #161B28 0%, #131722 100%);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 8px 10px;
+        margin-bottom: 18px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+    }
+    .st-key-primary_nav_wrap [data-testid="stButtonGroup"] > div,
+    [class*="st-key-sub_nav_"] [data-testid="stButtonGroup"] > div {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .st-key-primary_nav_wrap button,
+    [class*="st-key-sub_nav_"] button {
+        font-family: 'SF Mono', 'Roboto Mono', ui-monospace, monospace !important;
+        font-size: 0.76rem !important;
+        font-weight: 700 !important;
+        letter-spacing: 0.04em !important;
+    }
+    [class*="st-key-sub_nav_"] {
+        margin-bottom: 12px;
+    }
+
     /* Tabs */
     .stTabs [data-baseweb="tab-list"] {
         gap: 18px;

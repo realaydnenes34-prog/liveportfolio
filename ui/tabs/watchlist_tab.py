@@ -2,7 +2,7 @@ import pandas as pd
 import streamlit as st
 
 from core.analytics import classify_watchlist_alert
-from core.formatters import style_pnl_cells
+from core.formatters import apply_table_styles, style_pnl_cells
 from core.indicators import classify_rsi_signal
 from services.market_data import fetch_watchlist_data
 
@@ -110,18 +110,14 @@ def render_watchlist_tab(
 
     if rows:
         df_wl = pd.DataFrame(rows)
-        try:
-            styled_wl = (
-                df_wl.style.map(style_pnl_cells, subset=["1D (%)", "1M (%)"])
-                .map(_style_alert_cells, subset=["Alert"])
-                .map(_style_rsi_signal, subset=["RSI Signal"])
-            )
-        except AttributeError:
-            styled_wl = (
-                df_wl.style.applymap(style_pnl_cells, subset=["1D (%)", "1M (%)"])
-                .applymap(_style_alert_cells, subset=["Alert"])
-                .applymap(_style_rsi_signal, subset=["RSI Signal"])
-            )
+        styled_wl = apply_table_styles(
+            df_wl,
+            [
+                (style_pnl_cells, ["1D (%)", "1M (%)"]),
+                (_style_alert_cells, ["Alert"]),
+                (_style_rsi_signal, ["RSI Signal"]),
+            ],
+        )
 
         st.dataframe(
             styled_wl,

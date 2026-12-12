@@ -3,9 +3,15 @@ import json
 import pandas as pd
 import streamlit as st
 
-from config.settings import ASSET_NAMES, TZ_TR
+from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
 from core.accounting import clean_zero
-from core.formatters import PRIVACY_MASK, style_pnl_cells, style_tx_type
+from core.analytics import compute_trade_scorecard, compute_xirr
+from core.formatters import (
+    PRIVACY_MASK,
+    apply_table_styles,
+    style_pnl_cells,
+    style_tx_type,
+)
 from core.reports import generate_excel_report, generate_pdf_statement
 from data.store import (
     build_sample_csv_template,
@@ -15,6 +21,37 @@ from data.store import (
     parse_csv_transactions,
     save_portfolio_store,
 )
+from services.market_data import clear_market_caches
+
+
+def _render_lazy_download_button(
+    col,
+    label: str,
+    data_fn,
+    file_name: str,
+    mime: str,
+    help_text: str | None = None,
+) -> None:
+    """Use Streamlit deferred callable data when supported, falling back safely."""
+    try:
+        col.download_button(
+            label,
+            data=data_fn,
+            file_name=file_name,
+            mime=mime,
+            use_container_width=True,
+            on_click="ignore",
+            help=help_text,
+        )
+    except (TypeError, ValueError):
+        col.download_button(
+            label,
+            data=data_fn(),
+            file_name=file_name,
+            mime=mime,
+            use_container_width=True,
+            help=help_text,
+        )
 
 
 def render_ledger_tab(
@@ -22,49 +59,22 @@ def render_ledger_tab(
     store_data: dict,
     df: pd.DataFrame,
     cash_summary: dict,
-    risk_metrics: dict,
-    xirr_pct: float | None,
-    scorecard: dict,
-    fx_multiplier: float,
-    usd_try_rate: float,
-    curr_symbol: str,
-    cost_method: str,
-    privacy_mode: bool,
+    risk_metrics: dict | None = None,
+    xirr_pct: float | None = None,
+    scorecard: dict | None = None,
+    fx_multiplier: float = 1.0,
+    usd_try_rate: float = DEFAULT_USD_TRY_FALLBACK,
+    curr_symbol: str = "$",
+    cost_method: str = "WAC",
+    privacy_mode: bool = False,
+    analytics_loader=None,
 ) -> None:
-    """Render Tab 8: Executive Export Hub (PDF/Excel/CSV/JSON), Data Import & Audit Ledger."""
+    """Render Executive Export Hub (on-demand PDF/Excel/CSV/JSON), Data Import & Audit Ledger."""
     st.markdown("#### Executive Export Hub & Data Management")
 
     today_tag = datetime.now(TZ_TR).strftime("%Y%m%d")
 
-    excel_bytes = generate_excel_report(
-        df=df,
-        portfolio_transactions=portfolio_transactions,
-        cash_ledger=store_data.get("cash_ledger", []),
-        cash_summary=cash_summary,
-        risk_metrics=risk_metrics,
-        xirr_pct=xirr_pct,
-        scorecard=scorecard,
-        curr_symbol=curr_symbol,
-        fx_multiplier=fx_multiplier,
-        cost_method=cost_method,
-        usd_try_rate=usd_try_rate,
-        privacy_mode=privacy_mode,
-    )
-    pdf_bytes = generate_pdf_statement(
-        df=df,
-        portfolio_transactions=portfolio_transactions,
-        cash_summary=cash_summary,
-        risk_metrics=risk_metrics,
-        xirr_pct=xirr_pct,
-        scorecard=scorecard,
-        curr_symbol=curr_symbol,
-        fx_multiplier=fx_multiplier,
-        cost_method=cost_method,
-        usd_try_rate=usd_try_rate,
-        privacy_mode=privacy_mode,
-    )
-
-    # Full CSV export rows
+    # Full transaction rows (fast in-memory transform used by audit log table and on-demand CSV)
     all_tx_rows = []
     for ticker, txs in portfolio_transactions.items():
         asset_label = ASSET_NAMES.get(ticker, ticker)
@@ -113,44 +123,112 @@ def render_ledger_tab(
                 }
             )
 
-    df_export = (
-        pd.DataFrame(all_tx_rows)
-        .drop(columns=["Action_Raw"])
-        .sort_values("Date", ascending=False)
-        if all_tx_rows
-        else pd.DataFrame()
-    )
-    csv_bytes = df_export.to_csv(index=False).encode("utf-8-sig")
-    json_bytes = export_store_json_bytes(store_data)
+    analytics_cache: dict = {}
+
+    def _resolve_report_analytics():
+        if "resolved" in analytics_cache:
+            return analytics_cache["resolved"]
+
+        if risk_metrics is not None and scorecard is not None:
+            resolved = (risk_metrics, xirr_pct, scorecard)
+        elif analytics_loader is not None:
+            loaded = analytics_loader()
+            resolved = (
+                loaded.get("risk_metrics") or {},
+                loaded.get("xirr_pct"),
+                loaded.get("scorecard") or compute_trade_scorecard(portfolio_transactions, ASSET_NAMES),
+            )
+        else:
+            active_val_usd = (
+                float(df["Current Value"].sum()) / fx_multiplier
+                if (df is not None and not df.empty and fx_multiplier > 0)
+                else 0.0
+            )
+            resolved = (
+                risk_metrics or {},
+                xirr_pct
+                if xirr_pct is not None
+                else compute_xirr(portfolio_transactions, active_val_usd),
+                scorecard or compute_trade_scorecard(portfolio_transactions, ASSET_NAMES),
+            )
+        analytics_cache["resolved"] = resolved
+        return resolved
+
+    def _build_pdf() -> bytes:
+        r_metrics, x_pct, sc = _resolve_report_analytics()
+        return generate_pdf_statement(
+            df=df,
+            portfolio_transactions=portfolio_transactions,
+            cash_summary=cash_summary,
+            risk_metrics=r_metrics,
+            xirr_pct=x_pct,
+            scorecard=sc,
+            curr_symbol=curr_symbol,
+            fx_multiplier=fx_multiplier,
+            cost_method=cost_method,
+            usd_try_rate=usd_try_rate,
+            privacy_mode=privacy_mode,
+        )
+
+    def _build_excel() -> bytes:
+        r_metrics, x_pct, sc = _resolve_report_analytics()
+        return generate_excel_report(
+            df=df,
+            portfolio_transactions=portfolio_transactions,
+            cash_ledger=store_data.get("cash_ledger", []),
+            cash_summary=cash_summary,
+            risk_metrics=r_metrics,
+            xirr_pct=x_pct,
+            scorecard=sc,
+            curr_symbol=curr_symbol,
+            fx_multiplier=fx_multiplier,
+            cost_method=cost_method,
+            usd_try_rate=usd_try_rate,
+            privacy_mode=privacy_mode,
+        )
+
+    def _build_csv() -> bytes:
+        df_export = (
+            pd.DataFrame(all_tx_rows)
+            .drop(columns=["Action_Raw"])
+            .sort_values("Date", ascending=False)
+            if all_tx_rows
+            else pd.DataFrame()
+        )
+        return df_export.to_csv(index=False).encode("utf-8-sig")
+
+    def _build_json() -> bytes:
+        return export_store_json_bytes(store_data)
 
     d1, d2, d3, d4 = st.columns(4)
-    d1.download_button(
+    _render_lazy_download_button(
+        d1,
         "Download PDF Statement",
-        data=pdf_bytes,
-        file_name=f"liveportfolio_statement_{cost_method}_{today_tag}.pdf",
-        mime="application/pdf",
-        use_container_width=True,
+        _build_pdf,
+        f"liveportfolio_statement_{cost_method}_{today_tag}.pdf",
+        "application/pdf",
     )
-    d2.download_button(
+    _render_lazy_download_button(
+        d2,
         "Download Excel Workbook",
-        data=excel_bytes,
-        file_name=f"liveportfolio_report_{cost_method}_{today_tag}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
+        _build_excel,
+        f"liveportfolio_report_{cost_method}_{today_tag}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
-    d3.download_button(
+    _render_lazy_download_button(
+        d3,
         "Download CSV Ledger",
-        data=csv_bytes,
-        file_name=f"liveportfolio_ledger_{cost_method}_{today_tag}.csv",
-        mime="text/csv",
-        use_container_width=True,
+        _build_csv,
+        f"liveportfolio_ledger_{cost_method}_{today_tag}.csv",
+        "text/csv",
     )
-    d4.download_button(
+    _render_lazy_download_button(
+        d4,
         "Download JSON Backup",
-        data=json_bytes,
-        file_name=f"portfolio_data_backup_{today_tag}.json",
-        mime="application/json",
-        use_container_width=True,
+        _build_json,
+        f"portfolio_data_backup_{today_tag}.json",
+        "application/json",
+        help_text="Downloads full unmasked portfolio JSON for backup/restore (not masked in Privacy Mode).",
     )
 
     with st.expander("Import Brokerage CSV / Restore JSON Backup", expanded=False):
@@ -189,6 +267,34 @@ def render_ledger_tab(
                         for tx in lst
                     ]
                     if preview_rows:
+                        # Check for chronological SELL quantities exceeding available holdings
+                        action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
+                        existing_map = store_data.get("transactions", {})
+                        oversell_warnings = []
+                        for tkr, new_txs in parsed_dict.items():
+                            new_ids = {id(t) for t in new_txs}
+                            combined = list(existing_map.get(tkr, [])) + list(new_txs)
+                            combined.sort(
+                                key=lambda x: (
+                                    datetime.strptime(x["Date"], "%Y-%m-%d"),
+                                    action_priority.get(str(x.get("Action", "BUY")).upper(), 5),
+                                )
+                            )
+                            running_q = 0.0
+                            for item in combined:
+                                act = str(item.get("Action", "BUY")).upper()
+                                q = abs(float(item.get("Quantity", 0.0)))
+                                if act in ("BUY", "DRIP"):
+                                    running_q += q
+                                elif act == "SELL":
+                                    if id(item) in new_ids and q > running_q + 1e-6:
+                                        oversell_warnings.append(
+                                            f"{tkr} ({item['Date']}): SELL {q:.4f} exceeds available {running_q:.4f} units."
+                                        )
+                                    running_q = max(0.0, running_q - q)
+                        for ow in oversell_warnings[:5]:
+                            st.warning(f"Oversell warning — {ow}")
+
                         st.success(
                             f"Parsed {len(preview_rows)} valid trade(s) across {len(parsed_dict)} ticker(s)."
                         )
@@ -207,7 +313,7 @@ def render_ledger_tab(
                             )
                             store_data["transactions"] = merged
                             ok, msg = save_portfolio_store(store_data)
-                            st.cache_data.clear()
+                            clear_market_caches(scope="portfolio")
                             st.toast(f"Merged {added} trades ({msg}).")
                             st.rerun()
                     else:
@@ -228,7 +334,7 @@ def render_ledger_tab(
                         ):
                             st.session_state["portfolio_store"] = restored
                             ok, msg = save_portfolio_store(restored)
-                            st.cache_data.clear()
+                            clear_market_caches(scope="portfolio")
                             st.toast(f"Portfolio restored ({msg}).")
                             st.rerun()
                     except Exception as exc:
@@ -265,24 +371,10 @@ def render_ledger_tab(
 
     df_tx_log = pd.DataFrame(filtered_rows).sort_values("Date", ascending=False)
 
-    if privacy_mode:
-        try:
-            styled_log = df_tx_log.style.map(style_tx_type, subset=["Action"])
-        except AttributeError:
-            styled_log = df_tx_log.style.applymap(style_tx_type, subset=["Action"])
-    else:
+    log_rules = [(style_tx_type, ["Action"])]
+    if not privacy_mode:
         realized_col = f"Realized P/L ({curr_symbol})"
-        try:
-            styled_log = (
-                df_tx_log.style.map(style_tx_type, subset=["Action"]).map(
-                    style_pnl_cells, subset=[realized_col]
-                )
-            )
-        except AttributeError:
-            styled_log = (
-                df_tx_log.style.applymap(style_tx_type, subset=["Action"]).applymap(
-                    style_pnl_cells, subset=[realized_col]
-                )
-            )
+        log_rules.append((style_pnl_cells, [realized_col]))
+    styled_log = apply_table_styles(df_tx_log, log_rules)
 
     st.dataframe(styled_log, use_container_width=True, hide_index=True)

@@ -199,7 +199,8 @@ def compute_twr_and_risk(
 
     prev_val = df_history["Active_Value"].astype(float).shift(1).fillna(0.0)
     active_cost = df_history["Active_Cost"].astype(float)
-    cap_base = np.maximum(prev_val + daily_buys.to_numpy(), active_cost.to_numpy())
+    flow_base = prev_val.to_numpy() + daily_buys.to_numpy()
+    cap_base = np.where(flow_base >= 1.0, flow_base, active_cost.to_numpy())
 
     raw_r = np.where(cap_base >= 1.0, delta_pnl.to_numpy() / cap_base, 0.0)
     r = np.clip(raw_r, -0.50, 0.50)
@@ -210,8 +211,20 @@ def compute_twr_and_risk(
     drawdown_pct = ((wealth / running_peak) - 1.0) * 100.0
 
     active_mask = cap_base >= 1.0
-    r_active = r[active_mask]
+    return_mask = active_mask.copy()
+    if len(idx) > 1 and prev_val.iloc[0] == 0.0 and abs(r[0]) < 1e-12:
+        return_mask[0] = False
+
+    r_active = r[return_mask]
     n_active = int(len(r_active))
+
+    obs_per_year = 252.0
+    if n_active >= 20:
+        active_dates = idx[return_mask]
+        span_days = int((active_dates[-1] - active_dates[0]).days)
+        if span_days >= 30:
+            density = float(n_active) / (span_days / 365.25)
+            obs_per_year = min(261.0, max(252.0, density))
 
     max_dd_pct = float(drawdown_pct.min())
     current_dd_pct = float(drawdown_pct.iloc[-1])
@@ -232,29 +245,29 @@ def compute_twr_and_risk(
     twr_total_pct = float(twr_pct.iloc[-1])
     final_wealth = float(wealth.iloc[-1])
     if n_active >= 20 and final_wealth > 0:
-        twr_ann_pct = ((final_wealth ** (252.0 / n_active)) - 1.0) * 100.0
+        twr_ann_pct = ((final_wealth ** (obs_per_year / n_active)) - 1.0) * 100.0
     else:
         twr_ann_pct = twr_total_pct
 
     ann_vol_pct = (
-        float(np.std(r_active, ddof=1) * np.sqrt(252.0) * 100.0)
+        float(np.std(r_active, ddof=1) * np.sqrt(obs_per_year) * 100.0)
         if n_active >= 2
         else 0.0
     )
 
-    rf_daily = risk_free_rate / 252.0
+    rf_daily = risk_free_rate / obs_per_year
     excess_daily = r_active - rf_daily
     if n_active >= 2:
         ex_std = float(np.std(excess_daily, ddof=1))
         sharpe = (
-            float((np.mean(excess_daily) / ex_std) * np.sqrt(252.0))
+            float((np.mean(excess_daily) / ex_std) * np.sqrt(obs_per_year))
             if ex_std > 1e-12
             else 0.0
         )
         downside = np.minimum(excess_daily, 0.0)
         down_dev = float(np.sqrt(np.mean(downside**2)))
         sortino = (
-            float((np.mean(excess_daily) / down_dev) * np.sqrt(252.0))
+            float((np.mean(excess_daily) / down_dev) * np.sqrt(obs_per_year))
             if down_dev > 1e-12
             else 0.0
         )
@@ -283,7 +296,7 @@ def compute_twr_and_risk(
         bench_wealth = 1.0 + (bench_pct / 100.0)
         b_r = bench_wealth.pct_change().fillna(0.0).to_numpy()
 
-        b_active = b_r[active_mask]
+        b_active = b_r[return_mask]
         if len(b_active) >= 2:
             var_b = float(np.var(b_active, ddof=1))
             beta = (
@@ -293,7 +306,9 @@ def compute_twr_and_risk(
             )
             final_b_wealth = float(bench_wealth.iloc[-1])
             if n_active >= 20 and final_b_wealth > 0:
-                bench_ann_pct = ((final_b_wealth ** (252.0 / n_active)) - 1.0) * 100.0
+                bench_ann_pct = (
+                    (final_b_wealth ** (obs_per_year / n_active)) - 1.0
+                ) * 100.0
             else:
                 bench_ann_pct = float(bench_pct.iloc[-1])
             rf_pct = risk_free_rate * 100.0

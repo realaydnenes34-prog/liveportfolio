@@ -74,3 +74,16 @@ def style_tx_type(val) -> str:
     if "DRIP" in s or "DIVIDEND" in s or "YIELD" in s:
         return "color: #2962FF; font-weight: 600;"
     return ""
+
+
+def apply_table_styles(df, rules: list[tuple]):
+    """Apply (styler_fn, subset_cols) rules compatibly across pandas versions."""
+    styler = df.style
+    for fn, subset in rules:
+        if not subset:
+            continue
+        if hasattr(styler, "map"):
+            styler = styler.map(fn, subset=subset)
+        else:
+            styler = styler.applymap(fn, subset=subset)
+    return styler
