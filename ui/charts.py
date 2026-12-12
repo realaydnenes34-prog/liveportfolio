@@ -1,6 +1,7 @@
 import html
 import json
 import math
+import uuid
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -45,7 +46,12 @@ def _clean_series_points(points, chart_type: str = "area") -> list[dict]:
                 c = float(pt["close"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(l) and math.isfinite(c)):
+            if not (
+                math.isfinite(o)
+                and math.isfinite(h)
+                and math.isfinite(l)
+                and math.isfinite(c)
+            ):
                 continue
             by_date[time_str] = {
                 "time": time_str,
@@ -84,20 +90,91 @@ def _clean_markers(markers) -> list[dict]:
         time_str = str(raw_time).strip()[:10]
         if len(time_str) != 10:
             continue
-        cleaned.append({
-            "time": time_str,
-            "position": str(m.get("position", "belowBar")),
-            "color": str(m.get("color", "#00E676")),
-            "shape": str(m.get("shape", "arrowUp")),
-            "text": str(m.get("text", "")),
-        })
+        cleaned.append(
+            {
+                "time": time_str,
+                "position": str(m.get("position", "belowBar")),
+                "color": str(m.get("color", "#00E676")),
+                "shape": str(m.get("shape", "arrowUp")),
+                "text": str(m.get("text", "")),
+            }
+        )
 
     cleaned.sort(key=lambda item: item["time"])
     return cleaned
 
 
+def build_sparkline_svg(
+    values: list[float] | None, width: int = 128, height: int = 34
+) -> str:
+    """Build a crisp inline SVG sparkline with trend color and bottom fade."""
+    clean_vals = []
+    for v in values or []:
+        try:
+            fv = float(v)
+            if math.isfinite(fv):
+                clean_vals.append(fv)
+        except (TypeError, ValueError):
+            continue
+
+    if len(clean_vals) < 2:
+        mid_y = height / 2.0
+        return (
+            f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+            f'xmlns="http://www.w3.org/2000/svg">'
+            f'<line x1="2" y1="{mid_y:.1f}" x2="{width - 2}" y2="{mid_y:.1f}" '
+            f'stroke="#64748B" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.7"/>'
+            f"</svg>"
+        )
+
+    is_up = clean_vals[-1] >= clean_vals[0]
+    stroke_color = "#00E676" if is_up else "#FF3B69"
+    grad_id = f"sp_{uuid.uuid4().hex[:8]}"
+
+    pad_x = 3.0
+    pad_y = 4.0
+    usable_w = max(width - 2 * pad_x, 1.0)
+    usable_h = max(height - 2 * pad_y, 1.0)
+
+    min_v = min(clean_vals)
+    max_v = max(clean_vals)
+    span = max_v - min_v
+
+    coords = []
+    n = len(clean_vals)
+    for idx, val in enumerate(clean_vals):
+        x = pad_x + (idx / (n - 1)) * usable_w
+        if span <= 1e-12:
+            y = height / 2.0
+        else:
+            norm = (val - min_v) / span
+            y = pad_y + (1.0 - norm) * usable_h
+        coords.append((x, y))
+
+    polyline_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    first_x = coords[0][0]
+    last_x, last_y = coords[-1]
+    area_pts = f"{first_x:.1f},{height - 1} {polyline_pts} {last_x:.1f},{height - 1}"
+
+    return (
+        f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        f'xmlns="http://www.w3.org/2000/svg" style="display:block;overflow:visible;">'
+        f"<defs>"
+        f'<linearGradient id="{grad_id}" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{stroke_color}" stop-opacity="0.28"/>'
+        f'<stop offset="100%" stop-color="{stroke_color}" stop-opacity="0.0"/>'
+        f"</linearGradient>"
+        f"</defs>"
+        f'<polygon points="{area_pts}" fill="url(#{grad_id})"/>'
+        f'<polyline points="{polyline_pts}" fill="none" stroke="{stroke_color}" '
+        f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
+        f'<circle cx="{last_x:.1f}" cy="{last_y:.1f}" r="2.4" fill="{stroke_color}"/>'
+        f"</svg>"
+    )
+
+
 _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -121,11 +198,11 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
     width: 100%;
     display: flex;
     flex-direction: column;
-    background: #151924;
+    background: linear-gradient(180deg, #161B28 0%, #131722 100%);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
     padding: 16px 20px 10px 20px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
   }
   .tv-header {
     display: flex;
@@ -381,7 +458,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
     (function () {
       const CONFIG = __CHART_CONFIG_JSON__;
 
-      const MONTHS_TR = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
+      const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
       const titleEl = document.getElementById('tv-title');
       const subtitleEl = document.getElementById('tv-subtitle');
@@ -409,13 +486,13 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
             const mo = parseInt(parts[1], 10);
             const dy = parseInt(parts[2], 10);
             if (!Number.isNaN(mo) && mo >= 1 && mo <= 12 && !Number.isNaN(dy)) {
-              return dy + ' ' + MONTHS_TR[mo - 1] + ' ' + yr;
+              return MONTHS_EN[mo - 1] + ' ' + dy + ', ' + yr;
             }
           }
           return t;
         }
         if (typeof t === 'object' && t.year && t.month && t.day) {
-          return t.day + ' ' + (MONTHS_TR[t.month - 1] || t.month) + ' ' + t.year;
+          return (MONTHS_EN[t.month - 1] || t.month) + ' ' + t.day + ', ' + t.year;
         }
         return String(t);
       }
@@ -431,8 +508,13 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
         return String(t);
       }
 
-      function formatMoney(val, sym, signed) {
+      function formatValue(val, sym, signed, ignorePrivacy) {
+        if (CONFIG.privacyMode && !ignorePrivacy) return '•••••';
         if (val === null || val === undefined || !Number.isFinite(val)) return '-';
+        if (CONFIG.valueSuffix === '%') {
+          const sign = (signed && val > 1e-4) ? '+' : (val < -1e-4 ? '-' : '');
+          return sign + Math.abs(val).toFixed(2) + '%';
+        }
         const absVal = Math.abs(val);
         if (absVal < 1e-4) return sym + '0.00';
         const decimals = absVal > 0 && absVal < 0.01 ? 4 : 2;
@@ -451,24 +533,24 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
       }
 
       function showLoadError() {
-        canvasWrap.innerHTML = '<div class="tv-fallback">Grafik bileşeni yüklenemedi. Lütfen sayfayı yenileyin.</div>';
+        canvasWrap.innerHTML = '<div class="tv-fallback">Chart component failed to load. Please refresh the page.</div>';
       }
 
       const primaryData = CONFIG.seriesData || [];
       if (!primaryData.length) {
-        canvasWrap.innerHTML = '<div class="tv-fallback">Gösterilecek veri bulunamadı.</div>';
+        canvasWrap.innerHTML = '<div class="tv-fallback">No chart data available.</div>';
         return;
       }
 
       let activeRange = 'ALL';
       const TF_OPTIONS = [
-        { key: '1M', label: '1A' },
-        { key: '3M', label: '3A' },
-        { key: '6M', label: '6A' },
+        { key: '1M', label: '1M' },
+        { key: '3M', label: '3M' },
+        { key: '6M', label: '6M' },
         { key: 'YTD', label: 'YTD' },
-        { key: 'ALL', label: 'TÜMÜ' },
+        { key: 'ALL', label: 'ALL' },
       ];
-      const TF_LABELS = { '1M': '1 Aylık', '3M': '3 Aylık', '6M': '6 Aylık', 'YTD': 'Yıl Başından', 'ALL': 'Tüm Dönem' };
+      const TF_LABELS = { '1M': '1 Month', '3M': '3 Months', '6M': '6 Months', 'YTD': 'Year to Date', 'ALL': 'All Time' };
 
       const tfButtons = {};
       if (CONFIG.showTimeframes) {
@@ -560,24 +642,23 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
       function updateHeader(pointObj, secondaryVals, rangeLabel, isHover) {
         const val = getPrimaryNumeric(pointObj);
         const sym = CONFIG.currencySymbol || '$';
-        mainValEl.textContent = formatMoney(val, sym, !!CONFIG.signedValue);
+        mainValEl.textContent = formatValue(val, sym, !!CONFIG.signedValue, false);
         datePillEl.textContent = pointObj ? formatTimeStr(pointObj.time) : '-';
 
-        // OHLC details for candlestick hover
         if (CONFIG.chartType === 'candlestick' && pointObj) {
           ohlcRowEl.style.display = 'inline-flex';
           ohlcRowEl.innerHTML = '';
           const ohlcItems = [
-            ['A', pointObj.open],
-            ['Y', pointObj.high],
-            ['D', pointObj.low],
-            ['K', pointObj.close],
+            ['O', pointObj.open],
+            ['H', pointObj.high],
+            ['L', pointObj.low],
+            ['C', pointObj.close],
           ];
           ohlcItems.forEach(([k, v]) => {
             const sp = document.createElement('span');
             sp.className = 'tv-ohlc-item';
             const b = document.createElement('b');
-            b.textContent = formatMoney(v, sym, false);
+            b.textContent = formatValue(v, sym, false, false);
             sp.textContent = k + ': ';
             sp.appendChild(b);
             ohlcRowEl.appendChild(sp);
@@ -586,20 +667,18 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           ohlcRowEl.style.display = 'none';
         }
 
-        // Update secondary chips
         secondaryConfigs.forEach((sec, idx) => {
           const sv = secondaryVals[idx];
-          chipEls[idx].textContent = sv !== null && sv !== undefined ? formatMoney(sv, sym, false) : '-';
+          chipEls[idx].textContent = sv !== null && sv !== undefined ? formatValue(sv, sym, false, false) : '-';
         });
 
-        // Update delta pill
         deltaPillEl.classList.remove('pos', 'neg', 'neu');
         if (costIndex >= 0 && secondaryVals[costIndex] !== null && secondaryVals[costIndex] !== undefined && val !== null) {
           const costVal = secondaryVals[costIndex];
           const diff = val - costVal;
           const pct = costVal > 1e-4 ? (diff / costVal) * 100 : null;
           const pctTxt = pct !== null ? ' (' + (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%)' : '';
-          deltaPillEl.textContent = formatMoney(diff, sym, true) + pctTxt + ' Açık P/L';
+          deltaPillEl.textContent = formatValue(diff, sym, true, false) + pctTxt + ' Open P/L';
           deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
           deltaPillEl.style.display = 'inline-flex';
         } else if (!isHover && primaryData.length >= 2) {
@@ -608,10 +687,15 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           const endVal = getPrimaryNumeric(primaryData[primaryData.length - 1]);
           if (startVal !== null && endVal !== null) {
             const diff = endVal - startVal;
-            const showPct = Math.abs(startVal) > 1.0;
-            const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(startVal)) * 100).toFixed(2) + '%)' : '';
-            const suffix = CONFIG.showTimeframes ? (' • ' + (TF_LABELS[activeRange] || '')) : '';
-            deltaPillEl.textContent = formatMoney(diff, sym, true) + pctTxt + suffix;
+            if (CONFIG.valueSuffix === '%') {
+              const suffix = CONFIG.showTimeframes ? (' • ' + (TF_LABELS[activeRange] || '')) : '';
+              deltaPillEl.textContent = (diff >= 0 ? '+' : '') + diff.toFixed(2) + '% pts' + suffix;
+            } else {
+              const showPct = Math.abs(startVal) > 1.0;
+              const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(startVal)) * 100).toFixed(2) + '%)' : '';
+              const suffix = CONFIG.showTimeframes ? (' • ' + (TF_LABELS[activeRange] || '')) : '';
+              deltaPillEl.textContent = formatValue(diff, sym, true, false) + pctTxt + suffix;
+            }
             deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
             deltaPillEl.style.display = 'inline-flex';
           } else {
@@ -620,7 +704,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
         } else if (isHover && CONFIG.chartType === 'candlestick' && pointObj) {
           const dayDiff = pointObj.close - pointObj.open;
           const dayPct = pointObj.open > 1e-4 ? (dayDiff / pointObj.open) * 100 : 0;
-          deltaPillEl.textContent = formatMoney(dayDiff, sym, true) + ' (' + (dayPct >= 0 ? '+' : '') + dayPct.toFixed(2) + '%)';
+          deltaPillEl.textContent = formatValue(dayDiff, sym, true, false) + ' (' + (dayPct >= 0 ? '+' : '') + dayPct.toFixed(2) + '%)';
           deltaPillEl.classList.add(dayDiff > 1e-4 ? 'pos' : (dayDiff < -1e-4 ? 'neg' : 'neu'));
           deltaPillEl.style.display = 'inline-flex';
         } else if (isHover) {
@@ -628,9 +712,13 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           const baseVal = getPrimaryNumeric(primaryData[baseIdx]);
           if (baseVal !== null && val !== null) {
             const diff = val - baseVal;
-            const showPct = Math.abs(baseVal) > 1.0;
-            const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(baseVal)) * 100).toFixed(2) + '%)' : '';
-            deltaPillEl.textContent = formatMoney(diff, sym, true) + pctTxt;
+            if (CONFIG.valueSuffix === '%') {
+              deltaPillEl.textContent = (diff >= 0 ? '+' : '') + diff.toFixed(2) + '% pts';
+            } else {
+              const showPct = Math.abs(baseVal) > 1.0;
+              const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(baseVal)) * 100).toFixed(2) + '%)' : '';
+              deltaPillEl.textContent = formatValue(diff, sym, true, false) + pctTxt;
+            }
             deltaPillEl.classList.add(diff > 1e-4 ? 'pos' : (diff < -1e-4 ? 'neg' : 'neu'));
             deltaPillEl.style.display = 'inline-flex';
           } else {
@@ -702,7 +790,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
           width: w,
           height: h,
           layout: {
-            background: { type: (LWC.ColorType && LWC.ColorType.Solid) || 'solid', color: '#151924' },
+            background: { type: (LWC.ColorType && LWC.ColorType.Solid) || 'solid', color: '#141824' },
             textColor: '#9AA4B2',
             fontFamily: "'SF Mono', 'Roboto Mono', ui-monospace, monospace",
             fontSize: 11,
@@ -741,9 +829,9 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
             },
           },
           localization: {
-            locale: 'tr-TR',
+            locale: 'en-US',
             timeFormatter: formatTimeStr,
-            priceFormatter: (price) => formatMoney(price, sym, !!CONFIG.signedValue),
+            priceFormatter: (price) => formatValue(price, sym, !!CONFIG.signedValue, false),
           },
           handleScroll: {
             mouseWheel: false,
@@ -780,7 +868,7 @@ _TS_CHART_HTML_TEMPLATE = """<!DOCTYPE html>
             lineType: (LWC.LineType && LWC.LineType.Curved) ?? 2,
             crosshairMarkerVisible: true,
             crosshairMarkerRadius: 5,
-            crosshairMarkerBorderColor: '#151924',
+            crosshairMarkerBorderColor: '#141824',
             crosshairMarkerBorderWidth: 2,
             priceLineVisible: false,
             lastValueVisible: true,
@@ -942,65 +1030,68 @@ def render_terminal_timeseries_chart(
     markers: list[dict] | None = None,
     show_timeframes: bool = True,
     show_zero_line: bool = False,
+    privacy_mode: bool = False,
+    value_suffix: str = "",
     height: int = 440,
 ) -> None:
-    """Render an Apple Stocks / Midas style dark institutional TradingView chart card."""
+    """Render an institutional dark TradingView Lightweight Charts card."""
     cleaned_primary = _clean_series_points(series_data or [], chart_type=chart_type)
 
     if len(cleaned_primary) < 1:
         safe_title = html.escape(title or "")
         safe_sub = html.escape(subtitle or "")
-        empty_html = f"""
-        <div style="
-            height:{max(height - 16, 180)}px;
-            background:#151924;
-            border:1px solid rgba(255,255,255,0.08);
-            border-radius:12px;
-            padding:18px 20px;
-            box-sizing:border-box;
-            display:flex;
-            flex-direction:column;
-            justify-content:space-between;
-            font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sans-serif;
-            box-shadow:0 6px 20px rgba(0,0,0,0.14);
-        ">
-            <div>
-                <div style="color:#9AA4B2;font-size:0.74rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;">{safe_title}</div>
-                <div style="color:#7A8699;font-size:0.76rem;margin-top:3px;">{safe_sub}</div>
-            </div>
-            <div style="color:#848E9C;font-size:0.86rem;text-align:center;margin:auto 0;">Gösterilecek geçerli zaman serisi verisi bulunamadı.</div>
-            <div></div>
-        </div>
-        """
+        empty_html = (
+            f'<div style="height:{max(height - 16, 180)}px;background:linear-gradient(180deg, #161B28 0%, #131722 100%);'
+            'border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:18px 20px;box-sizing:border-box;'
+            'display:flex;flex-direction:column;justify-content:space-between;'
+            "font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sans-serif;"
+            'box-shadow:0 8px 24px rgba(0,0,0,0.22);">'
+            f'<div><div style="color:#9AA4B2;font-size:0.74rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;">{safe_title}</div>'
+            f'<div style="color:#7A8699;font-size:0.76rem;margin-top:3px;">{safe_sub}</div></div>'
+            '<div style="color:#848E9C;font-size:0.86rem;text-align:center;margin:auto 0;">No valid time-series data available.</div>'
+            "<div></div></div>"
+        )
         st.markdown(empty_html, unsafe_allow_html=True)
         return
 
     if primary_color:
         resolved_color = primary_color
     elif chart_type == "candlestick":
-        resolved_color = "#00E676" if cleaned_primary[-1]["close"] >= cleaned_primary[0]["open"] else "#FF3B69"
+        resolved_color = (
+            "#00E676"
+            if cleaned_primary[-1]["close"] >= cleaned_primary[0]["open"]
+            else "#FF3B69"
+        )
     elif signed_value:
-        resolved_color = "#00E676" if cleaned_primary[-1]["value"] >= 0 else "#FF3B69"
+        resolved_color = (
+            "#00E676" if cleaned_primary[-1]["value"] >= 0 else "#FF3B69"
+        )
     else:
-        resolved_color = "#00E676" if cleaned_primary[-1]["value"] >= cleaned_primary[0]["value"] else "#FF3B69"
+        resolved_color = (
+            "#00E676"
+            if cleaned_primary[-1]["value"] >= cleaned_primary[0]["value"]
+            else "#FF3B69"
+        )
 
     cleaned_secondary = []
     passive_tags = []
-    for sec in (secondary_series or []):
+    for sec in secondary_series or []:
         sec_pts = _clean_series_points(sec.get("data", []), chart_type="area")
         if not sec_pts:
             continue
         sec_color = str(sec.get("color", "#FFAB00"))
         sec_name = str(sec.get("name", ""))
-        cleaned_secondary.append({
-            "name": sec_name,
-            "data": sec_pts,
-            "color": sec_color,
-            "line_style": str(sec.get("line_style", "solid")),
-            "line_type": str(sec.get("line_type", "curved")),
-            "line_width": float(sec.get("line_width", 2.0)),
-            "role": str(sec.get("role", "overlay")),
-        })
+        cleaned_secondary.append(
+            {
+                "name": sec_name,
+                "data": sec_pts,
+                "color": sec_color,
+                "line_style": str(sec.get("line_style", "solid")),
+                "line_type": str(sec.get("line_type", "curved")),
+                "line_width": float(sec.get("line_width", 2.0)),
+                "role": str(sec.get("role", "overlay")),
+            }
+        )
         if not show_timeframes and sec_name:
             passive_tags.append({"label": sec_name, "color": sec_color})
 
@@ -1009,9 +1100,9 @@ def render_terminal_timeseries_chart(
         has_buy = any(m["shape"] == "arrowUp" for m in cleaned_markers)
         has_sell = any(m["shape"] == "arrowDown" for m in cleaned_markers)
         if has_buy:
-            passive_tags.append({"label": "ALIM", "color": "#00E676"})
+            passive_tags.append({"label": "BUY", "color": "#00E676"})
         if has_sell:
-            passive_tags.append({"label": "SATIM", "color": "#FF3B69"})
+            passive_tags.append({"label": "SELL", "color": "#FF3B69"})
 
     payload = {
         "title": title or "",
@@ -1028,6 +1119,8 @@ def render_terminal_timeseries_chart(
         "markers": cleaned_markers,
         "showTimeframes": bool(show_timeframes),
         "showZeroLine": bool(show_zero_line),
+        "privacyMode": bool(privacy_mode),
+        "valueSuffix": str(value_suffix or ""),
         "passiveTags": passive_tags,
     }
 
@@ -1036,23 +1129,25 @@ def render_terminal_timeseries_chart(
     components.html(rendered_html, height=height, scrolling=False)
 
 
-def render_chart_card_header(title: str, subtitle: str = "", badge_html: str = "") -> None:
+def render_chart_card_header(
+    title: str, subtitle: str = "", badge_html: str = ""
+) -> None:
     """Render a consistent dark institutional terminal card header above Plotly charts."""
     safe_title = html.escape(title or "")
     safe_sub = html.escape(subtitle or "")
     sub_block = f'<div class="chart-card-sub">{safe_sub}</div>' if safe_sub else ""
-    st.markdown(
-        f"""
-        <div class="chart-card-header">
-            <div class="chart-card-titles">
-                <div class="chart-card-title">{safe_title}</div>
-                {sub_block}
-            </div>
-            {badge_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
+    header_html = "".join(
+        [
+            '<div class="chart-card-header">',
+            '<div class="chart-card-titles">',
+            f'<div class="chart-card-title">{safe_title}</div>',
+            sub_block,
+            "</div>",
+            badge_html,
+            "</div>",
+        ]
     )
+    st.markdown(header_html, unsafe_allow_html=True)
 
 
 def apply_dark_plotly_theme(
@@ -1061,7 +1156,7 @@ def apply_dark_plotly_theme(
     margin: dict | None = None,
     lock_axes: bool = True,
 ):
-    """Apply dark #151924 terminal styling and disable box-zoom/reset trap on Plotly charts."""
+    """Apply dark terminal styling and disable box-zoom/reset trap on Plotly charts."""
     layout_kwargs = dict(
         autosize=True,
         height=height,

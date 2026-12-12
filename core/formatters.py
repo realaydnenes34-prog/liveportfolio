@@ -1,0 +1,76 @@
+import math
+
+PRIVACY_MASK = "•••••"
+
+
+def fmt_currency(val: float, sym: str, privacy_mode: bool = False) -> str:
+    if privacy_mode:
+        return PRIVACY_MASK
+    if abs(val) < 1e-4:
+        return f"{sym}0.00"
+    sign = "-" if val < 0 else "+"
+    return f"{sign}{sym}{abs(val):,.2f}"
+
+
+def fmt_money(val: float, sym: str, privacy_mode: bool = False) -> str:
+    if privacy_mode:
+        return PRIVACY_MASK
+    if abs(val) < 1e-4:
+        return f"{sym}0.00"
+    sign = "-" if val < 0 else ""
+    return f"{sign}{sym}{abs(val):,.2f}"
+
+
+def fmt_pct(val: float, signed: bool = True) -> str:
+    if signed:
+        return f"{val:+.2f}%"
+    return f"{val:.2f}%"
+
+
+def fmt_qty(val: float, privacy_mode: bool = False, decimals: int = 4) -> str:
+    if privacy_mode:
+        return PRIVACY_MASK
+    return f"{val:,.{decimals}f}"
+
+
+def badge_class(val: float) -> str:
+    if val > 1e-4:
+        return "pos-badge"
+    if val < -1e-4:
+        return "neg-badge"
+    return "neu-badge"
+
+
+def style_pnl_cells(val) -> str:
+    if val is None or isinstance(val, (str, bool, list, dict)):
+        return ""
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return ""
+    if math.isnan(num) or not math.isfinite(num):
+        return ""
+    if num > 1e-4:
+        return "color: #00E676; font-weight: 600;"
+    if num < -1e-4:
+        return "color: #FF3B69; font-weight: 600;"
+    return "color: #848E9C;"
+
+
+def style_status_cells(val) -> str:
+    if val == "OPEN":
+        return "color: #2962FF; font-weight: 700;"
+    if val == "PASSIVE INCOME":
+        return "color: #00E676; font-weight: 600;"
+    return "color: #848E9C;"
+
+
+def style_tx_type(val) -> str:
+    s = str(val or "")
+    if "BUY" in s:
+        return "color: #00E676; font-weight: 600;"
+    if "SELL" in s:
+        return "color: #FF3B69; font-weight: 600;"
+    if "DRIP" in s or "DIVIDEND" in s or "YIELD" in s:
+        return "color: #2962FF; font-weight: 600;"
+    return ""

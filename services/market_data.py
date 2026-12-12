@@ -1,0 +1,581 @@
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+from config.settings import ASSET_CLASSES, ASSET_NAMES, NON_YF_TICKERS
+from core.accounting import clean_zero
+
+# In-process resilience cache so transient Yahoo timeouts do not wipe active quotes
+_LAST_GOOD_PULSE: dict[str, dict] = {}
+_LAST_GOOD_SNAP: dict[str, dict] = {}
+
+
+def _extract_symbol_df(batch_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Safely extract a single ticker DataFrame from yf.download output."""
+    if batch_df is None or batch_df.empty:
+        return pd.DataFrame()
+    if isinstance(batch_df.columns, pd.MultiIndex):
+        lvl0 = batch_df.columns.get_level_values(0)
+        if symbol in lvl0:
+            return batch_df[symbol].copy()
+        lvl_last = batch_df.columns.get_level_values(-1)
+        if symbol in lvl_last:
+            return batch_df.xs(symbol, axis=1, level=-1).copy()
+        return pd.DataFrame()
+    return batch_df.copy()
+
+
+def _fetch_single_history_fallback(symbol: str, period: str = "1y") -> pd.DataFrame:
+    """Sequential fallback if batch yf.download missed a symbol."""
+    for p in (period, "1mo"):
+        try:
+            hist = yf.Ticker(symbol).history(period=p)
+            if hist is not None and not hist.empty and "Close" in hist.columns:
+                if not hist["Close"].dropna().empty:
+                    return hist
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+
+def _pulse_from_df(
+    symbol: str, hist: pd.DataFrame, divisor: float = 1.0, fallback_price: float = 0.0
+) -> dict:
+    """Compute price and daily % change from an OHLCV DataFrame."""
+    price = None
+    prev_close = None
+    if hist is not None and not hist.empty and "Close" in hist.columns:
+        closes = hist["Close"].dropna()
+        if not closes.empty:
+            price = float(closes.iloc[-1])
+            prev_close = float(closes.iloc[-2]) if len(closes) > 1 else price
+
+    if price is None or pd.isna(price) or price <= 0:
+        if symbol in _LAST_GOOD_PULSE:
+            return _LAST_GOOD_PULSE[symbol]
+        return {"price": float(fallback_price), "change_pct": 0.0}
+
+    price = price / divisor
+    if prev_close is not None and not pd.isna(prev_close) and prev_close > 0:
+        prev_close = prev_close / divisor
+        change_pct = ((price - prev_close) / prev_close) * 100.0
+    else:
+        change_pct = 0.0
+
+    quote = {"price": float(price), "change_pct": float(change_pct)}
+    _LAST_GOOD_PULSE[symbol] = quote
+    return quote
+
+
+def _snap_from_df(ticker: str, hist: pd.DataFrame) -> dict:
+    """Build 1Y snapshot (price, prev_close, 52W range, 30D sparkline) for an open ticker."""
+    price_data = None
+    prev_close = None
+    low_52w = None
+    high_52w = None
+    sparkline_30d: list[float] = []
+
+    if hist is not None and not hist.empty and "Close" in hist.columns:
+        clean_closes = hist["Close"].dropna()
+        if not clean_closes.empty:
+            price_data = float(clean_closes.iloc[-1])
+            prev_close = (
+                float(clean_closes.iloc[-2])
+                if len(clean_closes) > 1
+                else price_data
+            )
+            sparkline_30d = [float(v) for v in clean_closes.tail(30).tolist()]
+
+            if "Low" in hist.columns and not hist["Low"].dropna().empty:
+                low_52w = float(hist["Low"].dropna().min())
+            else:
+                low_52w = float(clean_closes.min())
+
+            if "High" in hist.columns and not hist["High"].dropna().empty:
+                high_52w = float(hist["High"].dropna().max())
+            else:
+                high_52w = float(clean_closes.max())
+
+    # Optional fast_info refinement for active open positions only
+    if price_data is not None:
+        try:
+            fast_p = yf.Ticker(ticker).fast_info.last_price
+            if fast_p is not None and not pd.isna(fast_p) and float(fast_p) > 0:
+                price_data = float(fast_p)
+                if sparkline_30d:
+                    sparkline_30d[-1] = price_data
+                if low_52w is not None:
+                    low_52w = min(low_52w, price_data)
+                if high_52w is not None:
+                    high_52w = max(high_52w, price_data)
+        except Exception:
+            pass
+
+    if price_data is None or pd.isna(price_data):
+        if ticker in _LAST_GOOD_SNAP:
+            return _LAST_GOOD_SNAP[ticker]
+        return {
+            "last_price": None,
+            "prev_close": None,
+            "low_52w": None,
+            "high_52w": None,
+            "sparkline_30d": [],
+        }
+
+    if prev_close is None or pd.isna(prev_close):
+        prev_close = price_data
+
+    snap = {
+        "last_price": price_data,
+        "prev_close": prev_close,
+        "low_52w": low_52w,
+        "high_52w": high_52w,
+        "sparkline_30d": sparkline_30d,
+    }
+    _LAST_GOOD_SNAP[ticker] = snap
+    return snap
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_portfolio_data(transactions_dict):
+    results = []
+    errors = []
+
+    tx_summaries = {}
+    open_yf_tickers = []
+    for ticker, txs in transactions_dict.items():
+        total_quantity = sum(tx.get("Quantity", 0.0) for tx in txs)
+        total_cost_all_tx = sum(tx.get("Total_Cost", 0.0) for tx in txs)
+        total_invested_ever = sum(
+            tx.get("Total_Cost", 0.0) for tx in txs if tx.get("Total_Cost", 0.0) > 0
+        )
+        realized_profit = sum(tx.get("Realized_Profit", 0.0) for tx in txs)
+        dividends = sum(tx.get("Dividend", 0.0) for tx in txs)
+        total_fees_paid = sum(tx.get("Fee", 0.0) for tx in txs)
+        cash_dividends = sum(
+            tx.get("Dividend", 0.0) for tx in txs if tx.get("Quantity", 0.0) == 0
+        )
+        is_closed = abs(total_quantity) < 1e-6
+        if is_closed:
+            total_quantity = 0.0
+            total_cost_all_tx = 0.0
+
+        tx_summaries[ticker] = {
+            "total_quantity": total_quantity,
+            "total_cost_all_tx": total_cost_all_tx,
+            "total_invested_ever": total_invested_ever,
+            "realized_profit": realized_profit,
+            "dividends": dividends,
+            "total_fees_paid": total_fees_paid,
+            "cash_dividends": cash_dividends,
+            "is_closed": is_closed,
+        }
+        if ticker not in NON_YF_TICKERS and not is_closed:
+            open_yf_tickers.append(ticker)
+
+    pulse_symbols = ["USDTRY=X", "GC=F", "^GSPC", "XU100.IS"]
+    batch_symbols = list(dict.fromkeys(pulse_symbols + open_yf_tickers))
+
+    try:
+        batch_df = yf.download(
+            batch_symbols,
+            period="1y",
+            group_by="ticker",
+            threads=False,
+            progress=False,
+        )
+    except Exception:
+        batch_df = pd.DataFrame()
+
+    symbol_frames: dict[str, pd.DataFrame] = {}
+    for sym in batch_symbols:
+        sub = _extract_symbol_df(batch_df, sym)
+        if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
+            sub = _fetch_single_history_fallback(sym, period="1y")
+        symbol_frames[sym] = sub
+
+    usd_quote = _pulse_from_df("USDTRY=X", symbol_frames.get("USDTRY=X"), 1.0, 46.85)
+    gold_quote = _pulse_from_df("GC=F", symbol_frames.get("GC=F"), 31.1035, 0.0)
+    sp_quote = _pulse_from_df("^GSPC", symbol_frames.get("^GSPC"), 1.0, 0.0)
+    bist_quote = _pulse_from_df("XU100.IS", symbol_frames.get("XU100.IS"), 1.0, 0.0)
+
+    usd_try_rate = usd_quote["price"] if usd_quote["price"] > 0 else 46.85
+    market_pulse = {
+        "USDTRY": {
+            "price": usd_try_rate,
+            "change_pct": usd_quote["change_pct"],
+        },
+        "GOLD_GRAM_USD": gold_quote,
+        "SP500": sp_quote,
+        "BIST100": bist_quote,
+    }
+
+    open_snapshots = {
+        t: _snap_from_df(t, symbol_frames.get(t)) for t in open_yf_tickers
+    }
+
+    for ticker, _txs in transactions_dict.items():
+        try:
+            s = tx_summaries[ticker]
+            total_quantity = s["total_quantity"]
+            total_cost_all_tx = s["total_cost_all_tx"]
+            total_invested_ever = s["total_invested_ever"]
+            realized_profit = s["realized_profit"]
+            dividends = s["dividends"]
+            total_fees_paid = s["total_fees_paid"]
+            cash_dividends = s["cash_dividends"]
+            is_closed = s["is_closed"]
+
+            avg_cost = (
+                total_cost_all_tx / total_quantity if total_quantity > 0 else 0.0
+            )
+            display_name = ASSET_NAMES.get(ticker, ticker)
+            asset_class = ASSET_CLASSES.get(ticker, "Other")
+
+            if is_closed:
+                effective_div = dividends
+                total_net_ret = clean_zero(realized_profit + effective_div)
+                total_roi_pct = clean_zero(
+                    (total_net_ret / total_invested_ever * 100.0)
+                    if total_invested_ever > 0
+                    else 0.0
+                )
+                status_label = (
+                    "PASSIVE INCOME" if ticker == "USD_NEMA" else "CLOSED"
+                )
+                results.append(
+                    {
+                        "Ticker": ticker,
+                        "Asset": display_name,
+                        "Asset Class": asset_class,
+                        "Status": status_label,
+                        "Weight (%)": 0.0,
+                        "Quantity": 0.0,
+                        "Avg. Cost": 0.0,
+                        "Current Price": 0.0,
+                        "Daily Change (%)": 0.0,
+                        "Daily P/L": 0.0,
+                        "Total Cost": 0.0,
+                        "Current Value": 0.0,
+                        "Unrealized P/L": 0.0,
+                        "Unrealized P/L (%)": 0.0,
+                        "Realized P/L": clean_zero(realized_profit),
+                        "Dividends": clean_zero(dividends),
+                        "Fees & Tax": clean_zero(total_fees_paid),
+                        "Total Net Return": total_net_ret,
+                        "Total ROI (%)": total_roi_pct,
+                        "52W Low": None,
+                        "52W High": None,
+                        "52W Pos (%)": None,
+                        "Sparkline": None,
+                    }
+                )
+                continue
+
+            snap = open_snapshots.get(ticker, {})
+            price_data = snap.get("last_price")
+            prev_close = snap.get("prev_close")
+            low_52w_raw = snap.get("low_52w")
+            high_52w_raw = snap.get("high_52w")
+            spark_raw = snap.get("sparkline_30d") or []
+
+            if price_data is None or pd.isna(price_data):
+                errors.append(f"{ticker}: Unable to fetch live market price.")
+                continue
+
+            if prev_close is None or pd.isna(prev_close):
+                prev_close = price_data
+
+            if ticker == "GC=F":
+                divisor = 31.1035
+            elif ticker.endswith(".IS"):
+                divisor = usd_try_rate
+            else:
+                divisor = 1.0
+
+            current_price = price_data / divisor
+            prev_price_usd = prev_close / divisor
+            low_52w_usd = (low_52w_raw / divisor) if low_52w_raw is not None else None
+            high_52w_usd = (high_52w_raw / divisor) if high_52w_raw is not None else None
+            sparkline_usd = (
+                [round(v / divisor, 4) for v in spark_raw] if spark_raw else None
+            )
+
+            if (
+                low_52w_usd is not None
+                and high_52w_usd is not None
+                and high_52w_usd > low_52w_usd
+            ):
+                pos_52w = max(
+                    0.0,
+                    min(
+                        100.0,
+                        ((current_price - low_52w_usd) / (high_52w_usd - low_52w_usd))
+                        * 100.0,
+                    ),
+                )
+            else:
+                pos_52w = None
+
+            current_value = clean_zero(total_quantity * current_price)
+            pnl_amount = clean_zero(current_value - total_cost_all_tx)
+            pnl_percentage = clean_zero(
+                (pnl_amount / total_cost_all_tx) * 100.0
+                if total_cost_all_tx > 0
+                else 0.0
+            )
+            daily_return_pct = clean_zero(
+                ((current_price - prev_price_usd) / prev_price_usd) * 100.0
+                if prev_price_usd > 0
+                else 0.0
+            )
+            daily_pnl_usd = clean_zero(
+                total_quantity * (current_price - prev_price_usd)
+            )
+            total_net_ret = clean_zero(pnl_amount + realized_profit + cash_dividends)
+            total_roi_pct = clean_zero(
+                (total_net_ret / total_invested_ever * 100.0)
+                if total_invested_ever > 0
+                else 0.0
+            )
+
+            results.append(
+                {
+                    "Ticker": ticker,
+                    "Asset": display_name,
+                    "Asset Class": asset_class,
+                    "Status": "OPEN",
+                    "Weight (%)": 0.0,
+                    "Quantity": clean_zero(total_quantity),
+                    "Avg. Cost": clean_zero(avg_cost),
+                    "Current Price": clean_zero(current_price),
+                    "Daily Change (%)": daily_return_pct,
+                    "Daily P/L": daily_pnl_usd,
+                    "Total Cost": clean_zero(total_cost_all_tx),
+                    "Current Value": current_value,
+                    "Unrealized P/L": pnl_amount,
+                    "Unrealized P/L (%)": pnl_percentage,
+                    "Realized P/L": clean_zero(realized_profit),
+                    "Dividends": clean_zero(dividends),
+                    "Fees & Tax": clean_zero(total_fees_paid),
+                    "Total Net Return": total_net_ret,
+                    "Total ROI (%)": total_roi_pct,
+                    "52W Low": clean_zero(low_52w_usd)
+                    if low_52w_usd is not None
+                    else None,
+                    "52W High": clean_zero(high_52w_usd)
+                    if high_52w_usd is not None
+                    else None,
+                    "52W Pos (%)": round(pos_52w, 2) if pos_52w is not None else None,
+                    "Sparkline": sparkline_usd,
+                }
+            )
+        except Exception as exc:
+            errors.append(f"{ticker} error: {str(exc)}")
+            continue
+
+    total_active_value = sum(r["Current Value"] for r in results)
+    for row in results:
+        if total_active_value > 0 and row["Current Value"] > 0:
+            row["Weight (%)"] = clean_zero(
+                (row["Current Value"] / total_active_value) * 100.0
+            )
+        else:
+            row["Weight (%)"] = 0.0
+
+    return results, errors, usd_try_rate, market_pulse
+
+
+def _clean_close_series(sub_df: pd.DataFrame) -> pd.Series | None:
+    if sub_df is None or sub_df.empty or "Close" not in sub_df.columns:
+        return None
+    closes = sub_df["Close"].dropna()
+    if closes.empty:
+        return None
+    s = closes.copy()
+    s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+    s = s[~s.index.duplicated(keep="last")]
+    return s
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
+    all_tx = []
+    for ticker, txs in transactions_dict.items():
+        for tx in txs:
+            all_tx.append(
+                {
+                    "Ticker": ticker,
+                    "Date": pd.to_datetime(tx["Date"]).tz_localize(None).normalize(),
+                    "Quantity": tx.get("Quantity", 0.0),
+                    "Total_Cost": tx.get("Total_Cost", 0.0),
+                    "Realized_Profit": tx.get("Realized_Profit", 0.0),
+                    "Dividend": tx.get("Dividend", 0.0),
+                }
+            )
+
+    df_tx = pd.DataFrame(all_tx).sort_values("Date")
+    if df_tx.empty:
+        return pd.DataFrame()
+
+    start_date = df_tx["Date"].min()
+    end_date = max(df_tx["Date"].max(), pd.Timestamp.now().normalize())
+    full_date_index = pd.date_range(start=start_date, end=end_date, freq="B")
+    start_date_str = start_date.strftime("%Y-%m-%d")
+
+    yf_tickers = [
+        t
+        for t in transactions_dict.keys()
+        if t != "USD_NEMA" and t not in NON_YF_TICKERS
+    ]
+    batch_syms = ["USDTRY=X"] + yf_tickers
+    if benchmark_ticker:
+        batch_syms.append(benchmark_ticker)
+    batch_syms = list(dict.fromkeys(batch_syms))
+
+    try:
+        batch_hist = yf.download(
+            batch_syms,
+            start=start_date_str,
+            group_by="ticker",
+            threads=False,
+            progress=False,
+        )
+    except Exception:
+        batch_hist = pd.DataFrame()
+
+    usd_hist = _clean_close_series(_extract_symbol_df(batch_hist, "USDTRY=X"))
+    if usd_hist is None:
+        try:
+            usd_hist = _clean_close_series(
+                yf.Ticker("USDTRY=X").history(start=start_date_str)
+            )
+        except Exception:
+            usd_hist = None
+
+    yf_histories = {}
+    for t in yf_tickers:
+        s = _clean_close_series(_extract_symbol_df(batch_hist, t))
+        if s is None:
+            try:
+                s = _clean_close_series(yf.Ticker(t).history(start=start_date_str))
+            except Exception:
+                s = None
+        yf_histories[t] = s
+
+    b_hist = None
+    if benchmark_ticker:
+        b_hist = _clean_close_series(_extract_symbol_df(batch_hist, benchmark_ticker))
+        if b_hist is None:
+            try:
+                b_hist = _clean_close_series(
+                    yf.Ticker(benchmark_ticker).history(start=start_date_str)
+                )
+            except Exception:
+                b_hist = None
+
+    all_prices = {}
+    for ticker, txs in transactions_dict.items():
+        if ticker == "USD_NEMA":
+            continue
+
+        fetched_yf = False
+        closes = yf_histories.get(ticker)
+        if closes is not None and not closes.empty:
+            s = closes.copy()
+            if ticker == "GC=F":
+                s = s / 31.1035
+            elif ticker.endswith(".IS"):
+                if usd_hist is not None and not usd_hist.empty:
+                    aligned_fx = usd_hist.reindex(s.index).ffill().bfill()
+                    s = s / aligned_fx
+                else:
+                    s = s / 46.85
+            all_prices[ticker] = s.reindex(full_date_index).ffill().bfill()
+            fetched_yf = True
+
+        if not fetched_yf:
+            pts = {}
+            for tx in txs:
+                d = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+                q = tx.get("Quantity", 0.0)
+                c = tx.get("Total_Cost", 0.0)
+                r = tx.get("Realized_Profit", 0.0)
+                if q > 0 and c > 0:
+                    pts[d] = c / q
+                elif q < 0:
+                    pts[d] = (abs(c) + r) / abs(q)
+            if pts:
+                s = pd.Series(pts).sort_index()
+                s = s[~s.index.duplicated(keep="last")]
+                s_reindexed = s.reindex(full_date_index.union(s.index)).sort_index()
+                s_interp = s_reindexed.interpolate(method="time").ffill().bfill()
+                all_prices[ticker] = s_interp.reindex(full_date_index)
+
+    if not all_prices:
+        return pd.DataFrame()
+
+    df_prices = pd.DataFrame(all_prices, index=full_date_index).ffill().bfill()
+
+    df_history = pd.DataFrame(index=df_prices.index)
+    df_history["Active_Cost"] = 0.0
+    df_history["Active_Value"] = 0.0
+    df_history["Cum_Realized_PnL"] = 0.0
+    df_history["Cum_Cash_Dividends"] = 0.0
+
+    for ticker in transactions_dict.keys():
+        if ticker not in df_prices.columns:
+            continue
+
+        ticker_tx = df_tx[df_tx["Ticker"] == ticker]
+        daily_qty = pd.Series(0.0, index=df_prices.index)
+        daily_cost = pd.Series(0.0, index=df_prices.index)
+
+        for _, row in ticker_tx.iterrows():
+            mask = df_prices.index >= row["Date"]
+            daily_qty[mask] += row["Quantity"]
+            daily_cost[mask] += row["Total_Cost"]
+
+        daily_qty = daily_qty.apply(lambda x: 0.0 if abs(x) < 1e-6 else x)
+        daily_cost = daily_cost.where(daily_qty > 0, 0.0)
+
+        df_history["Active_Value"] += daily_qty * df_prices[ticker]
+        df_history["Active_Cost"] += daily_cost
+
+    for _, row in df_tx.iterrows():
+        mask = df_history.index >= row["Date"]
+        df_history.loc[mask, "Cum_Realized_PnL"] += row["Realized_Profit"]
+        if row["Quantity"] == 0:
+            df_history.loc[mask, "Cum_Cash_Dividends"] += row["Dividend"]
+
+    df_history["Unrealized_PnL"] = (
+        df_history["Active_Value"] - df_history["Active_Cost"]
+    )
+    df_history["Total_Net_Profit"] = (
+        df_history["Unrealized_PnL"]
+        + df_history["Cum_Realized_PnL"]
+        + df_history["Cum_Cash_Dividends"]
+    )
+
+    df_history["Active_P/L (%)"] = np.where(
+        df_history["Active_Cost"] > 0,
+        (df_history["Unrealized_PnL"] / df_history["Active_Cost"]) * 100.0,
+        0.0,
+    )
+
+    if benchmark_ticker and b_hist is not None and not b_hist.empty:
+        aligned_b = b_hist.reindex(df_history.index).ffill().bfill()
+        first_val = aligned_b.iloc[0]
+        if first_val > 0:
+            df_history["Benchmark (%)"] = ((aligned_b - first_val) / first_val) * 100.0
+
+    return df_history
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_ta_history(ticker: str, period: str) -> pd.DataFrame:
+    hist = yf.Ticker(ticker).history(period=period)
+    if hist is None or hist.empty:
+        raise ValueError(f"Empty history for {ticker} ({period})")
+    return hist

@@ -5,7 +5,7 @@ import time
 
 DEFAULT_APP_URL = "https://liveportfolio-nrz2hoaefq3rzmvrnsmzvy.streamlit.app"
 PRIMARY_MARKER = "LIVE PORTFOLIO PRO"
-SECONDARY_MARKER = "TERMINAL AYARLARI"
+SECONDARY_MARKER = "TERMINAL SETTINGS"
 
 WAKE_BUTTON_RE = re.compile(r"get this app (?:back )?up", re.IGNORECASE)
 SLEEP_TEXT_RE = re.compile(r"gone to sleep|zzzz", re.IGNORECASE)
