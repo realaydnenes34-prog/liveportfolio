@@ -185,6 +185,27 @@ def inject_global_styles() -> None:
         font-weight: 700;
         letter-spacing: 0.04em;
     }
+    .workspace-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.69rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        white-space: nowrap;
+    }
+    .workspace-pill.demo {
+        background: rgba(255, 171, 0, 0.14);
+        border: 1px solid rgba(255, 171, 0, 0.38);
+        color: #FCD34D;
+    }
+    .workspace-pill.personal {
+        background: rgba(0, 230, 118, 0.14);
+        border: 1px solid rgba(0, 230, 118, 0.38);
+        color: #6EE7B7;
+    }
     .ticker-sync {
         margin-left: auto;
     }

@@ -43,8 +43,12 @@ def render_performance_tab(
     curr_symbol: str,
     privacy_mode: bool,
     analytics_bundle: dict | None = None,
+    asset_metadata: dict | None = None,
+    asset_names: dict | None = None,
 ) -> None:
     """Render Tab 2: Institutional TWR/XIRR, Risk/Drawdown, Benchmark Alpha/Beta, Scorecard & Heatmap."""
+    meta_map = asset_metadata or ASSET_METADATA
+    names_map = asset_names or ASSET_NAMES
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
 
     if analytics_bundle is not None:
@@ -77,7 +81,7 @@ def render_performance_tab(
     if analytics_bundle is None:
         xirr_pct = compute_xirr(portfolio_transactions, active_value_usd)
     if scorecard is None:
-        scorecard = compute_trade_scorecard(portfolio_transactions, ASSET_NAMES)
+        scorecard = compute_trade_scorecard(portfolio_transactions, names_map)
 
     # 1. Institutional Performance & Risk KPI Strip
     twr_cls = badge_class(m["twr_total_pct"])
@@ -241,7 +245,7 @@ def render_performance_tab(
             worst = scorecard["worst_trade"]
 
             def _short_name(tkr: str, fallback: str) -> str:
-                return ASSET_METADATA.get(tkr, {}).get(
+                return meta_map.get(tkr, {}).get(
                     "short", fallback.split(" • ")[0]
                 )
 
@@ -314,7 +318,7 @@ def render_performance_tab(
                 )
                 trades_df = pd.DataFrame(scorecard["trades"])
                 trades_df["Short"] = trades_df["ticker"].map(
-                    lambda t: ASSET_METADATA.get(t, {}).get("short", t)
+                    lambda t: meta_map.get(t, {}).get("short", t)
                 )
                 trades_df["Label"] = [
                     f"{row['Short']} ({row['date'][2:]})"

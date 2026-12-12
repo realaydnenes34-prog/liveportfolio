@@ -5,6 +5,7 @@ from core.analytics import classify_watchlist_alert
 from core.formatters import apply_table_styles, style_pnl_cells
 from core.indicators import classify_rsi_signal
 from services.market_data import fetch_watchlist_data
+from services.workspace import persist_workspace_store
 
 
 def _style_alert_cells(val) -> str:
@@ -28,12 +29,22 @@ def _style_rsi_signal(val) -> str:
 
 
 def render_watchlist_tab(
-    watchlist_items: list[dict],
+    store_data: dict | list[dict],
     open_tickers: set[str],
     default_watchlist: list[dict],
+    workspace_mode: str = "DEMO",
+    store_rev: int = 0,
 ) -> None:
     """Render Tab 4: Live Watchlist & Target Price Monitor."""
     st.markdown("#### Live Watchlist & Target Price Monitor")
+
+    if isinstance(store_data, list):
+        store_obj = {"watchlist": store_data}
+    else:
+        store_obj = store_data
+        if not isinstance(store_obj.get("watchlist"), list):
+            store_obj["watchlist"] = [dict(item) for item in default_watchlist]
+    watchlist_items = store_obj["watchlist"]
 
     symbols = tuple(item["ticker"] for item in watchlist_items if item.get("ticker"))
     quotes = fetch_watchlist_data(symbols)
@@ -147,22 +158,30 @@ def render_watchlist_tab(
 
     with st.expander("Add / Update / Remove Watchlist Symbols", expanded=False):
         m_col1, m_col2 = st.columns([1.3, 1.0])
+        key_ns = f"{workspace_mode}_{store_rev}"
 
         with m_col1:
-            with st.form("watchlist_add_form", clear_on_submit=False):
+            with st.form(f"watchlist_add_form_{key_ns}", clear_on_submit=False):
                 st.markdown("##### Add or Update Watchlist Symbol")
                 c1, c2 = st.columns(2)
                 new_tkr = (
-                    c1.text_input("Yahoo Symbol (e.g. MSFT, TUPRS.IS)", value="MSFT")
+                    c1.text_input(
+                        "Yahoo Symbol (e.g. MSFT, TUPRS.IS)",
+                        value="MSFT",
+                        key=f"wl_sym_{key_ns}",
+                    )
                     .upper()
                     .strip()
                 )
                 new_class = c2.selectbox(
                     "Asset Class",
                     options=["US Equity", "US ETF", "BIST Equity", "Commodity"],
+                    key=f"wl_cls_{key_ns}",
                 )
                 new_name = st.text_input(
-                    "Display Name (Optional)", value=""
+                    "Display Name (Optional)",
+                    value="",
+                    key=f"wl_name_{key_ns}",
                 ).strip()
                 c3, c4 = st.columns(2)
                 new_buy = c3.number_input(
@@ -171,6 +190,7 @@ def render_watchlist_tab(
                     value=0.0,
                     step=1.0,
                     format="%.2f",
+                    key=f"wl_buy_{key_ns}",
                 )
                 new_sell = c4.number_input(
                     "Target Sell Price (0 = None)",
@@ -178,6 +198,7 @@ def render_watchlist_tab(
                     value=0.0,
                     step=1.0,
                     format="%.2f",
+                    key=f"wl_sell_{key_ns}",
                 )
                 submitted = st.form_submit_button(
                     "Save Symbol to Watchlist", use_container_width=True
@@ -186,7 +207,7 @@ def render_watchlist_tab(
                     t_buy_val = float(new_buy) if new_buy > 0 else None
                     t_sell_val = float(new_sell) if new_sell > 0 else None
                     updated = False
-                    for item in st.session_state["watchlist"]:
+                    for item in watchlist_items:
                         if item["ticker"] == new_tkr:
                             if new_name:
                                 item["name"] = new_name
@@ -196,7 +217,7 @@ def render_watchlist_tab(
                             updated = True
                             break
                     if not updated:
-                        st.session_state["watchlist"].append(
+                        watchlist_items.append(
                             {
                                 "ticker": new_tkr,
                                 "name": new_name or new_tkr,
@@ -205,24 +226,42 @@ def render_watchlist_tab(
                                 "target_sell": t_sell_val,
                             }
                         )
+                    ok, msg = persist_workspace_store(store_obj, workspace_mode)
+                    if ok:
+                        st.toast(f"Watchlist saved ({msg}).")
+                    else:
+                        st.info(msg)
                     st.rerun()
 
         with m_col2:
             st.markdown("##### Remove or Reset")
-            if st.session_state["watchlist"]:
+            if watchlist_items:
                 rem_tkr = st.selectbox(
                     "Select Symbol to Remove",
-                    options=[x["ticker"] for x in st.session_state["watchlist"]],
+                    options=[x["ticker"] for x in watchlist_items],
+                    key=f"wl_rem_sym_{key_ns}",
                 )
-                if st.button("Remove Selected Symbol", use_container_width=True):
-                    st.session_state["watchlist"] = [
-                        x
-                        for x in st.session_state["watchlist"]
-                        if x["ticker"] != rem_tkr
+                if st.button(
+                    "Remove Selected Symbol",
+                    use_container_width=True,
+                    key=f"wl_rem_btn_{key_ns}",
+                ):
+                    store_obj["watchlist"] = [
+                        x for x in watchlist_items if x["ticker"] != rem_tkr
                     ]
+                    persist_workspace_store(store_obj, workspace_mode)
+                    st.session_state["store_rev"] = (
+                        int(st.session_state.get("store_rev", store_rev)) + 1
+                    )
                     st.rerun()
-            if st.button("Reset Watchlist to Defaults", use_container_width=True):
-                st.session_state["watchlist"] = [
-                    dict(item) for item in default_watchlist
-                ]
+            if st.button(
+                "Reset Watchlist to Defaults",
+                use_container_width=True,
+                key=f"wl_reset_btn_{key_ns}",
+            ):
+                store_obj["watchlist"] = [dict(item) for item in default_watchlist]
+                persist_workspace_store(store_obj, workspace_mode)
+                st.session_state["store_rev"] = (
+                    int(st.session_state.get("store_rev", store_rev)) + 1
+                )
                 st.rerun()

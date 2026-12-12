@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from config.settings import ASSET_METADATA, DEFAULT_WATCHLIST
+
 DEFAULT_STORE_PATH = Path(__file__).resolve().parent / "portfolio_data.json"
 
 DEFAULT_TARGET_ALLOCATION = {
@@ -19,19 +21,110 @@ DEFAULT_TARGET_ALLOCATION = {
 }
 
 VALID_ACTIONS = {"BUY", "SELL", "DRIP", "DIVIDEND"}
+VALID_CASH_TYPES = {"DEPOSIT", "WITHDRAWAL", "INTEREST"}
+VALID_CURRENCIES = {"USD", "TRY"}
 
 
 def _default_store() -> dict:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "transactions": {},
         "cash_ledger": [],
         "target_allocation": dict(DEFAULT_TARGET_ALLOCATION),
+        "watchlist": [dict(item) for item in DEFAULT_WATCHLIST],
+        "manual_prices": {},
+        "asset_overrides": {},
     }
 
 
+def _normalize_watchlist(raw_wl) -> list[dict]:
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_wl or []:
+        if not isinstance(item, dict):
+            continue
+        tkr = str(item.get("ticker", "")).strip().upper()
+        if not tkr or tkr in seen:
+            continue
+        seen.add(tkr)
+        t_buy = item.get("target_buy")
+        t_sell = item.get("target_sell")
+        try:
+            t_buy_val = float(t_buy) if t_buy is not None and float(t_buy) > 0 else None
+        except (TypeError, ValueError):
+            t_buy_val = None
+        try:
+            t_sell_val = float(t_sell) if t_sell is not None and float(t_sell) > 0 else None
+        except (TypeError, ValueError):
+            t_sell_val = None
+        cleaned.append(
+            {
+                "ticker": tkr,
+                "name": str(item.get("name") or tkr).strip(),
+                "asset_class": str(item.get("asset_class") or "US Equity").strip(),
+                "target_buy": t_buy_val,
+                "target_sell": t_sell_val,
+            }
+        )
+    return cleaned
+
+
+def _normalize_manual_prices(raw_mp) -> dict[str, dict]:
+    cleaned: dict[str, dict] = {}
+    if not isinstance(raw_mp, dict):
+        return cleaned
+    for k, v in raw_mp.items():
+        tkr = str(k or "").strip().upper()
+        if not tkr or not isinstance(v, dict):
+            continue
+        raw_price = v.get("price", v.get("Price", 0.0))
+        try:
+            price = float(raw_price)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(price) or price <= 0:
+            continue
+        raw_ccy = v.get("currency", v.get("Currency", "USD"))
+        ccy = str(raw_ccy or "USD").strip().upper()
+        if ccy not in VALID_CURRENCIES:
+            ccy = "TRY" if tkr.endswith(".IS") else "USD"
+        raw_upd = v.get("updated_at", v.get("Updated", ""))
+        cleaned[tkr] = {
+            "price": round(price, 6),
+            "currency": ccy,
+            "updated_at": str(raw_upd or "").strip(),
+        }
+    return cleaned
+
+
+def _normalize_asset_overrides(raw_ov) -> dict[str, dict]:
+    cleaned: dict[str, dict] = {}
+    if not isinstance(raw_ov, dict):
+        return cleaned
+    for k, v in raw_ov.items():
+        tkr = str(k or "").strip().upper()
+        if not tkr or not isinstance(v, dict):
+            continue
+        short = str(v.get("short") or tkr.split(".")[0]).strip()
+        name = str(v.get("name") or f"{short} • {tkr}").strip()
+        default_ccy = "TRY" if tkr.endswith(".IS") else "USD"
+        ccy = str(v.get("native_currency") or default_ccy).strip().upper()
+        if ccy not in VALID_CURRENCIES:
+            ccy = default_ccy
+        default_cls = "BIST Equity" if tkr.endswith(".IS") else ("Commodity" if tkr == "GC=F" else "US Equity")
+        a_cls = str(v.get("asset_class") or default_cls).strip()
+        cleaned[tkr] = {
+            "name": name,
+            "short": short,
+            "asset_class": a_cls,
+            "native_currency": ccy,
+            "is_manual": bool(v.get("is_manual", a_cls == "TEFAS Fund")),
+        }
+    return cleaned
+
+
 def normalize_store_data(raw: dict | None) -> dict:
-    """Normalize a loaded/imported store dict into expected schema."""
+    """Normalize a loaded/imported store dict into Schema v2 (compatible with v1)."""
     base = _default_store()
     if not isinstance(raw, dict):
         return base
@@ -43,8 +136,9 @@ def normalize_store_data(raw: dict | None) -> dict:
     if isinstance(txs, dict):
         cleaned_txs = {}
         for k, v in txs.items():
-            if isinstance(v, list):
-                cleaned_txs[str(k).strip().upper()] = copy.deepcopy(v)
+            tkr = str(k).strip().upper()
+            if tkr and isinstance(v, list):
+                cleaned_txs[tkr] = copy.deepcopy(v)
         base["transactions"] = cleaned_txs
 
     cash = raw.get("cash_ledger")
@@ -62,7 +156,106 @@ def normalize_store_data(raw: dict | None) -> dict:
         if cleaned_targets:
             base["target_allocation"] = cleaned_targets
 
+    if "watchlist" in raw and isinstance(raw.get("watchlist"), list):
+        base["watchlist"] = _normalize_watchlist(raw["watchlist"])
+
+    if isinstance(raw.get("manual_prices"), dict):
+        base["manual_prices"] = _normalize_manual_prices(raw["manual_prices"])
+
+    if isinstance(raw.get("asset_overrides"), dict):
+        base["asset_overrides"] = _normalize_asset_overrides(raw["asset_overrides"])
+
     return base
+
+
+def resolve_ticker_meta(
+    ticker: str, asset_overrides: dict | None = None
+) -> dict:
+    """Resolve display metadata for known, overridden, or dynamically added tickers."""
+    tkr = str(ticker or "").strip().upper()
+    base_meta = ASSET_METADATA.get(tkr)
+    override = (asset_overrides or {}).get(tkr)
+
+    if isinstance(override, dict):
+        default_ccy = "TRY" if tkr.endswith(".IS") else "USD"
+        default_cls = (
+            "BIST Equity"
+            if tkr.endswith(".IS")
+            else ("Commodity" if tkr == "GC=F" else "US Equity")
+        )
+        short = str(
+            override.get("short")
+            or (base_meta["short"] if base_meta else tkr.split(".")[0])
+        ).strip()
+        name = str(
+            override.get("name")
+            or (base_meta["name"] if base_meta else f"{short} • {tkr}")
+        ).strip()
+        a_cls = str(
+            override.get("asset_class")
+            or (base_meta["asset_class"] if base_meta else default_cls)
+        ).strip()
+        ccy = str(
+            override.get("native_currency")
+            or (base_meta["native_currency"] if base_meta else default_ccy)
+        ).strip().upper()
+        if ccy not in VALID_CURRENCIES:
+            ccy = default_ccy
+        return {
+            "name": name,
+            "short": short,
+            "asset_class": a_cls,
+            "native_currency": ccy,
+            "is_manual": bool(override.get("is_manual", a_cls == "TEFAS Fund")),
+        }
+
+    if base_meta:
+        out = dict(base_meta)
+        out.setdefault("is_manual", out.get("asset_class") in ("TEFAS Fund", "Cash Yield"))
+        return out
+
+    if tkr.endswith(".IS"):
+        short = tkr[:-3] or tkr
+        return {
+            "name": f"{short} • {tkr}",
+            "short": short,
+            "asset_class": "BIST Equity",
+            "native_currency": "TRY",
+            "is_manual": False,
+        }
+
+    return {
+        "name": tkr,
+        "short": tkr,
+        "asset_class": "US Equity",
+        "native_currency": "USD",
+        "is_manual": False,
+    }
+
+
+def build_merged_asset_metadata(store_data: dict | None = None) -> dict[str, dict]:
+    """Merge static ASSET_METADATA with overrides and dynamic tickers from store_data."""
+    merged = {k: resolve_ticker_meta(k) for k in ASSET_METADATA}
+    if not isinstance(store_data, dict):
+        return merged
+
+    overrides = store_data.get("asset_overrides") or {}
+    candidate_tickers = set(overrides.keys())
+    candidate_tickers.update((store_data.get("transactions") or {}).keys())
+    candidate_tickers.update((store_data.get("manual_prices") or {}).keys())
+
+    for tkr in candidate_tickers:
+        clean_tkr = str(tkr or "").strip().upper()
+        if clean_tkr:
+            merged[clean_tkr] = resolve_ticker_meta(clean_tkr, overrides)
+    return merged
+
+
+def build_merged_asset_names(store_data: dict | None = None) -> dict[str, str]:
+    """Return mapping of ticker -> display name across static and store-defined assets."""
+    return {
+        k: v["name"] for k, v in build_merged_asset_metadata(store_data).items()
+    }
 
 
 def load_portfolio_store(path: Path | str = DEFAULT_STORE_PATH) -> dict:
@@ -179,6 +372,159 @@ def validate_transaction_entry(
             errs.append("DIVIDEND requires numeric Dividend.")
 
     return errs
+
+
+def validate_ticker_ledger_sequence(ticker: str, raw_txs: list[dict]) -> list[str]:
+    """Validate all transactions for a ticker and verify chronological non-oversell consistency."""
+    tkr = str(ticker or "").strip().upper()
+    if not raw_txs:
+        return []
+
+    errs: list[str] = []
+    for idx, tx in enumerate(raw_txs):
+        row_errs = validate_transaction_entry(tkr, tx)
+        for err in row_errs:
+            errs.append(f"Entry #{idx + 1}: {err}")
+    if errs:
+        return errs
+
+    action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
+
+    def _sort_key(tx: dict):
+        dt = datetime.strptime(tx["Date"], "%Y-%m-%d")
+        if "Seq" in tx and tx["Seq"] is not None:
+            try:
+                return (dt, 0, float(tx["Seq"]))
+            except (TypeError, ValueError):
+                pass
+        return (
+            dt,
+            1,
+            float(action_priority.get(str(tx.get("Action", "BUY")).upper(), 5)),
+        )
+
+    running_qty = 0.0
+    for tx in sorted(raw_txs, key=_sort_key):
+        action = str(tx.get("Action", "BUY")).strip().upper()
+        qty = abs(float(tx.get("Quantity", 0.0)))
+        if action in ("BUY", "DRIP"):
+            running_qty += qty
+        elif action == "SELL":
+            if qty > running_qty + 1e-6:
+                errs.append(
+                    f"SELL {qty:.6f} on {tx['Date']} exceeds available holdings ({running_qty:.6f})."
+                )
+            running_qty -= qty
+            if running_qty < 1e-6:
+                running_qty = 0.0
+
+    return errs
+
+
+def update_transaction_entry(
+    transactions: dict,
+    ticker: str,
+    tx_index: int,
+    updated_tx: dict,
+) -> tuple[dict, list[str]]:
+    """Return updated deep-copied transactions dict after sequence validation."""
+    tkr = str(ticker or "").strip().upper()
+    if tkr not in transactions or not isinstance(transactions[tkr], list):
+        return transactions, [f"Ticker '{tkr}' not found in transactions."]
+    if tx_index < 0 or tx_index >= len(transactions[tkr]):
+        return transactions, ["Selected transaction index is out of range."]
+
+    candidate = copy.deepcopy(transactions)
+    candidate[tkr][tx_index] = copy.deepcopy(updated_tx)
+    errs = validate_ticker_ledger_sequence(tkr, candidate[tkr])
+    if errs:
+        return transactions, errs
+    return candidate, []
+
+
+def delete_transaction_entry(
+    transactions: dict,
+    ticker: str,
+    tx_index: int,
+) -> tuple[dict, list[str]]:
+    """Return transactions dict with one entry removed if chronological ledger stays valid."""
+    tkr = str(ticker or "").strip().upper()
+    if tkr not in transactions or not isinstance(transactions[tkr], list):
+        return transactions, [f"Ticker '{tkr}' not found in transactions."]
+    if tx_index < 0 or tx_index >= len(transactions[tkr]):
+        return transactions, ["Selected transaction index is out of range."]
+
+    candidate = copy.deepcopy(transactions)
+    candidate[tkr].pop(tx_index)
+    if candidate[tkr]:
+        errs = validate_ticker_ledger_sequence(tkr, candidate[tkr])
+        if errs:
+            return transactions, errs
+    else:
+        del candidate[tkr]
+    return candidate, []
+
+
+def validate_cash_entry(entry: dict) -> list[str]:
+    """Validate a single cash ledger entry."""
+    errs = []
+    if not isinstance(entry, dict):
+        return ["Cash entry must be a dict."]
+
+    date_str = str(entry.get("Date", "")).strip()
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        errs.append(f"Invalid Date '{date_str}' (expected YYYY-MM-DD).")
+
+    c_type = str(entry.get("Type", "")).strip().upper()
+    if c_type not in VALID_CASH_TYPES:
+        errs.append(f"Invalid cash Type '{c_type}' (expected DEPOSIT, WITHDRAWAL, or INTEREST).")
+
+    ccy = str(entry.get("Currency", "")).strip().upper()
+    if ccy not in VALID_CURRENCIES:
+        errs.append(f"Invalid Currency '{ccy}' (expected USD or TRY).")
+
+    try:
+        amt = float(entry.get("Amount", 0.0))
+        if not math.isfinite(amt) or amt <= 0:
+            errs.append("Amount must be > 0.")
+    except (TypeError, ValueError):
+        errs.append("Amount must be numeric.")
+
+    return errs
+
+
+def update_cash_entry(
+    cash_ledger: list[dict],
+    entry_index: int,
+    updated_entry: dict,
+) -> tuple[list[dict], list[str]]:
+    """Return updated deep-copied cash_ledger after validating entry."""
+    if entry_index < 0 or entry_index >= len(cash_ledger):
+        return cash_ledger, ["Selected cash entry index is out of range."]
+    errs = validate_cash_entry(updated_entry)
+    if errs:
+        return cash_ledger, errs
+    candidate = copy.deepcopy(cash_ledger)
+    clean_entry = copy.deepcopy(updated_entry)
+    clean_entry["Type"] = str(clean_entry["Type"]).strip().upper()
+    clean_entry["Currency"] = str(clean_entry["Currency"]).strip().upper()
+    clean_entry["Amount"] = round(float(clean_entry["Amount"]), 2)
+    candidate[entry_index] = clean_entry
+    return candidate, []
+
+
+def delete_cash_entry(
+    cash_ledger: list[dict],
+    entry_index: int,
+) -> tuple[list[dict], list[str]]:
+    """Return deep-copied cash_ledger with entry at entry_index removed."""
+    if entry_index < 0 or entry_index >= len(cash_ledger):
+        return cash_ledger, ["Selected cash entry index is out of range."]
+    candidate = copy.deepcopy(cash_ledger)
+    candidate.pop(entry_index)
+    return candidate, []
 
 
 def _parse_date_flexible(raw_val: str) -> str | None:

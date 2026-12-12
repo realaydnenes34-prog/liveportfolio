@@ -12,6 +12,7 @@ from config.settings import (
 )
 from core.accounting import clean_zero
 from core.indicators import compute_rsi
+from data.store import resolve_ticker_meta
 
 # In-process resilience cache so transient Yahoo timeouts do not wipe active quotes
 _LAST_GOOD_PULSE: dict[str, dict] = {}
@@ -146,13 +147,18 @@ def _snap_from_df(ticker: str, hist: pd.DataFrame) -> dict:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_portfolio_data(transactions_dict):
+def fetch_portfolio_data(transactions_dict, manual_prices=None, asset_overrides=None):
     results = []
     errors = []
+    manual_prices_map = manual_prices or {}
+    overrides_map = asset_overrides or {}
 
     tx_summaries = {}
+    ticker_metas = {}
     open_yf_tickers = []
     for ticker, txs in transactions_dict.items():
+        meta = resolve_ticker_meta(ticker, overrides_map)
+        ticker_metas[ticker] = meta
         total_quantity = sum(tx.get("Quantity", 0.0) for tx in txs)
         total_cost_all_tx = sum(tx.get("Total_Cost", 0.0) for tx in txs)
         total_invested_ever = sum(
@@ -181,7 +187,8 @@ def fetch_portfolio_data(transactions_dict):
             "cash_dividends": cash_dividends,
             "is_closed": is_closed,
         }
-        if ticker not in NON_YF_TICKERS and not is_closed:
+        is_manual_asset = ticker in NON_YF_TICKERS or bool(meta.get("is_manual", False))
+        if not is_manual_asset and not is_closed:
             open_yf_tickers.append(ticker)
 
     pulse_symbols = ["USDTRY=X", "GC=F", "^GSPC", "XU100.IS"]
@@ -234,6 +241,7 @@ def fetch_portfolio_data(transactions_dict):
     for ticker, _txs in transactions_dict.items():
         try:
             s = tx_summaries[ticker]
+            meta = ticker_metas[ticker]
             total_quantity = s["total_quantity"]
             total_cost_all_tx = s["total_cost_all_tx"]
             total_invested_ever = s["total_invested_ever"]
@@ -246,8 +254,10 @@ def fetch_portfolio_data(transactions_dict):
             avg_cost = (
                 total_cost_all_tx / total_quantity if total_quantity > 0 else 0.0
             )
-            display_name = ASSET_NAMES.get(ticker, ticker)
-            asset_class = ASSET_CLASSES.get(ticker, "Other")
+            display_name = meta.get("name", ASSET_NAMES.get(ticker, ticker))
+            asset_class = meta.get("asset_class", ASSET_CLASSES.get(ticker, "Other"))
+            native_ccy = str(meta.get("native_currency", "USD") or "USD").upper()
+            is_manual_asset = ticker in NON_YF_TICKERS or bool(meta.get("is_manual", False))
 
             if is_closed:
                 # DRIP shares have $0 cost basis, so their sale proceeds are already inside realized_profit
@@ -291,33 +301,69 @@ def fetch_portfolio_data(transactions_dict):
                 continue
 
             snap = open_snapshots.get(ticker, {})
-            price_data = snap.get("last_price")
-            prev_close = snap.get("prev_close")
-            low_52w_raw = snap.get("low_52w")
-            high_52w_raw = snap.get("high_52w")
-            spark_raw = snap.get("sparkline_30d") or []
+            price_data = None if is_manual_asset else snap.get("last_price")
+            prev_close = None if is_manual_asset else snap.get("prev_close")
+            low_52w_raw = None if is_manual_asset else snap.get("low_52w")
+            high_52w_raw = None if is_manual_asset else snap.get("high_52w")
+            spark_raw = [] if is_manual_asset else (snap.get("sparkline_30d") or [])
 
             if price_data is None or pd.isna(price_data):
-                errors.append(f"{ticker}: Unable to fetch live market price.")
-                continue
-
-            if prev_close is None or pd.isna(prev_close):
-                prev_close = price_data
-
-            if ticker == "GC=F":
-                divisor = TROY_OUNCE_TO_GRAM
-            elif ticker.endswith(".IS"):
-                divisor = usd_try_rate
+                manual_entry = (
+                    manual_prices_map.get(ticker)
+                    if isinstance(manual_prices_map, dict)
+                    else None
+                )
+                manual_val = (
+                    float(
+                        manual_entry.get("price", manual_entry.get("Price", 0.0)) or 0.0
+                    )
+                    if isinstance(manual_entry, dict)
+                    else 0.0
+                )
+                if manual_val > 0:
+                    m_ccy = str(
+                        manual_entry.get(
+                            "currency", manual_entry.get("Currency", native_ccy)
+                        )
+                        or native_ccy
+                    ).upper()
+                    current_price = (
+                        (manual_val / usd_try_rate)
+                        if m_ccy == "TRY" and usd_try_rate > 0
+                        else manual_val
+                    )
+                else:
+                    current_price = avg_cost if avg_cost > 0 else 0.0
+                    if not is_manual_asset:
+                        errors.append(
+                            f"{ticker}: Live quote unavailable — temporarily valued at Avg Cost ({avg_cost:,.2f})."
+                        )
+                prev_price_usd = current_price
+                low_52w_usd = None
+                high_52w_usd = None
+                sparkline_usd = None
             else:
-                divisor = 1.0
+                if prev_close is None or pd.isna(prev_close):
+                    prev_close = price_data
 
-            current_price = price_data / divisor
-            prev_price_usd = prev_close / divisor
-            low_52w_usd = (low_52w_raw / divisor) if low_52w_raw is not None else None
-            high_52w_usd = (high_52w_raw / divisor) if high_52w_raw is not None else None
-            sparkline_usd = (
-                [round(v / divisor, 4) for v in spark_raw] if spark_raw else None
-            )
+                if ticker == "GC=F":
+                    divisor = TROY_OUNCE_TO_GRAM
+                elif ticker.endswith(".IS") or native_ccy == "TRY":
+                    divisor = usd_try_rate
+                else:
+                    divisor = 1.0
+
+                current_price = price_data / divisor
+                prev_price_usd = prev_close / divisor
+                low_52w_usd = (
+                    (low_52w_raw / divisor) if low_52w_raw is not None else None
+                )
+                high_52w_usd = (
+                    (high_52w_raw / divisor) if high_52w_raw is not None else None
+                )
+                sparkline_usd = (
+                    [round(v / divisor, 4) for v in spark_raw] if spark_raw else None
+                )
 
             if (
                 low_52w_usd is not None
@@ -417,7 +463,12 @@ def _clean_close_series(sub_df: pd.DataFrame) -> pd.Series | None:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
+def fetch_historical_chart_data(
+    transactions_dict, benchmark_ticker=None, manual_prices=None, asset_overrides=None
+):
+    manual_prices_map = manual_prices or {}
+    overrides_map = asset_overrides or {}
+
     all_tx = []
     for ticker, txs in transactions_dict.items():
         for tx in txs:
@@ -432,6 +483,8 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
                 }
             )
 
+    if not all_tx:
+        return pd.DataFrame()
     df_tx = pd.DataFrame(all_tx).sort_values("Date")
     if df_tx.empty:
         return pd.DataFrame()
@@ -439,12 +492,19 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
     start_date = df_tx["Date"].min()
     end_date = max(df_tx["Date"].max(), pd.Timestamp.now().normalize())
     full_date_index = pd.date_range(start=start_date, end=end_date, freq="B")
+    if full_date_index.empty:
+        full_date_index = pd.DatetimeIndex([start_date])
     start_date_str = start_date.strftime("%Y-%m-%d")
 
+    ticker_metas = {
+        t: resolve_ticker_meta(t, overrides_map) for t in transactions_dict.keys()
+    }
     yf_tickers = [
         t
         for t in transactions_dict.keys()
-        if t != "USD_NEMA" and t not in NON_YF_TICKERS
+        if t != "USD_NEMA"
+        and t not in NON_YF_TICKERS
+        and not bool(ticker_metas[t].get("is_manual", False))
     ]
     batch_syms = ["USDTRY=X"] + yf_tickers
     if benchmark_ticker:
@@ -497,13 +557,17 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
         if ticker == "USD_NEMA":
             continue
 
+        t_meta = ticker_metas[ticker]
+        native_ccy = str(t_meta.get("native_currency", "USD") or "USD").upper()
+        is_manual_asset = ticker in NON_YF_TICKERS or bool(t_meta.get("is_manual", False))
+
         fetched_yf = False
-        closes = yf_histories.get(ticker)
+        closes = None if is_manual_asset else yf_histories.get(ticker)
         if closes is not None and not closes.empty:
             s = closes.copy()
             if ticker == "GC=F":
                 s = s / TROY_OUNCE_TO_GRAM
-            elif ticker.endswith(".IS"):
+            elif ticker.endswith(".IS") or native_ccy == "TRY":
                 if usd_hist is not None and not usd_hist.empty:
                     aligned_fx = usd_hist.reindex(s.index).ffill().bfill()
                     s = s / aligned_fx
@@ -514,15 +578,50 @@ def fetch_historical_chart_data(transactions_dict, benchmark_ticker=None):
 
         if not fetched_yf:
             pts = {}
+            net_qty = 0.0
             for tx in txs:
                 d = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
                 q = tx.get("Quantity", 0.0)
                 c = tx.get("Total_Cost", 0.0)
                 r = tx.get("Realized_Profit", 0.0)
+                net_qty += q
                 if q > 0 and c > 0:
                     pts[d] = c / q
                 elif q < 0:
                     pts[d] = (abs(c) + r) / abs(q)
+            manual_entry = (
+                manual_prices_map.get(ticker)
+                if isinstance(manual_prices_map, dict)
+                else None
+            )
+            manual_val = (
+                float(
+                    manual_entry.get("price", manual_entry.get("Price", 0.0)) or 0.0
+                )
+                if isinstance(manual_entry, dict)
+                else 0.0
+            )
+            if abs(net_qty) >= 1e-6 and manual_val > 0:
+                m_ccy = str(
+                    manual_entry.get(
+                        "currency", manual_entry.get("Currency", native_ccy)
+                    )
+                    or native_ccy
+                ).upper()
+                fx_latest = (
+                    float(usd_hist.iloc[-1])
+                    if usd_hist is not None and not usd_hist.empty
+                    else DEFAULT_USD_TRY_FALLBACK
+                )
+                if fx_latest <= 0:
+                    fx_latest = DEFAULT_USD_TRY_FALLBACK
+                m_usd = (manual_val / fx_latest) if m_ccy == "TRY" else manual_val
+                anchor_date = (
+                    full_date_index[-1]
+                    if len(full_date_index) > 0
+                    else pd.Timestamp.now().normalize()
+                )
+                pts[anchor_date] = m_usd
             if pts:
                 s = pd.Series(pts).sort_index()
                 s = s[~s.index.duplicated(keep="last")]

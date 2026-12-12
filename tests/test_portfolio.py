@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 import io
 import math
+import os
 import pathlib
 import tempfile
 import unittest
@@ -38,18 +39,30 @@ from core.indicators import (
 from core.market_hours import get_market_statuses
 from core.rebalance import compute_cash_balances, compute_rebalance_plan
 from core.reports import generate_excel_report, generate_pdf_statement
+from data.demo_data import build_demo_portfolio_store
 from data.store import (
+    build_merged_asset_names,
+    delete_cash_entry,
+    delete_transaction_entry,
     load_portfolio_store,
     merge_transactions,
+    normalize_store_data,
     parse_csv_transactions,
+    resolve_ticker_meta,
     save_portfolio_store,
+    update_cash_entry,
+    update_transaction_entry,
+    validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
 from data.transactions import RAW_PORTFOLIO_TRANSACTIONS
 import services.market_data as market_data_svc
+import services.workspace as workspace_svc
 from ui.charts import _load_ts_chart_template, build_sparkline_svg
+import ui.tabs.cash_rebalance_tab as cash_tab_mod
 import ui.tabs.ledger_tab as ledger_tab_mod
 import ui.tabs.performance_tab as performance_tab_mod
+import ui.tabs.simulator_tab as sim_tab_mod
 import ui.tabs.technical_tab as technical_tab_mod
 import ui.tabs.watchlist_tab as watchlist_tab_mod
 
@@ -794,6 +807,402 @@ class Phase5PerformanceAndRefactorTest(unittest.TestCase):
             self.assertEqual(len(at.exception), 0, msg=str(at.exception))
             self.assertEqual(spy_pdf.call_count, 0)
             self.assertEqual(spy_xlsx.call_count, 0)
+
+
+class Phase6CrudDynamicAndWorkspaceTest(unittest.TestCase):
+    def setUp(self):
+        market_data_svc._LAST_GOOD_PULSE.clear()
+        market_data_svc._LAST_GOOD_SNAP.clear()
+        market_data_svc._LAST_GOOD_WATCHLIST.clear()
+        market_data_svc.fetch_portfolio_data.clear()
+        market_data_svc.fetch_historical_chart_data.clear()
+        market_data_svc.fetch_watchlist_data.clear()
+        market_data_svc.fetch_ta_history.clear()
+        market_data_svc.fetch_instrument_fundamentals.clear()
+
+    def test_schema_v2_normalization_and_v1_compat(self):
+        v1_payload = {
+            "schema_version": 1,
+            "transactions": {
+                "qqq": [
+                    {"Date": "2026-01-10", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 900.0, "Fee": 1.0}
+                ]
+            },
+            "cash_ledger": [],
+            "target_allocation": {"US ETF": 100.0},
+        }
+        norm_v1 = normalize_store_data(v1_payload)
+        self.assertIn("QQQ", norm_v1["transactions"])
+        self.assertIsInstance(norm_v1["watchlist"], list)
+        self.assertEqual(norm_v1["manual_prices"], {})
+        self.assertEqual(norm_v1["asset_overrides"], {})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = pathlib.Path(tmpdir) / "store_v2.json"
+            v2_raw = {
+                "schema_version": 2,
+                "transactions": norm_v1["transactions"],
+                "cash_ledger": [{"Date": "2026-01-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 100.0}],
+                "target_allocation": {"US ETF": 70.0, "TEFAS Fund": 30.0},
+                "watchlist": [
+                    {"ticker": "nvda", "name": "NVIDIA", "asset_class": "US Equity", "target_buy": 120.0}
+                ],
+                "manual_prices": {
+                    "tly": {"Price": 52.4, "Currency": "try", "Updated": "2026-12-12"},
+                    "priv": {"price": 15.25, "currency": "USD", "updated_at": "2026-12-11"},
+                },
+                "asset_overrides": {
+                    "tly": {"name": "TLY • Tera Fund", "asset_class": "TEFAS Fund", "native_currency": "TRY"}
+                },
+            }
+            ok, _msg = save_portfolio_store(v2_raw, path=p)
+            self.assertTrue(ok)
+            reloaded = load_portfolio_store(p)
+            self.assertEqual(reloaded["watchlist"][0]["ticker"], "NVDA")
+            self.assertEqual(reloaded["manual_prices"]["TLY"]["price"], 52.4)
+            self.assertEqual(reloaded["manual_prices"]["TLY"]["currency"], "TRY")
+            self.assertEqual(reloaded["manual_prices"]["TLY"]["updated_at"], "2026-12-12")
+            self.assertEqual(reloaded["manual_prices"]["PRIV"]["price"], 15.25)
+            self.assertTrue(reloaded["asset_overrides"]["TLY"]["is_manual"])
+
+    def test_demo_store_valid_and_isolated_from_personal_disk(self):
+        demo = build_demo_portfolio_store()
+        self.assertEqual(demo["schema_version"], 2)
+        for personal_only_tkr in ("CGCAM.IS", "CCOLA.IS", "ALTIN.IS", "YKT", "IVY"):
+            self.assertNotIn(personal_only_tkr, demo["transactions"])
+
+        for tkr, txs in demo["transactions"].items():
+            errs = validate_ticker_ledger_sequence(tkr, txs)
+            self.assertEqual(errs, [], msg=f"Demo ticker {tkr}: {errs}")
+
+        for method in ("WAC", "FIFO"):
+            proc = run_accounting_engine(demo["transactions"], method=method)
+            for tkr, rows in proc.items():
+                self.assertGreaterEqual(rows[-1]["Running_Qty"], -1e-6, msg=f"{method}:{tkr}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = pathlib.Path(tmpdir) / "never_written.json"
+            ok, msg = workspace_svc.persist_workspace_store(demo, "DEMO", local_path=target)
+            self.assertTrue(ok)
+            self.assertIn("Demo session only", msg)
+            self.assertFalse(target.exists())
+
+    def test_transaction_and_cash_crud_with_oversell_protection(self):
+        txs = {
+            "NVDA": [
+                {"Date": "2026-01-05", "Action": "BUY", "Quantity": 5.0, "Gross_Amount": 500.0, "Fee": 1.0},
+                {"Date": "2026-02-10", "Action": "SELL", "Quantity": 4.0, "Gross_Proceeds": 480.0, "Fee": 1.0},
+            ]
+        }
+        # Shrinking historical BUY below downstream SELL(4) must fail cleanly without mutating original
+        bad_buy = {"Date": "2026-01-05", "Action": "BUY", "Quantity": 3.0, "Gross_Amount": 300.0, "Fee": 1.0}
+        unchanged, errs = update_transaction_entry(txs, "NVDA", 0, bad_buy)
+        self.assertTrue(errs)
+        self.assertEqual(unchanged["NVDA"][0]["Quantity"], 5.0)
+
+        # Deleting historical BUY supporting downstream SELL must also be blocked
+        unchanged_del, del_errs = delete_transaction_entry(txs, "NVDA", 0)
+        self.assertTrue(del_errs)
+        self.assertEqual(len(unchanged_del["NVDA"]), 2)
+
+        # Valid edit: increase BUY to 6.0 succeeds
+        good_buy = {"Date": "2026-01-05", "Action": "BUY", "Quantity": 6.0, "Gross_Amount": 600.0, "Fee": 1.0}
+        updated, ok_errs = update_transaction_entry(txs, "NVDA", 0, good_buy)
+        self.assertEqual(ok_errs, [])
+        self.assertEqual(updated["NVDA"][0]["Quantity"], 6.0)
+
+        # Delete SELL first, then delete BUY removes empty ticker cleanly
+        step1, e1 = delete_transaction_entry(updated, "NVDA", 1)
+        self.assertEqual(e1, [])
+        step2, e2 = delete_transaction_entry(step1, "NVDA", 0)
+        self.assertEqual(e2, [])
+        self.assertNotIn("NVDA", step2)
+
+        # Cash CRUD validation & edits
+        ledger = [{"Date": "2026-01-02", "Type": "DEPOSIT", "Currency": "USD", "Amount": 250.0, "Note": "Init"}]
+        _, c_bad = update_cash_entry(ledger, 0, {"Date": "2026-01-02", "Type": "DEPOSIT", "Currency": "USD", "Amount": -5.0})
+        self.assertTrue(c_bad)
+        ledger2, c_ok = update_cash_entry(ledger, 0, {"Date": "2026-01-03", "Type": "INTEREST", "Currency": "TRY", "Amount": 400.0, "Note": "Yield"})
+        self.assertEqual(c_ok, [])
+        self.assertEqual(ledger2[0]["Type"], "INTEREST")
+        ledger3, d_ok = delete_cash_entry(ledger2, 0)
+        self.assertEqual(d_ok, [])
+        self.assertEqual(ledger3, [])
+
+    def test_dynamic_asset_tefas_manual_pricing_and_avg_cost_fallback(self):
+        raw = {
+            "TLY": [
+                {"Date": "2026-12-12", "Action": "BUY", "Quantity": 100.0, "Gross_Amount": 100.0, "Fee": 0.0}
+            ],
+            "MYFUND": [
+                {"Date": "2026-12-12", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 200.0, "Fee": 0.0}
+            ],
+            "NOQUOTE": [
+                {"Date": "2026-12-12", "Action": "BUY", "Quantity": 4.0, "Gross_Amount": 120.0, "Fee": 0.0}
+            ],
+        }
+        overrides = {
+            "TLY": {"name": "TLY • Tera Birinci Fund", "asset_class": "TEFAS Fund", "native_currency": "TRY", "is_manual": True},
+            "MYFUND": {"name": "MYFUND • Custom Manual", "asset_class": "TEFAS Fund", "native_currency": "USD", "is_manual": True},
+        }
+        manual_prices = {
+            "TLY": {"price": 67.5, "currency": "TRY", "updated_at": "2026-12-12"},
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        idx = pd.date_range("2026-12-07", periods=5, freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (idx, [45.0] * 5),
+                "GC=F": (idx, [3110.35] * 5),
+                "^GSPC": (idx, [6000.0] * 5),
+                "XU100.IS": (idx, [10000.0] * 5),
+            }
+        )
+
+        def _empty_ticker(_sym):
+            m = MagicMock()
+            m.fast_info.last_price = None
+            m.history.return_value = pd.DataFrame()
+            return m
+
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_empty_ticker):
+            results, errors, fx_rate, _pulse = market_data_svc.fetch_portfolio_data(
+                proc, manual_prices=manual_prices, asset_overrides=overrides
+            )
+            hist_df = market_data_svc.fetch_historical_chart_data(
+                proc, manual_prices=manual_prices, asset_overrides=overrides
+            )
+
+        self.assertAlmostEqual(fx_rate, 45.0, places=2)
+        by_tkr = {r["Ticker"]: r for r in results}
+        # Open positions must not be dropped when Yahoo has no quote
+        self.assertEqual(set(by_tkr.keys()), {"TLY", "MYFUND", "NOQUOTE"})
+        # TLY valued via manual TRY NAV: 100 * (67.5 / 45.0) = $150.00
+        self.assertAlmostEqual(by_tkr["TLY"]["Current Price"], 1.5, places=4)
+        self.assertAlmostEqual(by_tkr["TLY"]["Current Value"], 150.0, places=2)
+        # MYFUND (is_manual=True, no manual price) silently falls back to Avg Cost ($20/unit -> $200 value)
+        self.assertAlmostEqual(by_tkr["MYFUND"]["Current Value"], 200.0, places=2)
+        # NOQUOTE (is_manual=False, empty YF) falls back to Avg Cost AND reports non-fatal notice
+        self.assertAlmostEqual(by_tkr["NOQUOTE"]["Current Value"], 120.0, places=2)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("NOQUOTE", errors[0])
+        self.assertIn("Avg Cost", errors[0])
+
+        # Weekend single-day portfolio produces valid non-empty historical frame anchored to manual NAV
+        self.assertFalse(hist_df.empty)
+        self.assertAlmostEqual(float(hist_df["Active_Value"].iloc[-1]), 150.0 + 200.0 + 120.0, places=2)
+
+        # Custom names flow cleanly into Excel & PDF reports
+        merged_names = build_merged_asset_names({"transactions": raw, "asset_overrides": overrides})
+        self.assertEqual(merged_names["TLY"], "TLY • Tera Birinci Fund")
+        df_res = pd.DataFrame(results)
+        cash_sum = compute_cash_balances([], fx_rate)
+        risk_m = compute_twr_and_risk(hist_df, proc, RISK_FREE_RATE)["metrics"]
+        sc = compute_trade_scorecard(proc, merged_names)
+        xlsx_bytes = generate_excel_report(
+            df_res, proc, [], cash_sum, risk_m, 0.0, sc, "$", 1.0, "WAC", fx_rate, False, asset_names=merged_names
+        )
+        wb = load_workbook(io.BytesIO(xlsx_bytes))
+        self.assertIn("Holdings", wb.sheetnames)
+        holdings_vals = [cell.value for row in wb["Holdings"].iter_rows() for cell in row]
+        self.assertIn("TLY • Tera Birinci Fund", holdings_vals)
+        pdf_bytes = generate_pdf_statement(
+            df_res, proc, cash_sum, risk_m, 0.0, sc, "$", 1.0, "WAC", fx_rate, False, asset_names=merged_names
+        )
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_passcode_fail_closed_and_workspace_persistence(self):
+        with patch.object(workspace_svc, "st") as mock_st:
+            mock_st.secrets = {}
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(workspace_svc.is_passcode_configured())
+                self.assertFalse(workspace_svc.verify_passcode("anything"))
+                self.assertFalse(workspace_svc.verify_passcode(""))
+
+            with patch.dict(os.environ, {"PERSONAL_PASSCODE": "vault-key-123"}, clear=True):
+                self.assertTrue(workspace_svc.is_passcode_configured())
+                self.assertFalse(workspace_svc.verify_passcode("wrong-key"))
+                self.assertTrue(workspace_svc.verify_passcode("vault-key-123"))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                p = pathlib.Path(tmpdir) / "personal_vault.json"
+                demo = build_demo_portfolio_store()
+                ok, _ = workspace_svc.persist_workspace_store(demo, "PERSONAL", local_path=p)
+                self.assertTrue(ok)
+                self.assertTrue(p.exists())
+                loaded = load_portfolio_store(p)
+                self.assertIn("QQQ", loaded["transactions"])
+
+    def test_full_apptest_sync_and_transition_matrix(self):
+        idx = pd.date_range("2024-10-30", "2026-12-12", freq="B")
+        n = len(idx)
+        all_mock_syms = {
+            "USDTRY=X": (idx, [45.0] * n),
+            "GC=F": (idx, [3110.35 + (i % 7) for i in range(n)]),
+            "^GSPC": (idx, [6000.0] * n),
+            "XU100.IS": (idx, [10000.0] * n),
+            "QQQ": (idx, [520.0 + (i % 5) for i in range(n)]),
+            "MSFT": (idx, [450.0 + (i % 4) for i in range(n)]),
+            "NVDA": (idx, [140.0 + (i % 3) for i in range(n)]),
+            "GRID": (idx, [155.0 + (i % 5) for i in range(n)]),
+            "ASELS.IS": (idx, [160.0 + (i % 4) for i in range(n)]),
+            "THYAO.IS": (idx, [330.0] * n),
+            "CCOLA.IS": (idx, [62.0] * n),
+            "CGCAM.IS": (idx, [28.0] * n),
+            "ALTIN.IS": (idx, [49.0] * n),
+            "VOO": (idx, [540.0 + (i % 3) for i in range(n)]),
+            "AAPL": (idx, [225.0] * n),
+            "TUPRS.IS": (idx, [155.0] * n),
+            "BIMAS.IS": (idx, [510.0] * n),
+            "KCHOL.IS": (idx, [185.0] * n),
+        }
+        mock_batch = _mock_yf_multi_df(all_mock_syms)
+        single_hist = pd.DataFrame(
+            {
+                "Open": [100.0 + (i % 3) for i in range(n)],
+                "High": [105.0 + (i % 3) for i in range(n)],
+                "Low": [96.0 + (i % 3) for i in range(n)],
+                "Close": [102.0 + (i % 4) for i in range(n)],
+                "Volume": [1500.0] * n,
+            },
+            index=idx,
+        )
+
+        def _healthy_ticker(_sym):
+            m = MagicMock()
+            m.fast_info.last_price = 102.0
+            m.fast_info.year_high = 110.0
+            m.fast_info.year_low = 90.0
+            m.info = {"beta": 1.1, "trailingPE": 22.0, "dividendYield": 0.015}
+            m.history.return_value = single_hist
+            return m
+
+        with patch.dict(os.environ, {"PERSONAL_PASSCODE": "phase6-secret"}, clear=False), \
+             patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_healthy_ticker), \
+             patch("streamlit_autorefresh.st_autorefresh", return_value=0), \
+             patch("services.workspace.save_portfolio_store", return_value=(True, "Mock saved")):
+
+            at = AppTest.from_file("canli.py").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(len(at.error), 0, msg=str(at.error))
+
+            # Boots in DEMO SHOWCASE without leaking personal positions
+            self.assertEqual(at.session_state["workspace_mode"], "DEMO")
+            all_md = " ".join(m.value for m in at.markdown)
+            self.assertIn("LIVE PORTFOLIO PRO", all_md)
+            self.assertIn("DEMO SHOWCASE", all_md)
+            self.assertIn("Invesco NASDAQ 100 ETF", all_md)
+            self.assertNotIn("Cagdas Cam Industry", all_md)
+
+            # Re-clicking active nav pill (sending None) keeps PORTFOLIO selected cleanly
+            at.button_group("primary_nav").set_value(None).run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(at.button_group("primary_nav").value, "PORTFOLIO")
+
+            # Walk all sections and sub-views in DEMO mode
+            at.button_group("primary_nav").set_value("PERFORMANCE").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            at.button_group("primary_nav").set_value("MARKETS & TA").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            at.button_group("sub_nav_markets_ctrl").set_value("Watchlist").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            at.button_group("primary_nav").set_value("CASH & REBALANCE").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertTrue(
+                any(ni.key and ni.key.startswith("tgt_w_DEMO_0_") for ni in at.number_input)
+            )
+
+            at.button_group("primary_nav").set_value("TAX & INCOME").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            at.button_group("primary_nav").set_value("TRADES & REPORTS").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            at.button_group("sub_nav_trades_ctrl").set_value("Trade Manager").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            for tm_mode in ("Edit / Delete Trade", "Manual / TEFAS Prices", "Add / Simulate Trade"):
+                at.radio(key="tm_view_mode_DEMO").set_value(tm_mode).run()
+                self.assertEqual(len(at.exception), 0, msg=f"DEMO {tm_mode}: {at.exception}")
+
+            # Settings switches: Currency -> TRY, Cost -> FIFO, Privacy ON -> back
+            at.button_group("primary_nav").set_value("PORTFOLIO").run()
+            at.sidebar.radio(key="sb_base_currency").set_value("TRY (₺)").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertIn("₺", " ".join(m.value for m in at.markdown))
+
+            at.sidebar.radio(key="sb_cost_method").set_value("FIFO").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertIn("AUTO-FIFO", " ".join(m.value for m in at.markdown))
+
+            at.sidebar.toggle(key="sb_privacy_mode").set_value(True).run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            md_priv = " ".join(m.value for m in at.markdown)
+            self.assertIn("PRIVACY ON", md_priv)
+            self.assertIn(PRIVACY_MASK, md_priv)
+            at.sidebar.toggle(key="sb_privacy_mode").set_value(False).run()
+            at.sidebar.radio(key="sb_base_currency").set_value("USD ($)").run()
+            at.sidebar.radio(key="sb_cost_method").set_value("WAC").run()
+
+            # Wrong passcode keeps app in DEMO mode and shows sidebar error
+            at.sidebar.text_input(key="personal_passcode_input").input("wrong-pass").run()
+            next(b for b in at.sidebar.button if b.label == "Unlock Personal Vault").click().run()
+            self.assertEqual(at.session_state["workspace_mode"], "DEMO")
+            self.assertIsNone(at.session_state["personal_store"])
+            self.assertTrue(any("Invalid passcode" in err.value for err in at.sidebar.error))
+
+            # Correct passcode unlocks PERSONAL VAULT cleanly with bumped store_rev
+            at.sidebar.text_input(key="personal_passcode_input").input("phase6-secret").run()
+            next(b for b in at.sidebar.button if b.label == "Unlock Personal Vault").click().run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(len(at.error), 0, msg=str(at.error))
+            self.assertEqual(at.session_state["workspace_mode"], "PERSONAL")
+            personal_rev = int(at.session_state["store_rev"])
+            self.assertGreaterEqual(personal_rev, 1)
+            personal_md = " ".join(m.value for m in at.markdown)
+            self.assertIn("PERSONAL VAULT", personal_md)
+            self.assertNotIn("Invesco NASDAQ 100 ETF", personal_md)
+            self.assertEqual(
+                sum(
+                    len(v)
+                    for v in at.session_state["portfolio_store"]["transactions"].values()
+                ),
+                104,
+            )
+            self.assertTrue(
+                any(
+                    "CGCAM" in df_el.value.to_string()
+                    for df_el in at.dataframe
+                )
+            )
+
+            # Personal CASH & REBALANCE uses PERSONAL_{rev} scoped keys (no stale DEMO target bleed)
+            at.button_group("primary_nav").set_value("CASH & REBALANCE").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertTrue(
+                any(
+                    ni.key and ni.key.startswith(f"tgt_w_PERSONAL_{personal_rev}_")
+                    for ni in at.number_input
+                )
+            )
+
+            # Personal Trade Manager cycles cleanly
+            at.button_group("primary_nav").set_value("TRADES & REPORTS").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            at.button_group("sub_nav_trades_ctrl").set_value("Trade Manager").run()
+            for tm_mode in ("Edit / Delete Trade", "Manual / TEFAS Prices"):
+                at.radio(key="tm_view_mode_PERSONAL").set_value(tm_mode).run()
+                self.assertEqual(len(at.exception), 0, msg=f"PERSONAL {tm_mode}: {at.exception}")
+
+            # Lock & Return to Demo clears personal_store and restores DEMO SHOWCASE
+            at.sidebar.button(key="sb_lock_personal_btn").click().run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(at.session_state["workspace_mode"], "DEMO")
+            self.assertIsNone(at.session_state["personal_store"])
+            self.assertIn("DEMO SHOWCASE", " ".join(m.value for m in at.markdown))
 
 
 if __name__ == "__main__":

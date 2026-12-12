@@ -19,9 +19,9 @@ from data.store import (
     merge_transactions,
     normalize_store_data,
     parse_csv_transactions,
-    save_portfolio_store,
 )
 from services.market_data import clear_market_caches
+from services.workspace import persist_workspace_store
 
 
 def _render_lazy_download_button(
@@ -68,16 +68,21 @@ def render_ledger_tab(
     cost_method: str = "WAC",
     privacy_mode: bool = False,
     analytics_loader=None,
+    workspace_mode: str = "DEMO",
+    store_rev: int = 0,
+    asset_names: dict | None = None,
 ) -> None:
     """Render Executive Export Hub (on-demand PDF/Excel/CSV/JSON), Data Import & Audit Ledger."""
     st.markdown("#### Executive Export Hub & Data Management")
 
+    key_ns = f"{workspace_mode}_{store_rev}"
+    names_map = asset_names or ASSET_NAMES
     today_tag = datetime.now(TZ_TR).strftime("%Y%m%d")
 
     # Full transaction rows (fast in-memory transform used by audit log table and on-demand CSV)
     all_tx_rows = []
     for ticker, txs in portfolio_transactions.items():
-        asset_label = ASSET_NAMES.get(ticker, ticker)
+        asset_label = names_map.get(ticker, ticker)
         for tx in txs:
             action = tx.get("Action", "BUY")
             q = clean_zero(tx.get("Quantity", 0.0))
@@ -136,7 +141,8 @@ def render_ledger_tab(
             resolved = (
                 loaded.get("risk_metrics") or {},
                 loaded.get("xirr_pct"),
-                loaded.get("scorecard") or compute_trade_scorecard(portfolio_transactions, ASSET_NAMES),
+                loaded.get("scorecard")
+                or compute_trade_scorecard(portfolio_transactions, names_map),
             )
         else:
             active_val_usd = (
@@ -149,7 +155,7 @@ def render_ledger_tab(
                 xirr_pct
                 if xirr_pct is not None
                 else compute_xirr(portfolio_transactions, active_val_usd),
-                scorecard or compute_trade_scorecard(portfolio_transactions, ASSET_NAMES),
+                scorecard or compute_trade_scorecard(portfolio_transactions, names_map),
             )
         analytics_cache["resolved"] = resolved
         return resolved
@@ -168,6 +174,7 @@ def render_ledger_tab(
             cost_method=cost_method,
             usd_try_rate=usd_try_rate,
             privacy_mode=privacy_mode,
+            asset_names=names_map,
         )
 
     def _build_excel() -> bytes:
@@ -185,6 +192,7 @@ def render_ledger_tab(
             cost_method=cost_method,
             usd_try_rate=usd_try_rate,
             privacy_mode=privacy_mode,
+            asset_names=names_map,
         )
 
     def _build_csv() -> bytes:
@@ -252,6 +260,7 @@ def render_ledger_tab(
                 "Select a `.csv` trade file or `.json` portfolio backup",
                 type=["csv", "json"],
                 label_visibility="collapsed",
+                key=f"ledger_uploader_{key_ns}",
             )
             if uploaded is not None:
                 fname = uploaded.name.lower()
@@ -307,12 +316,16 @@ def render_ledger_tab(
                             "Merge Imported Trades into Portfolio",
                             type="primary",
                             use_container_width=True,
+                            key=f"ledger_merge_btn_{key_ns}",
                         ):
                             merged, added = merge_transactions(
                                 store_data.get("transactions", {}), parsed_dict
                             )
                             store_data["transactions"] = merged
-                            ok, msg = save_portfolio_store(store_data)
+                            ok, msg = persist_workspace_store(store_data, workspace_mode)
+                            st.session_state["store_rev"] = (
+                                int(st.session_state.get("store_rev", store_rev)) + 1
+                            )
                             clear_market_caches(scope="portfolio")
                             st.toast(f"Merged {added} trades ({msg}).")
                             st.rerun()
@@ -331,9 +344,17 @@ def render_ledger_tab(
                             "Restore Portfolio from JSON",
                             type="primary",
                             use_container_width=True,
+                            key=f"ledger_restore_btn_{key_ns}",
                         ):
                             st.session_state["portfolio_store"] = restored
-                            ok, msg = save_portfolio_store(restored)
+                            if str(workspace_mode).upper() == "PERSONAL":
+                                st.session_state["personal_store"] = restored
+                            else:
+                                st.session_state["demo_store"] = restored
+                            ok, msg = persist_workspace_store(restored, workspace_mode)
+                            st.session_state["store_rev"] = (
+                                int(st.session_state.get("store_rev", store_rev)) + 1
+                            )
                             clear_market_caches(scope="portfolio")
                             st.toast(f"Portfolio restored ({msg}).")
                             st.rerun()
@@ -350,12 +371,14 @@ def render_ledger_tab(
         filter_asset = st.selectbox(
             "Filter by Asset",
             options=["All"]
-            + [ASSET_NAMES.get(k, k) for k in portfolio_transactions.keys()],
+            + [names_map.get(k, k) for k in portfolio_transactions.keys()],
+            key=f"ledger_filter_asset_{key_ns}",
         )
     with f_col2:
         filter_action = st.selectbox(
             "Filter by Action",
             options=["All", "BUY", "SELL", "DRIP", "DIVIDEND"],
+            key=f"ledger_filter_action_{key_ns}",
         )
 
     filtered_rows = [

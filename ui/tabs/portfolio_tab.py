@@ -22,11 +22,15 @@ from ui.charts import (
 
 
 def _render_active_position_cards(
-    df_open: pd.DataFrame, curr_symbol: str, privacy_mode: bool
+    df_open: pd.DataFrame,
+    curr_symbol: str,
+    privacy_mode: bool,
+    asset_metadata: dict | None = None,
 ) -> None:
     if df_open.empty:
         return
 
+    meta_map = asset_metadata or ASSET_METADATA
     st.markdown(
         f'<div class="section-kicker">Active Positions ({len(df_open)})</div>',
         unsafe_allow_html=True,
@@ -37,7 +41,7 @@ def _render_active_position_cards(
 
     for _, row in df_open.iterrows():
         ticker = str(row["Ticker"])
-        meta = ASSET_METADATA.get(ticker, {})
+        meta = meta_map.get(ticker, {})
         short_sym = html.escape(meta.get("short", ticker))
         full_name = html.escape(str(row["Asset"]))
         asset_class = html.escape(str(row.get("Asset Class", "Other")))
@@ -170,10 +174,18 @@ def render_portfolio_tab(
     curr_symbol: str,
     privacy_mode: bool,
     hide_closed: bool = False,
+    asset_metadata: dict | None = None,
 ) -> None:
     """Render Tab 1: Active position cards, holdings table, and allocation/return charts."""
+    if df is None or df.empty:
+        st.info(
+            "No holdings or historical assets recorded yet. Add your first trade under TRADES & REPORTS."
+        )
+        return
     df_open = df[df["Status"] == "OPEN"].sort_values("Current Value", ascending=False)
-    _render_active_position_cards(df_open, curr_symbol, privacy_mode)
+    _render_active_position_cards(
+        df_open, curr_symbol, privacy_mode, asset_metadata=asset_metadata
+    )
 
     head_col, filter_col = st.columns([1.4, 1.0])
     with head_col:

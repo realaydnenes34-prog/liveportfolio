@@ -2,7 +2,7 @@ import html
 import pandas as pd
 import streamlit as st
 
-from config.settings import ASSET_NAMES, TA_SUPPORTED_TICKERS
+from config.settings import ASSET_METADATA, ASSET_NAMES, NON_YF_TICKERS, TA_SUPPORTED_TICKERS
 from core.accounting import clean_zero
 from core.analytics import build_ta_trade_markers
 from core.formatters import PRIVACY_MASK, apply_table_styles, style_pnl_cells, style_tx_type
@@ -45,21 +45,56 @@ def render_technical_tab(
     curr_symbol: str = "$",
     privacy_mode: bool = False,
     watchlist_items: list[dict] | None = None,
+    asset_metadata: dict | None = None,
+    manual_tickers: set[str] | None = None,
+    workspace_mode: str = "DEMO",
 ) -> None:
     """Render Tab 3: Pro Technical Analysis Terminal with Distinct BUY / DRIP / SELL Markers."""
     st.markdown("#### Live Market & Technical Analysis Terminal")
+
+    meta_map = asset_metadata or ASSET_METADATA
+    excluded_manual = set(NON_YF_TICKERS) | set(manual_tickers or set())
+    for k, v in meta_map.items():
+        if v.get("is_manual"):
+            excluded_manual.add(k)
 
     watchlist_names = {
         item["ticker"]: f"{item['ticker']} • {item['name']}"
         for item in (watchlist_items or [])
         if item.get("ticker")
     }
-    extra_tickers = [
+    ta_names = {
+        **ASSET_NAMES,
+        **watchlist_names,
+        **{k: v.get("name", k) for k, v in meta_map.items()},
+    }
+
+    open_non_manual = []
+    closed_non_manual = []
+    if df is not None and not df.empty and "Ticker" in df.columns:
+        for _, row in df.iterrows():
+            t = str(row["Ticker"])
+            if t in excluded_manual:
+                continue
+            if row.get("Status") == "OPEN":
+                open_non_manual.append(t)
+            else:
+                closed_non_manual.append(t)
+    else:
+        for t in portfolio_transactions.keys():
+            if t not in excluded_manual:
+                open_non_manual.append(t)
+
+    wl_non_manual = [
         item["ticker"]
         for item in (watchlist_items or [])
-        if item.get("ticker") and item["ticker"] not in TA_SUPPORTED_TICKERS
+        if item.get("ticker") and item["ticker"] not in excluded_manual
     ]
-    instrument_options = TA_SUPPORTED_TICKERS + extra_tickers
+    instrument_options = list(
+        dict.fromkeys(
+            open_non_manual + wl_non_manual + closed_non_manual + TA_SUPPORTED_TICKERS
+        )
+    )
 
     c_sel1, c_sel2, c_sel3, c_sel4 = st.columns([2.0, 0.9, 1.3, 1.1])
 
@@ -67,7 +102,8 @@ def render_technical_tab(
         selected_ta_ticker = st.selectbox(
             "Instrument",
             options=instrument_options,
-            format_func=lambda x: ASSET_NAMES.get(x, watchlist_names.get(x, x)),
+            format_func=lambda x: ta_names.get(x, x),
+            key=f"ta_inst_{workspace_mode}",
         )
     with c_sel2:
         period_labels = {
@@ -428,9 +464,7 @@ def render_technical_tab(
                 }
 
         render_terminal_timeseries_chart(
-            title=ASSET_NAMES.get(
-                selected_ta_ticker, watchlist_names.get(selected_ta_ticker, selected_ta_ticker)
-            ),
+            title=ta_names.get(selected_ta_ticker, selected_ta_ticker),
             subtitle=f"{unit_label} • Period: {period_labels.get(ta_period, ta_period.upper())}",
             series_data=ta_series_data,
             chart_type="candlestick" if is_candle else "area",

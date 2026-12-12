@@ -1,65 +1,171 @@
-from datetime import datetime
+from datetime import date, datetime
 import json
 import pandas as pd
 import streamlit as st
 
-from config.settings import ASSET_NAMES, TZ_TR, US_STOCK_TICKERS
+from config.settings import (
+    ASSET_NAMES,
+    DEFAULT_USD_TRY_FALLBACK,
+    TZ_TR,
+    US_STOCK_TICKERS,
+)
 from core.accounting import compute_available_qty, run_accounting_engine
 from core.formatters import PRIVACY_MASK, fmt_currency
+from data.demo_data import build_demo_portfolio_store
 from data.store import (
-    load_portfolio_store,
-    save_portfolio_store,
+    delete_transaction_entry,
+    resolve_ticker_meta,
+    update_transaction_entry,
+    validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
 from services.market_data import clear_market_caches
+from services.workspace import (
+    load_personal_workspace_store,
+    persist_workspace_store,
+)
 
 
-def render_simulator_tab(
+def _parse_date_safe(date_str: str) -> date:
+    try:
+        return datetime.strptime(str(date_str), "%Y-%m-%d").date()
+    except Exception:
+        return datetime.now(TZ_TR).date()
+
+
+def _bump_store_rev(cur_rev: int) -> None:
+    st.session_state["store_rev"] = int(st.session_state.get("store_rev", cur_rev)) + 1
+
+
+def _render_add_trade_view(
     portfolio_transactions: dict,
     store_data: dict,
     df: pd.DataFrame,
     fx_multiplier: float,
-    cost_method: str = "WAC",
-    privacy_mode: bool = False,
+    cost_method: str,
+    privacy_mode: bool,
+    workspace_mode: str,
+    store_rev: int,
+    usd_try_rate: float,
+    meta_map: dict,
+    names_map: dict,
 ) -> None:
-    """Render Tab 7: Trade Manager, Live Cost Simulator & Direct JSON Ledger Entry."""
-    st.markdown("#### Trade Manager & Cost Basis Simulator")
-    st.caption(
-        "Preview the cost-basis and P/L impact of any trade on the left, then add it directly to your active portfolio store or copy the JSON entry."
-    )
-
+    key_ns = f"{workspace_mode}_{store_rev}"
     sim_col1, sim_col2 = st.columns([1.15, 1.25])
 
     with sim_col1:
         st.markdown("##### 1. Configure & Preview Trade")
 
-        asset_options = list(portfolio_transactions.keys()) + ["+ ADD NEW ASSET"]
+        existing_tickers = list(portfolio_transactions.keys())
+        asset_options = existing_tickers + ["+ ADD NEW ASSET"]
+        default_idx = 0
+        if "GRID" in existing_tickers:
+            default_idx = asset_options.index("GRID")
+        elif "QQQ" in existing_tickers:
+            default_idx = asset_options.index("QQQ")
+
         selected_sim_ticker = st.selectbox(
             "Select Instrument",
             options=asset_options,
-            index=asset_options.index("GRID") if "GRID" in asset_options else 0,
-            format_func=lambda x: ASSET_NAMES.get(x, x)
+            index=default_idx,
+            format_func=lambda x: names_map.get(x, x)
             if x != "+ ADD NEW ASSET"
-            else "+ Enter New Stock / Fund Symbol",
+            else "+ Enter New Stock / ETF / TEFAS Symbol",
+            key=f"tm_add_sel_tkr_{key_ns}",
         )
+
+        custom_name = ""
+        custom_class = "US Equity"
+        custom_ccy = "USD"
+        custom_is_manual = False
+        custom_init_nav = 0.0
 
         if selected_sim_ticker == "+ ADD NEW ASSET":
             custom_ticker = (
                 st.text_input(
-                    "New Symbol Code (e.g. AAPL, THYAO.IS, TLY)", value="NVDA"
+                    "New Symbol Code (e.g. AAPL, THYAO.IS, TLY)",
+                    value="NVDA",
+                    key=f"tm_new_sym_{key_ns}",
                 )
                 .upper()
                 .strip()
             )
             active_ticker = custom_ticker if custom_ticker else "NEW"
+            inferred = resolve_ticker_meta(
+                active_ticker, store_data.get("asset_overrides")
+            )
+            mc1, mc2 = st.columns([1.2, 1.0])
+            custom_name = mc1.text_input(
+                "Asset Display Name",
+                value="" if inferred.get("name") == active_ticker else str(inferred.get("name", "")),
+                placeholder="e.g. NVIDIA Corp. or TEFAS TLY Fund",
+                key=f"tm_new_name_{key_ns}_{active_ticker}",
+            ).strip()
+            cls_opts = [
+                "US Equity",
+                "US ETF",
+                "International ETF",
+                "BIST Equity",
+                "TEFAS Fund",
+                "Commodity",
+                "Fixed Income",
+                "Other",
+            ]
+            inf_cls = inferred.get("asset_class", "US Equity")
+            custom_class = mc2.selectbox(
+                "Asset Class",
+                options=cls_opts,
+                index=cls_opts.index(inf_cls) if inf_cls in cls_opts else 0,
+                key=f"tm_new_cls_{key_ns}_{active_ticker}",
+            )
+            mc3, mc4 = st.columns([0.9, 1.3])
+            inf_ccy = (
+                "TRY"
+                if custom_class == "TEFAS Fund"
+                else inferred.get("native_currency", "USD")
+            )
+            custom_ccy = mc3.radio(
+                "Native Currency",
+                options=["USD", "TRY"],
+                index=1 if inf_ccy == "TRY" else 0,
+                horizontal=True,
+                key=f"tm_new_ccy_{key_ns}_{active_ticker}_{custom_class}",
+            )
+            default_manual = (
+                True
+                if custom_class == "TEFAS Fund"
+                else bool(inferred.get("is_manual", False))
+            )
+            custom_is_manual = mc4.toggle(
+                "Manual / TEFAS Pricing (No Yahoo Quote)",
+                value=default_manual,
+                key=f"tm_new_manual_{key_ns}_{active_ticker}_{custom_class}",
+            )
+            if custom_is_manual:
+                custom_init_nav = float(
+                    st.number_input(
+                        f"Optional Current NAV ({custom_ccy}, 0 = Use Trade Avg Cost)",
+                        min_value=0.0,
+                        value=0.0,
+                        step=1.0,
+                        format="%.4f",
+                        key=f"tm_new_nav_{key_ns}_{active_ticker}",
+                    )
+                )
             cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 100.0
-            existing_raw: list[dict] = []
+            existing_raw: list[dict] = list(
+                store_data.get("transactions", {}).get(active_ticker, [])
+            )
         else:
             active_ticker = selected_sim_ticker
             existing_raw = list(
                 store_data.get("transactions", {}).get(active_ticker, [])
             )
-            row_match = df[df["Ticker"] == active_ticker]
+            row_match = (
+                df[df["Ticker"] == active_ticker]
+                if (df is not None and not df.empty and "Ticker" in df.columns)
+                else pd.DataFrame()
+            )
             if not row_match.empty:
                 r_data = row_match.iloc[0]
                 cur_qty = float(r_data["Quantity"])
@@ -81,7 +187,9 @@ def render_simulator_tab(
             else:
                 cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 0.0
 
-        sim_date = st.date_input("Trade Date", value=datetime.now(TZ_TR).date())
+        sim_date = st.date_input(
+            "Trade Date", value=datetime.now(TZ_TR).date(), key=f"tm_date_{key_ns}"
+        )
         sim_action = st.radio(
             "Order Type",
             options=[
@@ -91,9 +199,48 @@ def render_simulator_tab(
                 "Cash Dividend / Yield (DIVIDEND)",
             ],
             horizontal=True,
+            key=f"tm_action_{key_ns}",
         )
 
-        default_fee = (
+        active_meta = meta_map.get(active_ticker) or resolve_ticker_meta(
+            active_ticker, store_data.get("asset_overrides")
+        )
+        default_try_entry = (
+            custom_ccy == "TRY"
+            if selected_sim_ticker == "+ ADD NEW ASSET"
+            else (
+                active_meta.get("native_currency") == "TRY"
+                or active_ticker.endswith(".IS")
+            )
+        )
+        ec1, ec2 = st.columns([1.2, 1.0])
+        entry_ccy_choice = ec1.radio(
+            "Input Currency",
+            options=["USD ($)", "TRY (₺)"],
+            index=1 if default_try_entry else 0,
+            horizontal=True,
+            key=f"tm_entry_ccy_{key_ns}_{active_ticker}_{custom_ccy}",
+        )
+        is_try_input = "TRY" in entry_ccy_choice
+        spot_fx = float(usd_try_rate or DEFAULT_USD_TRY_FALLBACK)
+        if spot_fx <= 0:
+            spot_fx = DEFAULT_USD_TRY_FALLBACK
+        if is_try_input:
+            fx_used = float(
+                ec2.number_input(
+                    "FX Rate (USD/TRY)",
+                    min_value=1.0,
+                    value=round(spot_fx, 4),
+                    step=0.1,
+                    format="%.4f",
+                    key=f"tm_fx_{key_ns}",
+                )
+            )
+        else:
+            fx_used = 1.0
+            ec2.caption(f"Spot USD/TRY reference: ₺{spot_fx:,.2f}")
+
+        default_fee_usd = (
             1.50
             if (
                 active_ticker in US_STOCK_TICKERS
@@ -101,7 +248,9 @@ def render_simulator_tab(
             )
             else 0.0
         )
-        sim_note = st.text_input("Trade Note (Optional)", value="")
+        sim_note = st.text_input(
+            "Trade Note (Optional)", value="", key=f"tm_note_{key_ns}"
+        )
         mask_preview_qty = False
 
         if "BUY" in sim_action:
@@ -112,26 +261,52 @@ def render_simulator_tab(
                 value=1.0,
                 step=0.1,
                 format="%.6f",
+                key=f"tm_buy_qty_{key_ns}",
             )
-            sim_gross = c2.number_input(
-                "Gross Amount ($)",
+            default_gross_disp = round(
+                max(cur_price_usd, 10.0) * (fx_used if is_try_input else 1.0), 2
+            )
+            ccy_lbl = "₺" if is_try_input else "$"
+            sim_gross_inp = c2.number_input(
+                f"Gross Amount ({ccy_lbl})",
                 min_value=0.01,
-                value=round(max(cur_price_usd, 10.0), 2),
+                value=default_gross_disp,
                 step=10.0,
+                key=f"tm_buy_gross_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
-            sim_fee = c3.number_input(
-                "Commission ($)", min_value=0.0, value=default_fee, step=0.50
+            sim_fee_inp = c3.number_input(
+                f"Commission ({ccy_lbl})",
+                min_value=0.0,
+                value=round(
+                    default_fee_usd * (fx_used if is_try_input else 1.0), 2
+                ),
+                step=0.50,
+                key=f"tm_buy_fee_{key_ns}_{active_ticker}_{entry_ccy_choice}",
+            )
+            sim_gross_usd = (
+                round(float(sim_gross_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_gross_inp), 2)
+            )
+            sim_fee_usd = (
+                round(float(sim_fee_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_fee_inp), 2)
             )
 
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "BUY",
                 "Quantity": round(float(sim_qty), 8),
-                "Gross_Amount": round(float(sim_gross), 2),
-                "Fee": round(float(sim_fee), 2),
+                "Gross_Amount": max(sim_gross_usd, 0.01),
+                "Fee": max(sim_fee_usd, 0.0),
                 "Note": sim_note.strip() or "Buy Order",
             }
-            if sim_fee > 0 and active_ticker in US_STOCK_TICKERS:
+            if is_try_input:
+                tx_payload["TRY_Amount"] = round(float(sim_gross_inp), 2)
+                if sim_fee_inp > 0:
+                    tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
+            if sim_fee_usd > 0 and active_ticker in US_STOCK_TICKERS:
                 tx_payload["Fee_Type"] = "US Brokerage Commission"
 
             sim_rows = run_accounting_engine(
@@ -148,14 +323,14 @@ def render_simulator_tab(
             if privacy_mode:
                 st.info(
                     f"**Buy Simulation Summary ({active_ticker} • AUTO-{cost_method}):**\n"
-                    f"- **Cost Added (Incl. Commission):** `+${total_added:,.2f}`\n"
+                    f"- **Cost Added (Incl. Commission):** `{PRIVACY_MASK}`\n"
                     f"- **Previous / New Quantity:** `{PRIVACY_MASK}`\n"
                     f"- **Previous / New Avg. Cost:** `{PRIVACY_MASK}`"
                 )
             else:
                 st.info(
                     f"**Buy Simulation Summary ({active_ticker} • AUTO-{cost_method}):**\n"
-                    f"- **Cost Added (Incl. Commission):** `+${total_added:,.2f}`\n"
+                    f"- **Cost Added (USD Eq.):** `+${total_added:,.2f}`\n"
                     f"- **Previous Qty:** `{cur_qty:.4f}` -> **Post-Trade Qty:** `{new_qty:.4f}`\n"
                     f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Post-Trade Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
@@ -164,12 +339,13 @@ def render_simulator_tab(
             if cur_qty > 0:
                 if privacy_mode:
                     st.caption(
-                        "Privacy Mode active: position size & dollar proceeds defaults are masked."
+                        "Privacy Mode active: position size & proceeds defaults are masked."
                     )
                 sell_mode = st.radio(
                     "Sell Quantity Mode",
                     ["By Percentage (%)", "By Exact Shares"],
                     horizontal=True,
+                    key=f"tm_sell_mode_{key_ns}",
                 )
                 if sell_mode == "By Percentage (%)":
                     sell_pct = st.slider(
@@ -177,6 +353,7 @@ def render_simulator_tab(
                         min_value=1,
                         max_value=100,
                         value=25,
+                        key=f"tm_sell_pct_{key_ns}",
                     )
                     sim_qty = round(cur_qty * (sell_pct / 100.0), 8)
                     if privacy_mode:
@@ -188,6 +365,7 @@ def render_simulator_tab(
                             min_value=0.000001,
                             value=1.0,
                             format="%.6f",
+                            key=f"tm_sell_qty_priv_{key_ns}",
                         )
                     else:
                         sim_qty = st.number_input(
@@ -196,6 +374,7 @@ def render_simulator_tab(
                             max_value=float(cur_qty),
                             value=float(cur_qty),
                             format="%.6f",
+                            key=f"tm_sell_qty_{key_ns}",
                         )
                     sell_pct = (sim_qty / cur_qty) * 100.0
             else:
@@ -203,35 +382,63 @@ def render_simulator_tab(
                     f"No open position (0 shares) currently held for {active_ticker}. Select a historical date when shares were held, or record a BUY first."
                 )
                 sim_qty = st.number_input(
-                    "Shares Sold", min_value=0.000001, value=1.0, format="%.6f"
+                    "Shares Sold",
+                    min_value=0.000001,
+                    value=1.0,
+                    format="%.6f",
+                    key=f"tm_sell_qty_empty_{key_ns}",
                 )
                 sell_pct = 100.0
 
             c1, c2 = st.columns(2)
             if privacy_mode:
-                default_sell_gross = round(max(cur_price_usd, 100.0), 2)
+                default_sell_gross_usd = round(max(cur_price_usd, 100.0), 2)
             else:
-                default_sell_gross = (
+                default_sell_gross_usd = (
                     round(sim_qty * cur_price_usd, 2) if cur_price_usd > 0 else 100.0
                 )
-            sim_gross_proc = c1.number_input(
-                "Gross Proceeds ($)",
-                min_value=0.01,
-                value=max(default_sell_gross, 0.01),
-                step=10.0,
+            ccy_lbl = "₺" if is_try_input else "$"
+            default_sell_disp = round(
+                max(default_sell_gross_usd, 0.01) * (fx_used if is_try_input else 1.0),
+                2,
             )
-            sim_fee = c2.number_input(
-                "Commission / Tax ($)", min_value=0.0, value=default_fee, step=0.50
+            sim_gross_inp = c1.number_input(
+                f"Gross Proceeds ({ccy_lbl})",
+                min_value=0.01,
+                value=max(default_sell_disp, 0.01),
+                step=10.0,
+                key=f"tm_sell_gross_{key_ns}_{active_ticker}_{entry_ccy_choice}",
+            )
+            sim_fee_inp = c2.number_input(
+                f"Commission / Tax ({ccy_lbl})",
+                min_value=0.0,
+                value=round(default_fee_usd * (fx_used if is_try_input else 1.0), 2),
+                step=0.50,
+                key=f"tm_sell_fee_{key_ns}_{active_ticker}_{entry_ccy_choice}",
+            )
+            sim_gross_proc = (
+                round(float(sim_gross_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_gross_inp), 2)
+            )
+            sim_fee = (
+                round(float(sim_fee_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_fee_inp), 2)
             )
 
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "SELL",
                 "Quantity": round(float(sim_qty), 8),
-                "Gross_Proceeds": round(float(sim_gross_proc), 2),
-                "Fee": round(float(sim_fee), 2),
+                "Gross_Proceeds": max(sim_gross_proc, 0.01),
+                "Fee": max(sim_fee, 0.0),
                 "Note": sim_note.strip() or "Sell Order",
             }
+            if is_try_input:
+                tx_payload["TRY_Amount"] = -round(float(sim_gross_inp), 2)
+                if sim_fee_inp > 0:
+                    tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
             if sim_fee > 0 and active_ticker in US_STOCK_TICKERS:
                 tx_payload["Fee_Type"] = "US Brokerage Commission"
 
@@ -274,19 +481,32 @@ def render_simulator_tab(
                 min_value=0.000001,
                 value=0.015000,
                 format="%.8f",
+                key=f"tm_drip_qty_{key_ns}",
             )
-            sim_div = c2.number_input(
-                "Dividend Reinvested ($)", min_value=0.01, value=2.50, step=0.50
+            ccy_lbl = "₺" if is_try_input else "$"
+            sim_div_inp = c2.number_input(
+                f"Dividend Reinvested ({ccy_lbl})",
+                min_value=0.01,
+                value=round(2.50 * (fx_used if is_try_input else 1.0), 2),
+                step=0.50,
+                key=f"tm_drip_div_{key_ns}_{entry_ccy_choice}",
+            )
+            sim_div_usd = (
+                round(float(sim_div_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_div_inp), 2)
             )
 
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "DRIP",
                 "Quantity": round(float(sim_qty), 8),
-                "Dividend": round(float(sim_div), 2),
+                "Dividend": max(sim_div_usd, 0.01),
                 "Fee": 0.0,
                 "Note": sim_note.strip() or "Dividend Reinvestment (DRIP - $0 Comm.)",
             }
+            if is_try_input:
+                tx_payload["TRY_Amount"] = round(float(sim_div_inp), 2)
 
             sim_rows = run_accounting_engine(
                 {active_ticker: existing_raw + [dict(tx_payload, __sim__=True)]},
@@ -313,73 +533,142 @@ def render_simulator_tab(
 
         else:
             c1, c2 = st.columns(2)
-            sim_div = c1.number_input(
-                "Gross Dividend / Yield ($)", min_value=0.01, value=1.00, step=0.25
+            ccy_lbl = "₺" if is_try_input else "$"
+            sim_div_inp = c1.number_input(
+                f"Gross Dividend / Yield ({ccy_lbl})",
+                min_value=0.01,
+                value=round(1.00 * (fx_used if is_try_input else 1.0), 2),
+                step=0.25,
+                key=f"tm_div_amt_{key_ns}_{entry_ccy_choice}",
             )
-            sim_fee = c2.number_input(
-                "Withholding Tax if Any ($)", min_value=0.0, value=0.0, step=0.10
+            sim_fee_inp = c2.number_input(
+                f"Withholding Tax if Any ({ccy_lbl})",
+                min_value=0.0,
+                value=0.0,
+                step=0.10,
+                key=f"tm_div_fee_{key_ns}_{entry_ccy_choice}",
+            )
+            sim_div_usd = (
+                round(float(sim_div_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_div_inp), 2)
+            )
+            sim_fee_usd = (
+                round(float(sim_fee_inp) / fx_used, 2)
+                if is_try_input
+                else round(float(sim_fee_inp), 2)
             )
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "DIVIDEND",
                 "Quantity": 0.0,
-                "Dividend": round(float(sim_div), 2),
-                "Fee": round(float(sim_fee), 2),
+                "Dividend": max(sim_div_usd, 0.01),
+                "Fee": max(sim_fee_usd, 0.0),
                 "Note": sim_note.strip() or "Cash Dividend / Yield",
             }
+            if is_try_input:
+                tx_payload["TRY_Amount"] = round(float(sim_div_inp), 2)
+                if sim_fee_inp > 0:
+                    tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
 
         if st.button(
             "+ Add Trade Directly to Portfolio",
             type="primary",
             use_container_width=True,
+            key=f"tm_add_commit_btn_{key_ns}",
         ):
-            avail_qty = compute_available_qty(
-                store_data.get("transactions", {}).get(active_ticker, []),
-                as_of_date=str(sim_date),
-            )
-            errs = validate_transaction_entry(
-                active_ticker, tx_payload, available_qty=avail_qty
-            )
-            if errs:
-                st.error("Validation error: " + "; ".join(errs))
+            if active_ticker in ("", "NEW"):
+                st.error("Please enter a valid ticker symbol before adding.")
             else:
-                store_data.setdefault("transactions", {}).setdefault(
-                    active_ticker, []
-                ).append(tx_payload)
-                ok, msg = save_portfolio_store(store_data)
-                clear_market_caches(scope="portfolio")
-                if ok:
-                    st.toast(f"Added {tx_payload['Action']} for {active_ticker} ({msg}).")
+                avail_qty = compute_available_qty(
+                    store_data.get("transactions", {}).get(active_ticker, []),
+                    as_of_date=str(sim_date),
+                )
+                errs = validate_transaction_entry(
+                    active_ticker, tx_payload, available_qty=avail_qty
+                )
+                if not errs:
+                    errs = validate_ticker_ledger_sequence(
+                        active_ticker, existing_raw + [tx_payload]
+                    )
+                if errs:
+                    st.error("Validation error: " + "; ".join(errs))
                 else:
-                    st.toast(f"Added {tx_payload['Action']} to session ({msg}).")
-                st.rerun()
+                    store_data.setdefault("transactions", {}).setdefault(
+                        active_ticker, []
+                    ).append(tx_payload)
+                    if selected_sim_ticker == "+ ADD NEW ASSET":
+                        overrides = store_data.setdefault("asset_overrides", {})
+                        overrides[active_ticker] = {
+                            "name": custom_name or active_ticker,
+                            "short": active_ticker.split(".")[0][:8] or active_ticker[:8],
+                            "asset_class": custom_class,
+                            "native_currency": custom_ccy,
+                            "is_manual": bool(custom_is_manual),
+                        }
+                        if custom_is_manual and custom_init_nav > 0:
+                            store_data.setdefault("manual_prices", {})[active_ticker] = {
+                                "price": round(custom_init_nav, 6),
+                                "currency": custom_ccy,
+                                "updated_at": str(sim_date),
+                            }
+                    ok, msg = persist_workspace_store(store_data, workspace_mode)
+                    _bump_store_rev(store_rev)
+                    clear_market_caches(scope="portfolio")
+                    if ok:
+                        st.toast(f"Added {tx_payload['Action']} for {active_ticker} ({msg}).")
+                    else:
+                        st.toast(f"Added {tx_payload['Action']} to session ({msg}).")
+                    st.rerun()
 
     with sim_col2:
-        st.markdown("##### 2. Live Store Status & JSON Entry")
-        disk_store = load_portfolio_store()
-        disk_count = sum(len(v) for v in disk_store["transactions"].values())
+        st.markdown("##### 2. Active Workspace Status & JSON Preview")
         sess_count = sum(len(v) for v in store_data.get("transactions", {}).values())
+        n_inst = len(store_data.get("transactions", {}))
 
-        st.success(
-            f"Active Ledger: **{sess_count} transactions** across **{len(store_data.get('transactions', {}))} instruments** (stored in `data/portfolio_data.json`)."
-        )
-
-        if sess_count != disk_count:
-            st.warning(
-                f"Session has {sess_count} transactions vs. {disk_count} on disk."
+        if str(workspace_mode).upper() == "PERSONAL":
+            st.success(
+                f"Personal Vault: **{sess_count} transactions** across **{n_inst} instruments**."
             )
-
-        if st.button("Reset Session to Disk File", use_container_width=True):
-            st.session_state["portfolio_store"] = load_portfolio_store()
-            clear_market_caches(scope="portfolio")
-            st.rerun()
+            if st.button(
+                "Reload Personal Vault from Storage",
+                use_container_width=True,
+                key=f"tm_reload_personal_{key_ns}",
+            ):
+                reloaded, src_lbl = load_personal_workspace_store()
+                st.session_state["personal_store"] = reloaded
+                st.session_state["portfolio_store"] = reloaded
+                st.session_state["personal_source"] = src_lbl
+                _bump_store_rev(store_rev)
+                clear_market_caches(scope="portfolio")
+                st.rerun()
+        else:
+            st.info(
+                f"Demo Showcase: **{sess_count} transactions** across **{n_inst} instruments** (changes stay in your browser session)."
+            )
+            if st.button(
+                "Reset Demo Data to Default",
+                use_container_width=True,
+                key=f"tm_reset_demo_{key_ns}",
+            ):
+                fresh_demo = build_demo_portfolio_store()
+                st.session_state["demo_store"] = fresh_demo
+                st.session_state["portfolio_store"] = fresh_demo
+                _bump_store_rev(store_rev)
+                clear_market_caches(scope="portfolio")
+                st.rerun()
 
         preview_payload = dict(tx_payload)
         if mask_preview_qty:
             preview_payload["Quantity"] = PRIVACY_MASK
 
+        target_lbl = (
+            "Personal Vault"
+            if str(workspace_mode).upper() == "PERSONAL"
+            else "Session Demo Store"
+        )
         st.code(
-            f"// Target: data/portfolio_data.json -> transactions['{active_ticker}']\n"
+            f"// Target: {target_lbl} -> transactions['{active_ticker}']\n"
             + json.dumps(preview_payload, indent=2, ensure_ascii=False),
             language="json",
         )
@@ -387,7 +676,441 @@ def render_simulator_tab(
         st.markdown("---")
         st.markdown("##### How It Works")
         st.markdown(
-            "1. **Pre-Trade Impact:** Test a buy, sell, DRIP, or cash dividend on the left to inspect its effect on your cost basis and realized P/L.\n"
-            "2. **One-Click Portfolio Commit:** Click **+ Add Trade Directly to Portfolio** to append the entry straight into `data/portfolio_data.json` and update all 8 tabs immediately.\n"
-            "3. **Cloud Safe Backup:** In read-only cloud deployments, changes remain live in your session and can be exported from **Ledger & Reports**."
+            "1. **Pre-Trade Impact:** Test a buy, sell, DRIP, or dividend (in USD or TRY) on the left to inspect its impact on cost basis and realized P/L.\n"
+            "2. **Dynamic Tickers & TEFAS:** Choose **+ Enter New Stock / ETF / TEFAS Symbol** to track any new asset, optionally using Manual / TEFAS NAV pricing.\n"
+            "3. **Full Edit & Delete:** Switch to **Edit / Delete Trade** or **Manual / TEFAS Prices** above to amend historical entries with full oversell protection."
+        )
+
+
+def _render_edit_delete_trade_view(
+    store_data: dict,
+    privacy_mode: bool,
+    workspace_mode: str,
+    store_rev: int,
+    names_map: dict,
+) -> None:
+    key_ns = f"{workspace_mode}_{store_rev}"
+    tx_map = store_data.get("transactions", {})
+    tickers_with_txs = [t for t, lst in tx_map.items() if lst]
+
+    if not tickers_with_txs:
+        st.info("No transactions recorded in the active workspace yet.")
+        return
+
+    st.markdown("##### Edit or Delete Historical Transaction")
+    st.caption(
+        "Edits and deletions automatically verify chronological share balances so later SELL orders cannot oversell."
+    )
+
+    c_pick1, c_pick2 = st.columns([1.0, 1.4])
+    ed_ticker = c_pick1.selectbox(
+        "Instrument",
+        options=tickers_with_txs,
+        format_func=lambda x: names_map.get(x, x),
+        key=f"tm_ed_tkr_{key_ns}",
+    )
+    raw_list = tx_map.get(ed_ticker, [])
+    newest_first_indices = sorted(
+        range(len(raw_list)),
+        key=lambda idx: (str(raw_list[idx].get("Date", "")), idx),
+        reverse=True,
+    )
+
+    def _fmt_tx_entry(idx: int) -> str:
+        t = raw_list[idx]
+        act = str(t.get("Action", "BUY")).upper()
+        dt = t.get("Date", "")
+        if privacy_mode:
+            return f"#{idx + 1} · {dt} · {act} · ({PRIVACY_MASK})"
+        qty = float(t.get("Quantity", 0.0))
+        note = str(t.get("Note", ""))[:28]
+        return f"#{idx + 1} · {dt} · {act} · Qty {qty:,.4f} · {note}"
+
+    sel_idx = c_pick2.selectbox(
+        "Transaction Entry",
+        options=newest_first_indices,
+        format_func=_fmt_tx_entry,
+        key=f"tm_ed_idx_{key_ns}_{ed_ticker}",
+    )
+    cur_tx = raw_list[sel_idx]
+    entry_ns = f"{key_ns}_{ed_ticker}_{sel_idx}"
+
+    action_opts = ["BUY", "SELL", "DRIP", "DIVIDEND"]
+    cur_action = str(cur_tx.get("Action", "BUY")).upper()
+    ed_action = st.selectbox(
+        "Transaction Action",
+        options=action_opts,
+        index=action_opts.index(cur_action) if cur_action in action_opts else 0,
+        key=f"tm_ed_action_{entry_ns}",
+    )
+    form_ns = f"{entry_ns}_{ed_action}"
+
+    with st.form(f"tm_ed_form_{form_ns}"):
+        r1, r2, r3 = st.columns(3)
+        ed_date = r1.date_input(
+            "Date",
+            value=_parse_date_safe(cur_tx.get("Date", "")),
+            key=f"tm_ed_date_{form_ns}",
+        )
+        ed_fee = r2.number_input(
+            "Fee / Tax ($)",
+            min_value=0.0,
+            value=max(0.0, float(cur_tx.get("Fee", 0.0) or 0.0)),
+            step=0.1,
+            format="%.2f",
+            key=f"tm_ed_fee_{form_ns}",
+        )
+        raw_try_val = cur_tx.get("TRY_Amount")
+        ed_try_amt = r3.number_input(
+            "Original TRY Amount (0 = None)",
+            min_value=0.0,
+            value=abs(float(raw_try_val)) if raw_try_val is not None else 0.0,
+            step=50.0,
+            format="%.2f",
+            key=f"tm_ed_try_{form_ns}",
+        )
+
+        r4, r5 = st.columns(2)
+        if ed_action == "DIVIDEND":
+            ed_qty = 0.0
+            r4.number_input(
+                "Quantity (Fixed 0 for Cash Dividend)",
+                min_value=0.0,
+                max_value=0.0,
+                value=0.0,
+                disabled=True,
+                key=f"tm_ed_qty_zero_{form_ns}",
+            )
+        else:
+            ed_qty = r4.number_input(
+                "Quantity / Units",
+                min_value=0.000001,
+                value=max(0.000001, abs(float(cur_tx.get("Quantity", 1.0) or 1.0))),
+                step=0.1,
+                format="%.6f",
+                key=f"tm_ed_qty_{form_ns}",
+            )
+
+        if ed_action == "BUY":
+            def_gross = float(
+                cur_tx.get("Gross_Amount", cur_tx.get("Cost_Basis", 10.0)) or 10.0
+            )
+            ed_gross = r5.number_input(
+                "Gross Amount ($)",
+                min_value=0.01,
+                value=max(0.01, def_gross),
+                step=10.0,
+                format="%.2f",
+                key=f"tm_ed_gross_{form_ns}",
+            )
+            ed_div = 0.0
+        elif ed_action == "SELL":
+            def_proc = float(
+                cur_tx.get("Gross_Proceeds", 0.0)
+                or (
+                    float(cur_tx.get("Net_Proceeds", 0.0) or 0.0)
+                    + float(cur_tx.get("Fee", 0.0) or 0.0)
+                )
+                or 10.0
+            )
+            ed_gross = r5.number_input(
+                "Gross Proceeds ($)",
+                min_value=0.01,
+                value=max(0.01, def_proc),
+                step=10.0,
+                format="%.2f",
+                key=f"tm_ed_proc_{form_ns}",
+            )
+            ed_div = 0.0
+        else:
+            ed_gross = 0.0
+            ed_div = r5.number_input(
+                "Dividend ($)",
+                min_value=0.01,
+                value=max(0.01, float(cur_tx.get("Dividend", 1.0) or 1.0)),
+                step=0.5,
+                format="%.2f",
+                key=f"tm_ed_div_{form_ns}",
+            )
+
+        r7, r8 = st.columns([1.0, 1.5])
+        ed_fee_type = r7.text_input(
+            "Fee Category (Optional)",
+            value=str(cur_tx.get("Fee_Type", "") or ""),
+            key=f"tm_ed_feetype_{form_ns}",
+        ).strip()
+        ed_note = r8.text_input(
+            "Note",
+            value=str(cur_tx.get("Note", "") or ""),
+            key=f"tm_ed_note_{form_ns}",
+        ).strip()
+
+        if st.form_submit_button("Save Transaction Edit", type="primary", use_container_width=True):
+            updated_tx = {
+                "Date": ed_date.strftime("%Y-%m-%d"),
+                "Action": ed_action,
+                "Quantity": round(float(ed_qty), 8),
+                "Fee": round(float(ed_fee), 2),
+                "Note": ed_note or f"{ed_action.title()} Order",
+            }
+            if ed_action == "BUY":
+                updated_tx["Gross_Amount"] = round(float(ed_gross), 2)
+            elif ed_action == "SELL":
+                updated_tx["Gross_Proceeds"] = round(float(ed_gross), 2)
+            else:
+                updated_tx["Dividend"] = round(float(ed_div), 2)
+
+            if ed_fee_type:
+                updated_tx["Fee_Type"] = ed_fee_type
+            if ed_try_amt > 0:
+                updated_tx["TRY_Amount"] = (
+                    -round(float(ed_try_amt), 2)
+                    if ed_action == "SELL"
+                    else round(float(ed_try_amt), 2)
+                )
+            if cur_tx.get("Fee_TRY") is not None:
+                updated_tx["Fee_TRY"] = float(cur_tx["Fee_TRY"])
+
+            new_tx_map, errs = update_transaction_entry(
+                tx_map, ed_ticker, sel_idx, updated_tx
+            )
+            if errs:
+                for er in errs:
+                    st.error(er)
+            else:
+                store_data["transactions"] = new_tx_map
+                ok, msg = persist_workspace_store(store_data, workspace_mode)
+                _bump_store_rev(store_rev)
+                clear_market_caches(scope="portfolio")
+                st.toast(f"Transaction updated ({msg}).")
+                st.rerun()
+
+    if st.button(
+        "Delete Selected Transaction",
+        use_container_width=True,
+        key=f"tm_del_tx_{entry_ns}",
+    ):
+        new_tx_map, errs = delete_transaction_entry(tx_map, ed_ticker, sel_idx)
+        if errs:
+            for er in errs:
+                st.error(er)
+        else:
+            store_data["transactions"] = new_tx_map
+            ok, msg = persist_workspace_store(store_data, workspace_mode)
+            _bump_store_rev(store_rev)
+            clear_market_caches(scope="portfolio")
+            st.toast(f"Transaction deleted ({msg}).")
+            st.rerun()
+
+
+def _render_manual_prices_view(
+    store_data: dict,
+    workspace_mode: str,
+    store_rev: int,
+    meta_map: dict,
+    names_map: dict,
+) -> None:
+    key_ns = f"{workspace_mode}_{store_rev}"
+    tx_map = store_data.get("transactions", {})
+    manual_prices = store_data.setdefault("manual_prices", {})
+    overrides = store_data.setdefault("asset_overrides", {})
+
+    st.markdown("##### Manual / TEFAS NAV Pricing & Asset Overrides")
+    st.caption(
+        "Use this section for TEFAS mutual funds (e.g. `TLY`) or unquoted private holdings where Yahoo Finance does not return live quotes."
+    )
+
+    if manual_prices:
+        m_rows = []
+        for tkr, info in manual_prices.items():
+            m_val = float(info.get("price", info.get("Price", 0.0)) or 0.0)
+            m_ccy = str(info.get("currency", info.get("Currency", "TRY")) or "TRY").upper()
+            m_upd = str(info.get("updated_at", info.get("Updated", "-")) or "-")
+            m_rows.append(
+                {
+                    "Ticker": tkr,
+                    "Asset": names_map.get(tkr, tkr),
+                    "Price": m_val,
+                    "Currency": m_ccy,
+                    "Updated": m_upd,
+                    "Manual Only": bool(
+                        resolve_ticker_meta(tkr, overrides).get("is_manual", False)
+                    ),
+                }
+            )
+        st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info(
+            "No custom manual prices set yet. Assets without Yahoo Finance quotes automatically value at Average Cost until you enter a NAV below."
+        )
+
+    c_m1, c_m2 = st.columns([1.3, 1.0])
+    with c_m1:
+        known_candidates = [
+            t
+            for t in dict.fromkeys(list(tx_map.keys()) + list(manual_prices.keys()))
+            if t != "USD_NEMA"
+        ]
+        pick_opts = known_candidates + ["+ CUSTOM SYMBOL"]
+        sel_m = st.selectbox(
+            "Select Ticker",
+            options=pick_opts,
+            format_func=lambda x: names_map.get(x, x)
+            if x != "+ CUSTOM SYMBOL"
+            else "+ Enter Another Ticker",
+            key=f"tm_man_pick_{key_ns}",
+        )
+        if sel_m == "+ CUSTOM SYMBOL":
+            m_ticker = (
+                st.text_input("Symbol Code", value="TLY", key=f"tm_man_custom_{key_ns}")
+                .upper()
+                .strip()
+            )
+        else:
+            m_ticker = sel_m
+
+        cur_meta = resolve_ticker_meta(m_ticker, overrides) if m_ticker else {}
+        existing_entry = manual_prices.get(m_ticker, {}) if m_ticker else {}
+        def_price = float(
+            existing_entry.get("price", existing_entry.get("Price", 0.0)) or 1.0
+        )
+        def_ccy = str(
+            existing_entry.get(
+                "currency",
+                existing_entry.get("Currency", cur_meta.get("native_currency", "TRY")),
+            )
+            or "TRY"
+        ).upper()
+        def_manual_only = bool(cur_meta.get("is_manual", False))
+
+        with st.form(f"tm_man_form_{key_ns}_{m_ticker}"):
+            p1, p2 = st.columns(2)
+            new_nav = p1.number_input(
+                "Current Price / Fund NAV",
+                min_value=0.0001,
+                value=max(0.0001, def_price),
+                step=1.0,
+                format="%.4f",
+                key=f"tm_man_val_{key_ns}_{m_ticker}",
+            )
+            ccy_list = ["USD", "TRY"]
+            new_ccy = p2.selectbox(
+                "Price Currency",
+                options=ccy_list,
+                index=ccy_list.index(def_ccy) if def_ccy in ccy_list else 1,
+                key=f"tm_man_ccy_{key_ns}_{m_ticker}",
+            )
+            mark_manual = st.checkbox(
+                "Mark as Manual / TEFAS Asset (Skip Yahoo Finance fetch)",
+                value=def_manual_only,
+                key=f"tm_man_flag_{key_ns}_{m_ticker}",
+            )
+            if st.form_submit_button("Save Manual Price", type="primary", use_container_width=True):
+                if not m_ticker:
+                    st.error("Enter a valid symbol code.")
+                else:
+                    manual_prices[m_ticker] = {
+                        "price": round(float(new_nav), 6),
+                        "currency": new_ccy,
+                        "updated_at": datetime.now(TZ_TR).strftime("%Y-%m-%d"),
+                    }
+                    ov_base = dict(cur_meta)
+                    ov_base["is_manual"] = bool(mark_manual)
+                    ov_base["native_currency"] = new_ccy
+                    overrides[m_ticker] = ov_base
+                    ok, msg = persist_workspace_store(store_data, workspace_mode)
+                    _bump_store_rev(store_rev)
+                    clear_market_caches(scope="portfolio")
+                    st.toast(f"Saved manual price for {m_ticker} ({msg}).")
+                    st.rerun()
+
+    with c_m2:
+        st.markdown("##### Remove Manual Override")
+        if manual_prices:
+            rem_m = st.selectbox(
+                "Select Manual Price to Remove",
+                options=list(manual_prices.keys()),
+                format_func=lambda x: (
+                    f"{x} ("
+                    f"{manual_prices[x].get('price', manual_prices[x].get('Price', 0.0))} "
+                    f"{manual_prices[x].get('currency', manual_prices[x].get('Currency', 'TRY'))})"
+                ),
+                key=f"tm_man_rem_{key_ns}",
+            )
+            if st.button(
+                "Remove Selected Manual Price",
+                use_container_width=True,
+                key=f"tm_man_del_btn_{key_ns}",
+            ):
+                manual_prices.pop(rem_m, None)
+                ok, msg = persist_workspace_store(store_data, workspace_mode)
+                _bump_store_rev(store_rev)
+                clear_market_caches(scope="portfolio")
+                st.toast(f"Removed manual price for {rem_m} ({msg}).")
+                st.rerun()
+        else:
+            st.caption("No saved manual prices to remove.")
+
+
+def render_simulator_tab(
+    portfolio_transactions: dict,
+    store_data: dict,
+    df: pd.DataFrame,
+    fx_multiplier: float,
+    cost_method: str = "WAC",
+    privacy_mode: bool = False,
+    workspace_mode: str = "DEMO",
+    store_rev: int = 0,
+    usd_try_rate: float = DEFAULT_USD_TRY_FALLBACK,
+    asset_metadata: dict | None = None,
+) -> None:
+    """Render Tab 7: Trade Manager, Live Cost Simulator, Historical CRUD & Manual/TEFAS Pricing."""
+    st.markdown("#### Trade Manager, Ledger Editor & Cost Simulator")
+    st.caption(
+        "Simulate & commit BUY / SELL / DRIP / DIVIDEND trades in USD or TRY, edit/delete historical entries safely, or maintain manual/TEFAS NAV prices."
+    )
+
+    meta_map = asset_metadata or {}
+    names_map = {**ASSET_NAMES, **{k: v.get("name", k) for k, v in meta_map.items()}}
+
+    view_mode = st.radio(
+        "Trade Manager Mode",
+        options=[
+            "Add / Simulate Trade",
+            "Edit / Delete Trade",
+            "Manual / TEFAS Prices",
+        ],
+        horizontal=True,
+        key=f"tm_view_mode_{workspace_mode}",
+    )
+
+    if view_mode == "Edit / Delete Trade":
+        _render_edit_delete_trade_view(
+            store_data=store_data,
+            privacy_mode=privacy_mode,
+            workspace_mode=workspace_mode,
+            store_rev=store_rev,
+            names_map=names_map,
+        )
+    elif view_mode == "Manual / TEFAS Prices":
+        _render_manual_prices_view(
+            store_data=store_data,
+            workspace_mode=workspace_mode,
+            store_rev=store_rev,
+            meta_map=meta_map,
+            names_map=names_map,
+        )
+    else:
+        _render_add_trade_view(
+            portfolio_transactions=portfolio_transactions,
+            store_data=store_data,
+            df=df,
+            fx_multiplier=fx_multiplier,
+            cost_method=cost_method,
+            privacy_mode=privacy_mode,
+            workspace_mode=workspace_mode,
+            store_rev=store_rev,
+            usd_try_rate=usd_try_rate,
+            meta_map=meta_map,
+            names_map=names_map,
         )

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -10,7 +10,12 @@ from core.rebalance import (
     compute_exposure_breakdown,
     compute_rebalance_plan,
 )
-from data.store import DEFAULT_TARGET_ALLOCATION, save_portfolio_store
+from data.store import (
+    DEFAULT_TARGET_ALLOCATION,
+    delete_cash_entry,
+    update_cash_entry,
+)
+from services.workspace import persist_workspace_store
 from ui.charts import (
     apply_dark_plotly_theme,
     render_chart_card_header,
@@ -36,6 +41,13 @@ def _style_cash_type(val) -> str:
     return ""
 
 
+def _parse_date_safe(date_str: str) -> date:
+    try:
+        return datetime.strptime(str(date_str), "%Y-%m-%d").date()
+    except Exception:
+        return datetime.now(TZ_TR).date()
+
+
 def render_cash_rebalance_tab(
     df: pd.DataFrame,
     store_data: dict,
@@ -43,10 +55,15 @@ def render_cash_rebalance_tab(
     usd_try_rate: float,
     curr_symbol: str,
     privacy_mode: bool,
+    workspace_mode: str = "DEMO",
+    store_rev: int = 0,
+    asset_metadata: dict | None = None,
 ) -> None:
     """Render Tab 5: Cash Ledger, Asset Class & FX Exposure, and Rebalance Calculator."""
     st.markdown("#### Cash Account, FX Exposure & Portfolio Rebalance")
 
+    key_ns = f"{workspace_mode}_{store_rev}"
+    meta_map = asset_metadata or ASSET_METADATA
     cash_ledger = store_data.get("cash_ledger", [])
     cash_summary = compute_cash_balances(cash_ledger, usd_try_rate)
 
@@ -60,11 +77,11 @@ def render_cash_rebalance_tab(
     )
 
     exp = compute_exposure_breakdown(
-        df=df,
+        df=df if df is not None else pd.DataFrame(),
         cash_summary=cash_summary,
         fx_multiplier=fx_multiplier,
         usd_try_rate=usd_try_rate,
-        asset_metadata=ASSET_METADATA,
+        asset_metadata=meta_map,
     )
     df_class = exp["asset_class_df"]
     df_ccy = exp["currency_df"]
@@ -185,7 +202,7 @@ def render_cash_rebalance_tab(
                 max_value=100.0,
                 value=default_w,
                 step=5.0,
-                key=f"tgt_w_{cls_name}",
+                key=f"tgt_w_{key_ns}_{cls_name}",
             )
         )
 
@@ -198,6 +215,7 @@ def render_cash_rebalance_tab(
             value=0.0,
             step=100.0,
             format="%.2f",
+            key=f"reb_cash_deploy_{key_ns}",
         )
     with ctrl2:
         st.markdown('<div style="height:28px;"></div>', unsafe_allow_html=True)
@@ -205,6 +223,7 @@ def render_cash_rebalance_tab(
             "Buy-Only Rebalance (No Sells)",
             value=False,
             help="Allocates only new cash toward underweight classes without generating sell orders.",
+            key=f"reb_buy_only_{key_ns}",
         )
     with ctrl3:
         st.markdown('<div style="height:28px;"></div>', unsafe_allow_html=True)
@@ -214,9 +233,13 @@ def render_cash_rebalance_tab(
             st.warning(f"Target Total: {weight_sum:.1f}% (auto-normalized to 100%)")
     with ctrl4:
         st.markdown('<div style="height:28px;"></div>', unsafe_allow_html=True)
-        if st.button("Save Target Weights", use_container_width=True):
+        if st.button(
+            "Save Target Weights",
+            use_container_width=True,
+            key=f"reb_save_tgt_{key_ns}",
+        ):
             store_data["target_allocation"] = edited_targets
-            ok, msg = save_portfolio_store(store_data)
+            ok, msg = persist_workspace_store(store_data, workspace_mode)
             if ok:
                 st.toast(f"Target weights saved ({msg}).")
             else:
@@ -349,22 +372,39 @@ def render_cash_rebalance_tab(
             "No cash deposits or withdrawals recorded yet. Record idle USD/TRY brokerage cash below to include it in total account weight and rebalance planning."
         )
 
-    with st.expander("Record Cash Deposit / Withdrawal / Manage Cash Entries", expanded=False):
-        c_col1, c_col2 = st.columns([1.3, 1.0])
+    with st.expander("Record Cash Deposit / Withdrawal / Edit or Delete Cash Entries", expanded=False):
+        c_col1, c_col2 = st.columns([1.15, 1.15])
         with c_col1:
-            with st.form("cash_entry_form"):
+            with st.form(f"cash_entry_form_{key_ns}"):
                 st.markdown("##### Record Cash Entry")
                 r1, r2, r3 = st.columns(3)
-                c_date = r1.date_input("Date", value=datetime.now(TZ_TR).date())
-                c_type = r2.selectbox(
-                    "Type", options=["DEPOSIT", "WITHDRAWAL", "INTEREST"]
+                c_date = r1.date_input(
+                    "Date",
+                    value=datetime.now(TZ_TR).date(),
+                    key=f"cash_add_date_{key_ns}",
                 )
-                c_ccy = r3.selectbox("Currency", options=["USD", "TRY"])
+                c_type = r2.selectbox(
+                    "Type",
+                    options=["DEPOSIT", "WITHDRAWAL", "INTEREST"],
+                    key=f"cash_add_type_{key_ns}",
+                )
+                c_ccy = r3.selectbox(
+                    "Currency",
+                    options=["USD", "TRY"],
+                    key=f"cash_add_ccy_{key_ns}",
+                )
                 r4, r5 = st.columns([1.0, 1.4])
                 c_amt = r4.number_input(
-                    "Amount", min_value=0.01, value=500.0, step=50.0, format="%.2f"
+                    "Amount",
+                    min_value=0.01,
+                    value=500.0,
+                    step=50.0,
+                    format="%.2f",
+                    key=f"cash_add_amt_{key_ns}",
                 )
-                c_note = r5.text_input("Note (Optional)", value="")
+                c_note = r5.text_input(
+                    "Note (Optional)", value="", key=f"cash_add_note_{key_ns}"
+                )
                 if st.form_submit_button("Add Cash Entry", use_container_width=True):
                     new_entry = {
                         "Date": c_date.strftime("%Y-%m-%d"),
@@ -374,7 +414,10 @@ def render_cash_rebalance_tab(
                         "Note": c_note.strip() or f"{c_type.title()} ({c_ccy})",
                     }
                     store_data.setdefault("cash_ledger", []).append(new_entry)
-                    ok, msg = save_portfolio_store(store_data)
+                    ok, msg = persist_workspace_store(store_data, workspace_mode)
+                    st.session_state["store_rev"] = (
+                        int(st.session_state.get("store_rev", store_rev)) + 1
+                    )
                     if ok:
                         st.toast(f"Cash entry recorded ({msg}).")
                     else:
@@ -382,15 +425,122 @@ def render_cash_rebalance_tab(
                     st.rerun()
 
         with c_col2:
-            st.markdown("##### Manage Existing Entries")
+            st.markdown("##### Edit or Delete Cash Entry")
             if cash_ledger:
-                if st.button("Remove Last Cash Entry", use_container_width=True):
-                    store_data["cash_ledger"].pop()
-                    save_portfolio_store(store_data)
-                    st.rerun()
-                if st.button("Clear All Cash Entries", use_container_width=True):
-                    store_data["cash_ledger"] = []
-                    save_portfolio_store(store_data)
-                    st.rerun()
+                newest_indices = list(range(len(cash_ledger) - 1, -1, -1))
+                type_opts = ["DEPOSIT", "WITHDRAWAL", "INTEREST"]
+                ccy_opts = ["USD", "TRY"]
+
+                def _fmt_cash_opt(idx: int) -> str:
+                    e = cash_ledger[idx]
+                    sym = "₺" if e.get("Currency") == "TRY" else "$"
+                    amt_txt = (
+                        PRIVACY_MASK
+                        if privacy_mode
+                        else f"{sym}{float(e.get('Amount', 0.0)):,.2f}"
+                    )
+                    return f"#{idx + 1} · {e.get('Date', '')} · {e.get('Type', '')} · {amt_txt}"
+
+                sel_idx = st.selectbox(
+                    "Select Cash Entry",
+                    options=newest_indices,
+                    format_func=_fmt_cash_opt,
+                    key=f"cash_sel_idx_{key_ns}",
+                )
+                cur_e = cash_ledger[sel_idx]
+                edit_ns = f"{key_ns}_{sel_idx}"
+                with st.form(f"cash_edit_form_{edit_ns}"):
+                    e1, e2, e3 = st.columns(3)
+                    cur_t = str(cur_e.get("Type", "DEPOSIT")).upper()
+                    cur_c = str(cur_e.get("Currency", "USD")).upper()
+                    ed_date = e1.date_input(
+                        "Date",
+                        value=_parse_date_safe(cur_e.get("Date", "")),
+                        key=f"cash_ed_date_{edit_ns}",
+                    )
+                    ed_type = e2.selectbox(
+                        "Type",
+                        options=type_opts,
+                        index=type_opts.index(cur_t) if cur_t in type_opts else 0,
+                        key=f"cash_ed_type_{edit_ns}",
+                    )
+                    ed_ccy = e3.selectbox(
+                        "Currency",
+                        options=ccy_opts,
+                        index=ccy_opts.index(cur_c) if cur_c in ccy_opts else 0,
+                        key=f"cash_ed_ccy_{edit_ns}",
+                    )
+                    e4, e5 = st.columns([1.0, 1.4])
+                    ed_amt = e4.number_input(
+                        "Amount",
+                        min_value=0.01,
+                        value=max(0.01, float(cur_e.get("Amount", 1.0))),
+                        step=50.0,
+                        format="%.2f",
+                        key=f"cash_ed_amt_{edit_ns}",
+                    )
+                    ed_note = e5.text_input(
+                        "Note",
+                        value=str(cur_e.get("Note", "")),
+                        key=f"cash_ed_note_{edit_ns}",
+                    )
+                    if st.form_submit_button("Save Cash Edit", use_container_width=True):
+                        updated_e = {
+                            "Date": ed_date.strftime("%Y-%m-%d"),
+                            "Type": ed_type,
+                            "Currency": ed_ccy,
+                            "Amount": round(float(ed_amt), 2),
+                            "Note": ed_note.strip() or f"{ed_type.title()} ({ed_ccy})",
+                        }
+                        new_ledger, errs = update_cash_entry(
+                            cash_ledger, sel_idx, updated_e
+                        )
+                        if errs:
+                            for er in errs:
+                                st.error(er)
+                        else:
+                            store_data["cash_ledger"] = new_ledger
+                            ok, msg = persist_workspace_store(store_data, workspace_mode)
+                            st.session_state["store_rev"] = (
+                                int(st.session_state.get("store_rev", store_rev)) + 1
+                            )
+                            st.toast(f"Cash entry updated ({msg}).")
+                            st.rerun()
+
+                d_col1, d_col2 = st.columns(2)
+                with d_col1:
+                    if st.button(
+                        "Delete Selected Entry",
+                        use_container_width=True,
+                        key=f"cash_del_sel_{key_ns}",
+                    ):
+                        new_ledger, errs = delete_cash_entry(cash_ledger, sel_idx)
+                        if errs:
+                            st.error("; ".join(errs))
+                        else:
+                            store_data["cash_ledger"] = new_ledger
+                            ok, msg = persist_workspace_store(store_data, workspace_mode)
+                            st.session_state["store_rev"] = (
+                                int(st.session_state.get("store_rev", store_rev)) + 1
+                            )
+                            st.toast(f"Cash entry deleted ({msg}).")
+                            st.rerun()
+                with d_col2:
+                    confirm_clear = st.checkbox(
+                        "Confirm clear all",
+                        key=f"cash_clear_confirm_{key_ns}",
+                    )
+                    if st.button(
+                        "Clear All Cash Entries",
+                        disabled=not confirm_clear,
+                        use_container_width=True,
+                        key=f"cash_clear_all_{key_ns}",
+                    ):
+                        store_data["cash_ledger"] = []
+                        persist_workspace_store(store_data, workspace_mode)
+                        st.session_state["store_rev"] = (
+                            int(st.session_state.get("store_rev", store_rev)) + 1
+                        )
+                        st.rerun()
             else:
                 st.caption("Cash ledger is currently empty.")

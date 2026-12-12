@@ -46,11 +46,15 @@ def _pdf_safe(text) -> str:
 
 
 def _extract_fee_rows(
-    portfolio_transactions: dict, fx_multiplier: float, privacy_mode: bool
+    portfolio_transactions: dict,
+    fx_multiplier: float,
+    privacy_mode: bool,
+    asset_names: dict | None = None,
 ) -> list[dict]:
+    names_map = asset_names or ASSET_NAMES
     rows = []
     for ticker, txs in portfolio_transactions.items():
-        asset = ASSET_NAMES.get(ticker, ticker)
+        asset = names_map.get(ticker, ticker)
         for tx in txs:
             f_usd = float(tx.get("Fee", 0.0))
             f_try = tx.get("Fee_TRY", None)
@@ -110,6 +114,7 @@ def generate_excel_report(
     cost_method: str,
     usd_try_rate: float,
     privacy_mode: bool = False,
+    asset_names: dict | None = None,
 ) -> bytes:
     """Generate a formatted 5-sheet Excel (.xlsx) portfolio & tax workbook."""
     wb = Workbook()
@@ -204,7 +209,9 @@ def generate_excel_report(
     # 3. Tax & Fees
     ws_tax = wb.create_sheet("Tax & Fees")
     ws_tax.append(["Date", "Ticker", "Asset", "Category", f"Amount ({curr_symbol})", "Original TRY", "Details"])
-    for fr in _extract_fee_rows(portfolio_transactions, fx_multiplier, privacy_mode):
+    for fr in _extract_fee_rows(
+        portfolio_transactions, fx_multiplier, privacy_mode, asset_names=asset_names
+    ):
         ws_tax.append(
             [
                 fr["Date"],
@@ -237,8 +244,9 @@ def generate_excel_report(
         ]
     )
     tx_items = []
+    names_map = asset_names or ASSET_NAMES
     for tkr, txs in portfolio_transactions.items():
-        asset = ASSET_NAMES.get(tkr, tkr)
+        asset = names_map.get(tkr, tkr)
         for tx in txs:
             tx_items.append((tkr, asset, tx))
     tx_items.sort(key=lambda x: x[2]["Date"], reverse=True)
@@ -294,6 +302,7 @@ def generate_pdf_statement(
     cost_method: str,
     usd_try_rate: float,
     privacy_mode: bool = False,
+    asset_names: dict | None = None,
 ) -> bytes:
     """Generate an executive A4 PDF Portfolio & Tax Statement."""
     pdf = FPDF(orientation="P", unit="mm", format="A4")
@@ -403,7 +412,9 @@ def generate_pdf_statement(
 
     pdf.ln(5)
     _section_title("3. TAX & COMMISSION SUMMARY")
-    fee_rows = _extract_fee_rows(portfolio_transactions, fx_multiplier, privacy_mode)
+    fee_rows = _extract_fee_rows(
+        portfolio_transactions, fx_multiplier, privacy_mode, asset_names=asset_names
+    )
     by_cat: dict[str, float] = {}
     for tkr, txs in portfolio_transactions.items():
         for tx in txs:

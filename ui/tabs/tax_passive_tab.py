@@ -20,15 +20,17 @@ def render_tax_passive_tab(
     fx_multiplier: float,
     curr_symbol: str,
     privacy_mode: bool,
+    asset_names: dict | None = None,
 ) -> None:
     """Render Tab 6: Withholding tax, commissions, WAC vs FIFO comparison & passive income."""
     st.markdown("#### Tax (Withholding), Commissions & Passive Income Analytics")
 
+    names_map = asset_names or ASSET_NAMES
     fee_records = []
     passive_records = []
 
     for ticker, txs in portfolio_transactions.items():
-        asset_label = ASSET_NAMES.get(ticker, ticker)
+        asset_label = names_map.get(ticker, ticker)
         for tx in txs:
             f_usd = tx.get("Fee", 0.0)
             f_try = tx.get("Fee_TRY", None)
