@@ -1,7 +1,10 @@
 from datetime import date, datetime, timezone
+import io
 import math
 import pathlib
+import tempfile
 import unittest
+from openpyxl import load_workbook
 import pandas as pd
 
 from config.settings import ASSET_NAMES, RISK_FREE_RATE
@@ -30,6 +33,14 @@ from core.indicators import (
     compute_sma,
 )
 from core.market_hours import get_market_statuses
+from core.rebalance import compute_cash_balances, compute_rebalance_plan
+from core.reports import generate_excel_report, generate_pdf_statement
+from data.store import (
+    load_portfolio_store,
+    merge_transactions,
+    parse_csv_transactions,
+    save_portfolio_store,
+)
 from data.transactions import RAW_PORTFOLIO_TRANSACTIONS
 from ui.charts import build_sparkline_svg
 
@@ -146,7 +157,6 @@ class SparklineAndKeepAliveTest(unittest.TestCase):
 
 class Phase2AnalyticsAndIndicatorsTest(unittest.TestCase):
     def test_xirr_synthetic_and_real_ledger(self):
-        # Synthetic 365-day +20.0% cash flow
         synth = {
             "TEST": [
                 {"Date": "2025-01-01", "Action": "BUY", "Quantity": 1.0, "Total_Cost": 100.0, "Realized_Profit": 0.0, "Dividend": 0.0},
@@ -156,7 +166,6 @@ class Phase2AnalyticsAndIndicatorsTest(unittest.TestCase):
         self.assertIsNotNone(xirr_synth)
         self.assertAlmostEqual(xirr_synth, 20.0, places=2)
 
-        # Real ledger sanity check
         processed = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS)
         xirr_real = compute_xirr(processed, active_portfolio_value_usd=815.89, as_of_date=date(2026, 12, 12))
         self.assertIsNotNone(xirr_real)
@@ -164,7 +173,6 @@ class Phase2AnalyticsAndIndicatorsTest(unittest.TestCase):
 
     def test_twr_drawdown_and_benchmark_metrics(self):
         idx = pd.date_range("2026-01-01", periods=6, freq="B")
-        # Capital 100; portfolio moves: 100 -> 110 -> 121 -> 108.9 (-10% DD) -> 119.79 -> 131.769
         vals = [100.0, 110.0, 121.0, 108.9, 119.79, 131.769]
         df_hist = pd.DataFrame(
             {
@@ -255,7 +263,6 @@ class Phase2AnalyticsAndIndicatorsTest(unittest.TestCase):
             self.assertEqual(sm["shape"], "arrowDown")
             self.assertEqual(sm["color"], "#FF3B69")
 
-        # Toggling DRIP off leaves only manual BUY & SELL
         markers_no_drip = build_ta_trade_markers(grid_txs, ta_idx, show_buy_sell=True, show_drip=False)
         self.assertFalse(any("DRIP" in m["text"] for m in markers_no_drip))
         self.assertEqual(len(markers_no_drip), 8)
@@ -275,6 +282,182 @@ class Phase2AnalyticsAndIndicatorsTest(unittest.TestCase):
 
         st_watch, _ = classify_watchlist_alert(175.0, 145.0, 200.0)
         self.assertEqual(st_watch, "WATCHING")
+
+
+class Phase3DataFifoRebalanceReportTest(unittest.TestCase):
+    def test_json_store_roundtrip_and_parity(self):
+        store = load_portfolio_store()
+        self.assertEqual(len(store["transactions"]), 16)
+        self.assertEqual(sum(len(v) for v in store["transactions"].values()), 104)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir) / "test_store.json"
+            custom = {
+                "schema_version": 1,
+                "transactions": store["transactions"],
+                "cash_ledger": [{"Date": "2026-12-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 500.0, "Note": "Test"}],
+                "target_allocation": {"US ETF": 60.0, "Cash": 40.0},
+            }
+            ok, _msg = save_portfolio_store(custom, path=tmp_path)
+            self.assertTrue(ok)
+            reloaded = load_portfolio_store(path=tmp_path)
+            self.assertEqual(len(reloaded["cash_ledger"]), 1)
+            self.assertEqual(reloaded["target_allocation"]["US ETF"], 60.0)
+            self.assertEqual(sum(len(v) for v in reloaded["transactions"].values()), 104)
+
+    def test_fifo_vs_wac_engine(self):
+        synth = {
+            "XYZ": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 0.0},
+                {"Date": "2026-02-01", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 400.0, "Fee": 0.0},
+                {"Date": "2026-03-01", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 500.0, "Fee": 0.0},
+            ]
+        }
+        wac = run_accounting_engine(synth, method="WAC")["XYZ"]
+        fifo = run_accounting_engine(synth, method="FIFO")["XYZ"]
+
+        self.assertAlmostEqual(wac[2]["Total_Cost"], -300.0, places=2)
+        self.assertAlmostEqual(wac[2]["Realized_Profit"], 200.0, places=2)
+        self.assertAlmostEqual(fifo[2]["Total_Cost"], -200.0, places=2)
+        self.assertAlmostEqual(fifo[2]["Realized_Profit"], 300.0, places=2)
+
+        # Economic conservation at market price $250/sh: WAC (200 + (500-300)=400), FIFO (300 + (500-400)=400)
+        wac_rem_cost = sum(r["Total_Cost"] for r in wac)
+        fifo_rem_cost = sum(r["Total_Cost"] for r in fifo)
+        self.assertAlmostEqual(wac[2]["Realized_Profit"] + (500.0 - wac_rem_cost), fifo[2]["Realized_Profit"] + (500.0 - fifo_rem_cost), places=2)
+
+        # Real ledger conservation check
+        real_wac = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS, method="WAC")
+        real_fifo = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS, method="FIFO")
+        for tkr in real_wac:
+            self.assertAlmostEqual(real_wac[tkr][-1]["Running_Qty"], real_fifo[tkr][-1]["Running_Qty"], places=8, msg=tkr)
+        self.assertNotAlmostEqual(
+            sum(r["Realized_Profit"] for r in real_wac["GRID"]),
+            sum(r["Realized_Profit"] for r in real_fifo["GRID"]),
+            places=2,
+        )
+
+    def test_csv_importer_and_validation(self):
+        csv_text = (
+            "Tarih;Sembol;İşlem;Adet;Tutar;Komisyon;Not\n"
+            "2026-11-10;AAPL;ALIM;2;450.00;1.50;Test Buy\n"
+            "15.11.2026;AAPL;DRIP;0.01;2.10;0;Test DRIP\n"
+            "2026-11-20;AAPL;DIVIDEND;0;1.25;0;Test Div\n"
+            "2026-12-01;AAPL;SELL;1;240.00;1.50;Test Sell\n"
+            "bad-date;MSFT;BUY;1;100;0;Broken row\n"
+        )
+        parsed, warnings = parse_csv_transactions(csv_text)
+        self.assertIn("AAPL", parsed)
+        self.assertEqual(len(parsed["AAPL"]), 4)
+        self.assertEqual(len(warnings), 1)
+
+        merged, added = merge_transactions({"AAPL": [{"Date": "2026-01-01", "Action": "BUY", "Quantity": 1, "Gross_Amount": 100.0, "Fee": 0.0}]}, parsed)
+        self.assertEqual(added, 4)
+        self.assertEqual(len(merged["AAPL"]), 5)
+
+    def test_cash_and_rebalance_engine(self):
+        cash = compute_cash_balances(
+            [
+                {"Date": "2026-11-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 1000.0},
+                {"Date": "2026-11-05", "Type": "WITHDRAWAL", "Currency": "USD", "Amount": 200.0},
+                {"Date": "2026-11-10", "Type": "DEPOSIT", "Currency": "TRY", "Amount": 4685.0},
+            ],
+            usd_try_rate=46.85,
+        )
+        self.assertAlmostEqual(cash["usd_cash"], 800.0, places=2)
+        self.assertAlmostEqual(cash["try_cash"], 4685.0, places=2)
+        self.assertAlmostEqual(cash["total_cash_usd"], 900.0, places=2)
+
+        reb_std = compute_rebalance_plan(
+            {"US ETF": 800.0, "Cash": 200.0},
+            {"US ETF": 50.0, "Cash": 50.0},
+            new_cash_amount=0.0,
+            buy_only=False,
+        )
+        by_cls = {r["Asset Class"]: r for r in reb_std["rows"]}
+        self.assertEqual(by_cls["US ETF"]["Action"], "SELL")
+        self.assertAlmostEqual(by_cls["US ETF"]["Trade Delta"], -300.0, places=2)
+        self.assertEqual(by_cls["Cash"]["Action"], "BUY")
+        self.assertAlmostEqual(by_cls["Cash"]["Trade Delta"], 300.0, places=2)
+
+        reb_buy_only = compute_rebalance_plan(
+            {"US ETF": 800.0, "BIST Equity": 0.0, "Cash": 200.0},
+            {"US ETF": 50.0, "BIST Equity": 30.0, "Cash": 20.0},
+            new_cash_amount=500.0,
+            buy_only=True,
+        )
+        by_cls_bo = {r["Asset Class"]: r for r in reb_buy_only["rows"]}
+        self.assertTrue(all(r["Trade Delta"] >= 0.0 for r in reb_buy_only["rows"]))
+        self.assertAlmostEqual(sum(r["Trade Delta"] for r in reb_buy_only["rows"]), 500.0, places=2)
+        self.assertGreater(by_cls_bo["BIST Equity"]["Trade Delta"], 300.0)
+
+    def test_excel_and_pdf_report_generation(self):
+        processed = run_accounting_engine(RAW_PORTFOLIO_TRANSACTIONS, method="WAC")
+        df_mock = pd.DataFrame(
+            [
+                {
+                    "Ticker": "GRID",
+                    "Asset": ASSET_NAMES["GRID"],
+                    "Asset Class": "US ETF",
+                    "Status": "OPEN",
+                    "Weight (%)": 100.0,
+                    "Quantity": 5.3575,
+                    "Avg. Cost": 168.59,
+                    "Current Price": 152.29,
+                    "Daily Change (%)": 0.23,
+                    "Total Cost": 903.22,
+                    "Current Value": 815.89,
+                    "Unrealized P/L": -87.33,
+                    "Unrealized P/L (%)": -9.67,
+                    "Realized P/L": 44.14,
+                    "Dividends": 5.21,
+                    "Fees & Tax": 12.0,
+                    "Total Net Return": -42.82,
+                    "Total ROI (%)": -2.35,
+                }
+            ]
+        )
+        cash_sum = compute_cash_balances([], 51.18)
+        sc = compute_trade_scorecard(processed, ASSET_NAMES)
+        risk_m = {"twr_total_pct": 48.16, "twr_ann_pct": 19.66, "max_drawdown_pct": -26.9, "sharpe_ratio": 0.73, "sortino_ratio": 1.01}
+
+        for sym, priv in [("$", False), ("₺", True)]:
+            xlsx_bytes = generate_excel_report(
+                df=df_mock,
+                portfolio_transactions=processed,
+                cash_ledger=[],
+                cash_summary=cash_sum,
+                risk_metrics=risk_m,
+                xirr_pct=34.44,
+                scorecard=sc,
+                curr_symbol=sym,
+                fx_multiplier=1.0 if sym == "$" else 51.18,
+                cost_method="WAC",
+                usd_try_rate=51.18,
+                privacy_mode=priv,
+            )
+            self.assertTrue(xlsx_bytes.startswith(b"PK\x03\x04"))
+            wb = load_workbook(io.BytesIO(xlsx_bytes))
+            self.assertEqual(
+                wb.sheetnames,
+                ["Executive Summary", "Holdings", "Tax & Fees", "Transaction Ledger", "Cash Ledger"],
+            )
+
+            pdf_bytes = generate_pdf_statement(
+                df=df_mock,
+                portfolio_transactions=processed,
+                cash_summary=cash_sum,
+                risk_metrics=risk_m,
+                xirr_pct=34.44,
+                scorecard=sc,
+                curr_symbol=sym,
+                fx_multiplier=1.0 if sym == "$" else 51.18,
+                cost_method="FIFO",
+                usd_try_rate=51.18,
+                privacy_mode=priv,
+            )
+            self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+            self.assertGreater(len(pdf_bytes), 1500)
 
 
 if __name__ == "__main__":

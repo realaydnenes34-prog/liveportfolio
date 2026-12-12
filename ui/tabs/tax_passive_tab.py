@@ -3,18 +3,21 @@ import plotly.express as px
 import streamlit as st
 
 from config.settings import ASSET_NAMES, PLOTLY_CONFIG, TAX_COLORS
-from core.formatters import PRIVACY_MASK, fmt_money
+from core.accounting import run_accounting_engine
+from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money
 from ui.charts import apply_dark_plotly_theme, render_chart_card_header
 
 
 def render_tax_passive_tab(
     portfolio_transactions: dict,
+    raw_transactions: dict,
+    cost_method: str,
     all_time_net_profit: float,
     fx_multiplier: float,
     curr_symbol: str,
     privacy_mode: bool,
 ) -> None:
-    """Render Tab 3: Withholding tax, commissions, and passive income analytics."""
+    """Render Tab 6: Withholding tax, commissions, WAC vs FIFO comparison & passive income."""
     st.markdown("#### Tax (Withholding), Commissions & Passive Income Analytics")
 
     fee_records = []
@@ -107,6 +110,45 @@ def render_tax_passive_tab(
         ]
     )
     st.markdown(kpi_html, unsafe_allow_html=True)
+
+    # Cost Basis Tax Comparison Strip (WAC vs FIFO)
+    wac_txs = run_accounting_engine(raw_transactions, method="WAC")
+    fifo_txs = run_accounting_engine(raw_transactions, method="FIFO")
+    wac_realized = (
+        sum(
+            float(tx.get("Realized_Profit", 0.0))
+            for lst in wac_txs.values()
+            for tx in lst
+        )
+        * fx_multiplier
+    )
+    fifo_realized = (
+        sum(
+            float(tx.get("Realized_Profit", 0.0))
+            for lst in fifo_txs.values()
+            for tx in lst
+        )
+        * fx_multiplier
+    )
+    tax_delta = fifo_realized - wac_realized
+    delta_cls = "pos" if tax_delta > 1e-4 else ("neg" if tax_delta < -1e-4 else "")
+    delta_note = (
+        "FIFO realizes higher taxable gain"
+        if tax_delta > 1e-4
+        else ("FIFO realizes lower taxable gain" if tax_delta < -1e-4 else "Identical realized basis")
+    )
+
+    basis_strip_html = "".join(
+        [
+            '<div class="benchmark-strip">',
+            f'<div class="bench-item"><span class="bench-lbl">Active Tax Basis Engine</span><span class="bench-val">AUTO-{cost_method}</span><span class="bench-sub">Switchable in sidebar</span></div>',
+            f'<div class="bench-item"><span class="bench-lbl">WAC Realized P/L</span><span class="bench-val">{fmt_currency(wac_realized, curr_symbol, privacy_mode)}</span><span class="bench-sub">Weighted Average Cost</span></div>',
+            f'<div class="bench-item"><span class="bench-lbl">FIFO Realized P/L</span><span class="bench-val">{fmt_currency(fifo_realized, curr_symbol, privacy_mode)}</span><span class="bench-sub">First-In, First-Out Lots</span></div>',
+            f'<div class="bench-item"><span class="bench-lbl">Tax Basis Delta (FIFO - WAC)</span><span class="bench-val {delta_cls}">{fmt_currency(tax_delta, curr_symbol, privacy_mode)}</span><span class="bench-sub">{delta_note}</span></div>',
+            "</div>",
+        ]
+    )
+    st.markdown(basis_strip_html, unsafe_allow_html=True)
 
     col_tax1, col_tax2 = st.columns([1, 1.2])
 

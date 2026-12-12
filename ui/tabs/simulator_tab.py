@@ -1,21 +1,28 @@
 from datetime import datetime
+import json
 import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_NAMES, TZ_TR, US_STOCK_TICKERS
 from core.formatters import PRIVACY_MASK, fmt_currency
+from data.store import (
+    load_portfolio_store,
+    save_portfolio_store,
+    validate_transaction_entry,
+)
 
 
 def render_simulator_tab(
     portfolio_transactions: dict,
+    store_data: dict,
     df: pd.DataFrame,
     fx_multiplier: float,
     privacy_mode: bool,
 ) -> None:
-    """Render Tab 5: Weighted Average Cost Simulator & Transaction Code Generator."""
-    st.markdown("#### Cost Basis Simulator & Transaction Code Generator")
+    """Render Tab 7: Trade Manager, Live Cost Simulator & Direct JSON Ledger Entry."""
+    st.markdown("#### Trade Manager & Cost Basis Simulator")
     st.caption(
-        "Simulate a trade on any existing or new instrument on the left, then copy the generated transaction snippet into data/transactions.py."
+        "Preview the cost-basis and P/L impact of any trade on the left, then add it directly to your active portfolio store or copy the JSON entry."
     )
 
     sim_col1, sim_col2 = st.columns([1.15, 1.25])
@@ -49,9 +56,21 @@ def render_simulator_tab(
             if not row_match.empty:
                 r_data = row_match.iloc[0]
                 cur_qty = float(r_data["Quantity"])
-                cur_cost_usd = float(r_data["Total Cost"]) / fx_multiplier
-                cur_avg_usd = float(r_data["Avg. Cost"]) / fx_multiplier
-                cur_price_usd = float(r_data["Current Price"]) / fx_multiplier
+                cur_cost_usd = (
+                    float(r_data["Total Cost"]) / fx_multiplier
+                    if fx_multiplier > 0
+                    else 0.0
+                )
+                cur_avg_usd = (
+                    float(r_data["Avg. Cost"]) / fx_multiplier
+                    if fx_multiplier > 0
+                    else 0.0
+                )
+                cur_price_usd = (
+                    float(r_data["Current Price"]) / fx_multiplier
+                    if fx_multiplier > 0
+                    else 0.0
+                )
             else:
                 cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 0.0
 
@@ -115,11 +134,16 @@ def render_simulator_tab(
                     f"- **Previous Qty:** `{cur_qty:.4f}` -> **New Total Qty:** `{new_qty:.4f}`\n"
                     f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **New Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
-            note_escaped = (sim_note or "Buy Order").replace("'", "\\'")
-            generated_line = (
-                f'{{"Date": "{sim_date}", "Action": "BUY", "Quantity": {sim_qty}, '
-                f'"Gross_Amount": {sim_gross:.2f}, "Fee": {sim_fee:.2f}, "Note": "{note_escaped}"}},'
-            )
+            tx_payload = {
+                "Date": str(sim_date),
+                "Action": "BUY",
+                "Quantity": round(float(sim_qty), 8),
+                "Gross_Amount": round(float(sim_gross), 2),
+                "Fee": round(float(sim_fee), 2),
+                "Note": sim_note.strip() or "Buy Order",
+            }
+            if sim_fee > 0 and active_ticker in US_STOCK_TICKERS:
+                tx_payload["Fee_Type"] = "US Brokerage Commission"
 
         elif "SELL" in sim_action:
             if cur_qty > 0:
@@ -147,7 +171,7 @@ def render_simulator_tab(
                     sell_pct = (sim_qty / cur_qty) * 100.0
             else:
                 st.warning(
-                    f"No open position (0 shares) currently held for {active_ticker}. You can still generate a historical sell entry."
+                    f"No open position (0 shares) currently held for {active_ticker}. You can still record a historical sell entry."
                 )
                 sim_qty = st.number_input(
                     "Shares Sold", min_value=0.000001, value=1.0, format="%.6f"
@@ -189,11 +213,16 @@ def render_simulator_tab(
                     f"- **Realized Net P/L:** **`{fmt_currency(realized_pnl, '$')}`**\n"
                     f"- **Remaining:** `{rem_qty:.4f} shares` (`${rem_cost:,.2f}` active cost)"
                 )
-            note_escaped = (sim_note or "Sell Order").replace("'", "\\'")
-            generated_line = (
-                f'{{"Date": "{sim_date}", "Action": "SELL", "Quantity": {sim_qty}, '
-                f'"Gross_Proceeds": {sim_gross_proc:.2f}, "Fee": {sim_fee:.2f}, "Note": "{note_escaped}"}},'
-            )
+            tx_payload = {
+                "Date": str(sim_date),
+                "Action": "SELL",
+                "Quantity": round(float(sim_qty), 8),
+                "Gross_Proceeds": round(float(sim_gross_proc), 2),
+                "Fee": round(float(sim_fee), 2),
+                "Note": sim_note.strip() or "Sell Order",
+            }
+            if sim_fee > 0 and active_ticker in US_STOCK_TICKERS:
+                tx_payload["Fee_Type"] = "US Brokerage Commission"
 
         elif "DRIP" in sim_action:
             c1, c2 = st.columns(2)
@@ -222,13 +251,14 @@ def render_simulator_tab(
                     f"- **Total Shares:** `{cur_qty:.4f}` -> `{new_qty:.6f}`\n"
                     f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Diluted Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
-            note_escaped = (
-                sim_note or "Dividend Reinvestment (DRIP - $0 Comm.)"
-            ).replace("'", "\\'")
-            generated_line = (
-                f'{{"Date": "{sim_date}", "Action": "DRIP", "Quantity": {sim_qty}, '
-                f'"Dividend": {sim_div:.2f}, "Fee": 0.0, "Note": "{note_escaped}"}},'
-            )
+            tx_payload = {
+                "Date": str(sim_date),
+                "Action": "DRIP",
+                "Quantity": round(float(sim_qty), 8),
+                "Dividend": round(float(sim_div), 2),
+                "Fee": 0.0,
+                "Note": sim_note.strip() or "Dividend Reinvestment (DRIP - $0 Comm.)",
+            }
 
         else:
             c1, c2 = st.columns(2)
@@ -238,27 +268,65 @@ def render_simulator_tab(
             sim_fee = c2.number_input(
                 "Withholding Tax if Any ($)", min_value=0.0, value=0.0, step=0.10
             )
-            note_escaped = (sim_note or "Cash Dividend / Yield").replace("'", "\\'")
-            generated_line = (
-                f'{{"Date": "{sim_date}", "Action": "DIVIDEND", "Quantity": 0.0, '
-                f'"Dividend": {sim_div:.2f}, "Fee": {sim_fee:.2f}, "Note": "{note_escaped}"}},'
-            )
+            tx_payload = {
+                "Date": str(sim_date),
+                "Action": "DIVIDEND",
+                "Quantity": 0.0,
+                "Dividend": round(float(sim_div), 2),
+                "Fee": round(float(sim_fee), 2),
+                "Note": sim_note.strip() or "Cash Dividend / Yield",
+            }
+
+        if st.button(
+            "+ Add Trade Directly to Portfolio",
+            type="primary",
+            use_container_width=True,
+        ):
+            errs = validate_transaction_entry(active_ticker, tx_payload)
+            if errs:
+                st.error("Validation error: " + "; ".join(errs))
+            else:
+                store_data.setdefault("transactions", {}).setdefault(
+                    active_ticker, []
+                ).append(tx_payload)
+                ok, msg = save_portfolio_store(store_data)
+                st.cache_data.clear()
+                if ok:
+                    st.toast(f"Added {tx_payload['Action']} for {active_ticker} ({msg}).")
+                else:
+                    st.toast(f"Added {tx_payload['Action']} to session ({msg}).")
+                st.rerun()
 
     with sim_col2:
-        st.markdown("##### 2. Generated Entry Snippet (Copy & Paste)")
+        st.markdown("##### 2. Live Store Status & JSON Entry")
+        disk_store = load_portfolio_store()
+        disk_count = sum(len(v) for v in disk_store["transactions"].values())
+        sess_count = sum(len(v) for v in store_data.get("transactions", {}).values())
+
         st.success(
-            f"Copy the entry below and append it to `RAW_PORTFOLIO_TRANSACTIONS['{active_ticker}']` in `data/transactions.py`:"
+            f"Active Ledger: **{sess_count} transactions** across **{len(store_data.get('transactions', {}))} instruments** (stored in `data/portfolio_data.json`)."
         )
 
+        if sess_count != disk_count:
+            st.warning(
+                f"Session has {sess_count} transactions vs. {disk_count} on disk."
+            )
+
+        if st.button("Reset Session to Disk File", use_container_width=True):
+            st.session_state["portfolio_store"] = load_portfolio_store()
+            st.cache_data.clear()
+            st.rerun()
+
         st.code(
-            f"# Append to '{active_ticker}' list in data/transactions.py:\n{generated_line}",
-            language="python",
+            f"// Target: data/portfolio_data.json -> transactions['{active_ticker}']\n"
+            + json.dumps(tx_payload, indent=2, ensure_ascii=False),
+            language="json",
         )
 
         st.markdown("---")
         st.markdown("##### How It Works")
         st.markdown(
-            "1. **Pre-Trade Impact:** Test a buy, sell, or DRIP order on the left to inspect its impact on your Weighted Average Cost and realized P/L.\n"
-            "2. **Record Executed Trade:** Enter the exact filled share count, gross amount, and commission.\n"
-            "3. **One-Click Copy:** Click the copy icon in the code block and paste it into `data/transactions.py`. The accounting engine updates every metric automatically."
+            "1. **Pre-Trade Impact:** Test a buy, sell, DRIP, or cash dividend on the left to inspect its effect on your cost basis and realized P/L.\n"
+            "2. **One-Click Portfolio Commit:** Click **+ Add Trade Directly to Portfolio** to append the entry straight into `data/portfolio_data.json` and update all 8 tabs immediately.\n"
+            "3. **Cloud Safe Backup:** In read-only cloud deployments, changes remain live in your session and can be exported from **Ledger & Reports**."
         )

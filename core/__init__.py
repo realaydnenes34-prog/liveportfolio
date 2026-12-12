@@ -26,6 +26,12 @@ from core.indicators import (
     compute_sma,
 )
 from core.market_hours import get_market_statuses
+from core.rebalance import (
+    compute_cash_balances,
+    compute_exposure_breakdown,
+    compute_rebalance_plan,
+)
+from core.reports import generate_excel_report, generate_pdf_statement
 
 __all__ = [
     "PRIVACY_MASK",
@@ -35,8 +41,11 @@ __all__ = [
     "classify_watchlist_alert",
     "clean_zero",
     "compute_bollinger_bands",
+    "compute_cash_balances",
     "compute_ema",
+    "compute_exposure_breakdown",
     "compute_macd",
+    "compute_rebalance_plan",
     "compute_rsi",
     "compute_sma",
     "compute_trade_scorecard",
@@ -46,6 +55,8 @@ __all__ = [
     "fmt_money",
     "fmt_pct",
     "fmt_qty",
+    "generate_excel_report",
+    "generate_pdf_statement",
     "get_market_statuses",
     "run_accounting_engine",
     "style_pnl_cells",

@@ -1,3 +1,4 @@
+from collections import deque
 from datetime import datetime
 from config.settings import US_DEFAULT_FEE, US_STOCK_TICKERS
 
@@ -6,8 +7,12 @@ def clean_zero(val) -> float:
     return 0.0 if abs(float(val)) < 1e-4 else float(val)
 
 
-def run_accounting_engine(raw_tx_dict: dict) -> dict:
-    """Weighted Average Cost (WAC) automatic ledger and realized P&L engine."""
+def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
+    """Automatic ledger and realized P&L engine supporting Weighted Average Cost (WAC) and FIFO."""
+    cost_method = str(method or "WAC").strip().upper()
+    if cost_method not in ("WAC", "FIFO"):
+        cost_method = "WAC"
+
     processed_dict = {}
 
     for ticker, raw_list in raw_tx_dict.items():
@@ -22,6 +27,7 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
 
         running_qty = 0.0
         running_cost = 0.0
+        lots: deque[dict] = deque()
         processed_list = []
 
         for tx in sorted_txs:
@@ -54,6 +60,8 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
 
                 running_qty += qty
                 running_cost += total_cost_added
+                if cost_method == "FIFO":
+                    lots.append({"qty": qty, "cost": total_cost_added})
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
 
                 processed_list.append(
@@ -72,12 +80,15 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
                         "Running_Avg_Cost": avg_cost_now,
                         "TRY_Amount": try_amt,
                         "Note": note,
+                        "Cost_Method": cost_method,
                     }
                 )
 
             elif action == "DRIP":
                 div_amt = float(tx.get("Dividend", 0.0))
                 running_qty += qty
+                if cost_method == "FIFO":
+                    lots.append({"qty": qty, "cost": 0.0})
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
 
                 processed_list.append(
@@ -96,6 +107,7 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
                         "Running_Avg_Cost": avg_cost_now,
                         "TRY_Amount": try_amt,
                         "Note": note,
+                        "Cost_Method": cost_method,
                     }
                 )
 
@@ -108,6 +120,24 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
 
                 if abs(running_qty - qty) < 1e-6:
                     cost_removed = round(running_cost, 2)
+                    lots.clear()
+                elif cost_method == "FIFO":
+                    rem_to_sell = qty
+                    consumed_cost = 0.0
+                    while rem_to_sell > 1e-9 and lots:
+                        head = lots[0]
+                        if head["qty"] <= rem_to_sell + 1e-9:
+                            consumed_cost += head["cost"]
+                            rem_to_sell -= head["qty"]
+                            lots.popleft()
+                        else:
+                            frac = rem_to_sell / head["qty"]
+                            part_cost = head["cost"] * frac
+                            consumed_cost += part_cost
+                            head["qty"] -= rem_to_sell
+                            head["cost"] -= part_cost
+                            rem_to_sell = 0.0
+                    cost_removed = round(consumed_cost, 2)
                 else:
                     cost_removed = round(running_cost * sell_ratio, 2)
 
@@ -120,6 +150,7 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
                 if running_qty < 1e-6:
                     running_qty = 0.0
                     running_cost = 0.0
+                    lots.clear()
 
                 avg_cost_after = (
                     running_cost / running_qty
@@ -145,6 +176,7 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
                         "Running_Avg_Cost": avg_cost_after,
                         "TRY_Amount": -abs(try_amt) if try_amt is not None else None,
                         "Note": note,
+                        "Cost_Method": cost_method,
                     }
                 )
 
@@ -167,6 +199,7 @@ def run_accounting_engine(raw_tx_dict: dict) -> dict:
                         "Running_Avg_Cost": avg_cost_now,
                         "TRY_Amount": try_amt,
                         "Note": note,
+                        "Cost_Method": cost_method,
                     }
                 )
 

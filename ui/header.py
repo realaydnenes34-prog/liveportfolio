@@ -18,6 +18,14 @@ def render_sidebar() -> dict:
         )
         curr_symbol = "$" if "USD" in base_currency else "₺"
 
+        cost_method = st.radio(
+            "Cost Basis Method",
+            options=["WAC", "FIFO"],
+            index=0,
+            horizontal=True,
+            help="WAC: Weighted Average Cost across all lots. FIFO: First-In, First-Out tax-lot accounting.",
+        )
+
         privacy_mode = st.toggle(
             "Privacy Mode (Mask Amounts)",
             value=False,
@@ -40,6 +48,7 @@ def render_sidebar() -> dict:
     return {
         "base_currency": base_currency,
         "curr_symbol": curr_symbol,
+        "cost_method": cost_method,
         "privacy_mode": privacy_mode,
         "hide_closed": hide_closed,
         "benchmark_choice": benchmark_choice,
@@ -59,6 +68,7 @@ def render_ticker_bar(
     market_statuses: dict,
     sync_time_str: str,
     privacy_mode: bool = False,
+    cost_method: str = "WAC",
 ) -> None:
     """Render top live market ticker bar with exchange status and daily % changes."""
     us_st = market_statuses.get("US", {"label": "CLOSED", "state": "closed"})
@@ -80,7 +90,7 @@ def render_ticker_bar(
         [
             '<div class="ticker-bar">',
             '<div class="ticker-item"><span class="ticker-label">TERMINAL</span><span class="ticker-val" style="color:#5282FF;">LIVE PORTFOLIO PRO</span></div>',
-            '<div class="ticker-item"><span class="ticker-label">ENGINE</span><span class="ticker-val" style="color:#00E676;">AUTO-WAC</span></div>',
+            f'<div class="ticker-item"><span class="ticker-label">ENGINE</span><span class="ticker-val" style="color:#00E676;">AUTO-{cost_method}</span></div>',
             '<div class="mkt-group">',
             f'<span class="mkt-pill"><span class="mkt-dot {us_st["state"]}"></span>US {us_st["label"]}</span>',
             f'<span class="mkt-pill"><span class="mkt-dot {bist_st["state"]}"></span>BIST {bist_st["label"]}</span>',
@@ -138,7 +148,7 @@ def render_kpi_strip(
         [
             '<div class="kpi-grid">',
             f'<div class="kpi-card"><div class="kpi-title">Active Portfolio Value</div><div class="kpi-value">{val_str}</div><div class="kpi-sub {daily_cls}">{daily_sub_prefix} ({total_daily_pct:+.2f}% Today)</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">Active Cost Basis</div><div class="kpi-value">{cost_str}</div><div class="kpi-sub neu-badge">Auto Weighted Avg. Cost</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Active Cost Basis</div><div class="kpi-value">{cost_str}</div><div class="kpi-sub neu-badge">Auto Cost Accounting</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Open P/L</div><div class="kpi-value">{unreal_str}</div><div class="kpi-sub {unreal_cls}">{total_unrealized_pct:+.2f}% Active Return</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Realized P/L</div><div class="kpi-value">{real_str}</div><div class="kpi-sub {real_cls}">Net After Tax &amp; Fees</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Dividends &amp; Yield</div><div class="kpi-value">{div_str}</div><div class="kpi-sub pos-badge">Passive Cash &amp; DRIP ($0 Fee)</div></div>',
