@@ -1,0 +1,76 @@
+{
+  "schema_version": 2,
+  "transactions": {
+    "QQQ": [
+      {
+        "Date": "2026-01-15",
+        "Action": "BUY",
+        "Quantity": 2.0,
+        "Gross_Amount": 1040.0,
+        "Fee": 1.5,
+        "Fee_Type": "US Brokerage Commission",
+        "Note": "Sample US ETF purchase ($520.00/sh)"
+      }
+    ],
+    "ASELS.IS": [
+      {
+        "Date": "2026-02-10",
+        "Action": "BUY",
+        "Quantity": 25.0,
+        "Gross_Amount": 85.0,
+        "Fee": 0.0,
+        "TRY_Amount": 3825.0,
+        "Note": "Sample BIST equity entry (25 shares x 153.00 TRY)"
+      }
+    ]
+  },
+  "cash_ledger": [
+    {
+      "Date": "2026-01-10",
+      "Type": "DEPOSIT",
+      "Currency": "USD",
+      "Amount": 500.0,
+      "Note": "Initial USD Brokerage Deposit"
+    }
+  ],
+  "target_allocation": {
+    "US ETF": 50.0,
+    "US Equity": 20.0,
+    "BIST Equity": 15.0,
+    "Commodity": 10.0,
+    "Cash": 5.0
+  },
+  "watchlist": [
+    {
+      "ticker": "QQQ",
+      "name": "Invesco QQQ Trust (NASDAQ 100)",
+      "asset_class": "US ETF",
+      "target_buy": 500.0,
+      "target_sell": null
+    },
+    {
+      "ticker": "ASELS.IS",
+      "name": "Aselsan Defense Industries",
+      "asset_class": "BIST Equity",
+      "target_buy": 140.0,
+      "target_sell": null
+    }
+  ],
+  "manual_prices": {},
+  "asset_overrides": {
+    "QQQ": {
+      "name": "QQQ • Invesco NASDAQ 100 ETF",
+      "short": "QQQ",
+      "asset_class": "US ETF",
+      "native_currency": "USD",
+      "is_manual": false
+    },
+    "ASELS.IS": {
+      "name": "ASELS • Aselsan Defense Industries",
+      "short": "ASELS",
+      "asset_class": "BIST Equity",
+      "native_currency": "TRY",
+      "is_manual": false
+    }
+  }
+}

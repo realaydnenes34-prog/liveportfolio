@@ -1,0 +1,403 @@
+from datetime import datetime
+import json
+import pandas as pd
+import streamlit as st
+
+from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
+from core.accounting import clean_zero
+from core.analytics import compute_trade_scorecard, compute_xirr
+from core.formatters import (
+    PRIVACY_MASK,
+    apply_table_styles,
+    style_pnl_cells,
+    style_tx_type,
+)
+from core.reports import generate_excel_report, generate_pdf_statement
+from data.store import (
+    build_sample_csv_template,
+    export_store_json_bytes,
+    merge_transactions,
+    normalize_store_data,
+    parse_csv_transactions,
+)
+from services.market_data import clear_market_caches
+from services.workspace import persist_workspace_store
+
+
+def _render_lazy_download_button(
+    col,
+    label: str,
+    data_fn,
+    file_name: str,
+    mime: str,
+    help_text: str | None = None,
+) -> None:
+    """Use Streamlit deferred callable data when supported, falling back safely."""
+    try:
+        col.download_button(
+            label,
+            data=data_fn,
+            file_name=file_name,
+            mime=mime,
+            use_container_width=True,
+            on_click="ignore",
+            help=help_text,
+        )
+    except (TypeError, ValueError):
+        col.download_button(
+            label,
+            data=data_fn(),
+            file_name=file_name,
+            mime=mime,
+            use_container_width=True,
+            help=help_text,
+        )
+
+
+def render_ledger_tab(
+    portfolio_transactions: dict,
+    store_data: dict,
+    df: pd.DataFrame,
+    cash_summary: dict,
+    risk_metrics: dict | None = None,
+    xirr_pct: float | None = None,
+    scorecard: dict | None = None,
+    fx_multiplier: float = 1.0,
+    usd_try_rate: float = DEFAULT_USD_TRY_FALLBACK,
+    curr_symbol: str = "$",
+    cost_method: str = "WAC",
+    privacy_mode: bool = False,
+    analytics_loader=None,
+    workspace_mode: str = "DEMO",
+    store_rev: int = 0,
+    asset_names: dict | None = None,
+) -> None:
+    """Render Executive Export Hub (on-demand PDF/Excel/CSV/JSON), Data Import & Audit Ledger."""
+    st.markdown("#### Executive Export Hub & Data Management")
+
+    key_ns = f"{workspace_mode}_{store_rev}"
+    names_map = asset_names or ASSET_NAMES
+    today_tag = datetime.now(TZ_TR).strftime("%Y%m%d")
+
+    # Full transaction rows (fast in-memory transform used by audit log table and on-demand CSV)
+    all_tx_rows = []
+    for ticker, txs in portfolio_transactions.items():
+        asset_label = names_map.get(ticker, ticker)
+        for tx in txs:
+            action = tx.get("Action", "BUY")
+            q = clean_zero(tx.get("Quantity", 0.0))
+            c = clean_zero(tx.get("Total_Cost", 0.0) * fx_multiplier)
+            r = clean_zero(tx.get("Realized_Profit", 0.0) * fx_multiplier)
+            d = clean_zero(tx.get("Dividend", 0.0) * fx_multiplier)
+            fee = clean_zero(tx.get("Fee", 0.0) * fx_multiplier)
+            sell_ratio = tx.get("Sell_Ratio_Pct", 0.0)
+            running_avg = clean_zero(tx.get("Running_Avg_Cost", 0.0) * fx_multiplier)
+            try_amt = tx.get("TRY_Amount", None)
+            note = tx.get("Note", "")
+
+            if action == "DIVIDEND":
+                tx_type = "DIVIDEND / YIELD"
+            elif action == "DRIP":
+                tx_type = "DRIP (REINVESTMENT)"
+            elif action == "BUY":
+                tx_type = "BUY"
+            else:
+                tx_type = f"SELL ({sell_ratio:.1f}%)"
+
+            all_tx_rows.append(
+                {
+                    "Date": tx["Date"],
+                    "Ticker": ticker,
+                    "Asset": asset_label,
+                    "Action_Raw": action,
+                    "Action": tx_type,
+                    "Quantity / Units": PRIVACY_MASK if privacy_mode else q,
+                    f"Cost Change ({curr_symbol})": PRIVACY_MASK if privacy_mode else c,
+                    f"Post-Trade Avg. Cost ({curr_symbol})": PRIVACY_MASK
+                    if privacy_mode
+                    else running_avg,
+                    f"Fee / Tax ({curr_symbol})": PRIVACY_MASK if privacy_mode else fee,
+                    f"Realized P/L ({curr_symbol})": PRIVACY_MASK if privacy_mode else r,
+                    f"Dividend / Yield ({curr_symbol})": PRIVACY_MASK
+                    if privacy_mode
+                    else d,
+                    "Original TRY (₺)": PRIVACY_MASK
+                    if privacy_mode
+                    else (f"₺{abs(try_amt):,.2f}" if try_amt is not None else "-"),
+                    "Note": PRIVACY_MASK if privacy_mode else note,
+                }
+            )
+
+    analytics_cache: dict = {}
+
+    def _resolve_report_analytics():
+        if "resolved" in analytics_cache:
+            return analytics_cache["resolved"]
+
+        if risk_metrics is not None and scorecard is not None:
+            resolved = (risk_metrics, xirr_pct, scorecard)
+        elif analytics_loader is not None:
+            loaded = analytics_loader()
+            resolved = (
+                loaded.get("risk_metrics") or {},
+                loaded.get("xirr_pct"),
+                loaded.get("scorecard")
+                or compute_trade_scorecard(portfolio_transactions, names_map),
+            )
+        else:
+            active_val_usd = (
+                float(df["Current Value"].sum()) / fx_multiplier
+                if (df is not None and not df.empty and fx_multiplier > 0)
+                else 0.0
+            )
+            resolved = (
+                risk_metrics or {},
+                xirr_pct
+                if xirr_pct is not None
+                else compute_xirr(portfolio_transactions, active_val_usd),
+                scorecard or compute_trade_scorecard(portfolio_transactions, names_map),
+            )
+        analytics_cache["resolved"] = resolved
+        return resolved
+
+    def _build_pdf() -> bytes:
+        r_metrics, x_pct, sc = _resolve_report_analytics()
+        return generate_pdf_statement(
+            df=df,
+            portfolio_transactions=portfolio_transactions,
+            cash_summary=cash_summary,
+            risk_metrics=r_metrics,
+            xirr_pct=x_pct,
+            scorecard=sc,
+            curr_symbol=curr_symbol,
+            fx_multiplier=fx_multiplier,
+            cost_method=cost_method,
+            usd_try_rate=usd_try_rate,
+            privacy_mode=privacy_mode,
+            asset_names=names_map,
+        )
+
+    def _build_excel() -> bytes:
+        r_metrics, x_pct, sc = _resolve_report_analytics()
+        return generate_excel_report(
+            df=df,
+            portfolio_transactions=portfolio_transactions,
+            cash_ledger=store_data.get("cash_ledger", []),
+            cash_summary=cash_summary,
+            risk_metrics=r_metrics,
+            xirr_pct=x_pct,
+            scorecard=sc,
+            curr_symbol=curr_symbol,
+            fx_multiplier=fx_multiplier,
+            cost_method=cost_method,
+            usd_try_rate=usd_try_rate,
+            privacy_mode=privacy_mode,
+            asset_names=names_map,
+        )
+
+    def _build_csv() -> bytes:
+        df_export = (
+            pd.DataFrame(all_tx_rows)
+            .drop(columns=["Action_Raw"])
+            .sort_values("Date", ascending=False)
+            if all_tx_rows
+            else pd.DataFrame()
+        )
+        return df_export.to_csv(index=False).encode("utf-8-sig")
+
+    def _build_json() -> bytes:
+        return export_store_json_bytes(store_data)
+
+    d1, d2, d3, d4 = st.columns(4)
+    _render_lazy_download_button(
+        d1,
+        "Download PDF Statement",
+        _build_pdf,
+        f"liveportfolio_statement_{cost_method}_{today_tag}.pdf",
+        "application/pdf",
+    )
+    _render_lazy_download_button(
+        d2,
+        "Download Excel Workbook",
+        _build_excel,
+        f"liveportfolio_report_{cost_method}_{today_tag}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    _render_lazy_download_button(
+        d3,
+        "Download CSV Ledger",
+        _build_csv,
+        f"liveportfolio_ledger_{cost_method}_{today_tag}.csv",
+        "text/csv",
+    )
+    _render_lazy_download_button(
+        d4,
+        "Download JSON Backup",
+        _build_json,
+        f"portfolio_data_backup_{today_tag}.json",
+        "application/json",
+        help_text="Downloads full unmasked portfolio JSON for backup/restore (not masked in Privacy Mode).",
+    )
+
+    with st.expander("Import Brokerage CSV / Restore JSON Backup", expanded=False):
+        imp1, imp2 = st.columns([1.0, 1.8])
+        with imp1:
+            st.markdown("##### 1. CSV Template")
+            st.caption(
+                "Supports comma or semicolon CSV files with English or Turkish brokerage headers (e.g., Date, Ticker, Action, Quantity, Gross_Amount, Fee)."
+            )
+            st.download_button(
+                "Download Sample CSV Template",
+                data=build_sample_csv_template(),
+                file_name="liveportfolio_import_template.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        with imp2:
+            st.markdown("##### 2. Upload CSV or JSON File")
+            uploaded = st.file_uploader(
+                "Select a `.csv` trade file or `.json` portfolio backup",
+                type=["csv", "json"],
+                label_visibility="collapsed",
+                key=f"ledger_uploader_{key_ns}",
+            )
+            if uploaded is not None:
+                fname = uploaded.name.lower()
+                raw_bytes = uploaded.getvalue()
+                if fname.endswith(".csv"):
+                    parsed_dict, warnings = parse_csv_transactions(raw_bytes)
+                    if warnings:
+                        for w in warnings[:5]:
+                            st.warning(w)
+                    preview_rows = [
+                        {"Ticker": tkr, **tx}
+                        for tkr, lst in parsed_dict.items()
+                        for tx in lst
+                    ]
+                    if preview_rows:
+                        # Check for chronological SELL quantities exceeding available holdings
+                        action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
+                        existing_map = store_data.get("transactions", {})
+                        oversell_warnings = []
+                        for tkr, new_txs in parsed_dict.items():
+                            new_ids = {id(t) for t in new_txs}
+                            combined = list(existing_map.get(tkr, [])) + list(new_txs)
+                            combined.sort(
+                                key=lambda x: (
+                                    datetime.strptime(x["Date"], "%Y-%m-%d"),
+                                    action_priority.get(str(x.get("Action", "BUY")).upper(), 5),
+                                )
+                            )
+                            running_q = 0.0
+                            for item in combined:
+                                act = str(item.get("Action", "BUY")).upper()
+                                q = abs(float(item.get("Quantity", 0.0)))
+                                if act in ("BUY", "DRIP"):
+                                    running_q += q
+                                elif act == "SELL":
+                                    if id(item) in new_ids and q > running_q + 1e-6:
+                                        oversell_warnings.append(
+                                            f"{tkr} ({item['Date']}): SELL {q:.4f} exceeds available {running_q:.4f} units."
+                                        )
+                                    running_q = max(0.0, running_q - q)
+                        for ow in oversell_warnings[:5]:
+                            st.warning(f"Oversell warning — {ow}")
+
+                        st.success(
+                            f"Parsed {len(preview_rows)} valid trade(s) across {len(parsed_dict)} ticker(s)."
+                        )
+                        st.dataframe(
+                            pd.DataFrame(preview_rows),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                        if st.button(
+                            "Merge Imported Trades into Portfolio",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"ledger_merge_btn_{key_ns}",
+                        ):
+                            merged, added = merge_transactions(
+                                store_data.get("transactions", {}), parsed_dict
+                            )
+                            store_data["transactions"] = merged
+                            ok, msg = persist_workspace_store(store_data, workspace_mode)
+                            st.session_state["store_rev"] = (
+                                int(st.session_state.get("store_rev", store_rev)) + 1
+                            )
+                            clear_market_caches(scope="portfolio")
+                            st.toast(f"Merged {added} trades ({msg}).")
+                            st.rerun()
+                    else:
+                        st.error("No valid transactions could be parsed from this CSV.")
+
+                elif fname.endswith(".json"):
+                    try:
+                        parsed_json = json.loads(raw_bytes.decode("utf-8-sig"))
+                        restored = normalize_store_data(parsed_json)
+                        n_tx = sum(len(v) for v in restored["transactions"].values())
+                        st.success(
+                            f"Valid JSON backup detected ({len(restored['transactions'])} tickers, {n_tx} transactions)."
+                        )
+                        if st.button(
+                            "Restore Portfolio from JSON",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"ledger_restore_btn_{key_ns}",
+                        ):
+                            st.session_state["portfolio_store"] = restored
+                            if str(workspace_mode).upper() == "PERSONAL":
+                                st.session_state["personal_store"] = restored
+                            else:
+                                st.session_state["demo_store"] = restored
+                            ok, msg = persist_workspace_store(restored, workspace_mode)
+                            st.session_state["store_rev"] = (
+                                int(st.session_state.get("store_rev", store_rev)) + 1
+                            )
+                            clear_market_caches(scope="portfolio")
+                            st.toast(f"Portfolio restored ({msg}).")
+                            st.rerun()
+                    except Exception as exc:
+                        st.error(f"Invalid JSON backup file: {exc}")
+
+    st.markdown("---")
+    st.markdown(
+        f"#### Accounting Engine Transaction Ledger (Auto-{cost_method} Audit Log)"
+    )
+
+    f_col1, f_col2 = st.columns([1.4, 1.0])
+    with f_col1:
+        filter_asset = st.selectbox(
+            "Filter by Asset",
+            options=["All"]
+            + [names_map.get(k, k) for k in portfolio_transactions.keys()],
+            key=f"ledger_filter_asset_{key_ns}",
+        )
+    with f_col2:
+        filter_action = st.selectbox(
+            "Filter by Action",
+            options=["All", "BUY", "SELL", "DRIP", "DIVIDEND"],
+            key=f"ledger_filter_action_{key_ns}",
+        )
+
+    filtered_rows = [
+        {k: v for k, v in r.items() if k not in ("Ticker", "Action_Raw")}
+        for r in all_tx_rows
+        if (filter_asset == "All" or r["Asset"] == filter_asset)
+        and (filter_action == "All" or r["Action_Raw"] == filter_action)
+    ]
+
+    if not filtered_rows:
+        st.info("No transactions match the selected filters.")
+        return
+
+    df_tx_log = pd.DataFrame(filtered_rows).sort_values("Date", ascending=False)
+
+    log_rules = [(style_tx_type, ["Action"])]
+    if not privacy_mode:
+        realized_col = f"Realized P/L ({curr_symbol})"
+        log_rules.append((style_pnl_cells, [realized_col]))
+    styled_log = apply_table_styles(df_tx_log, log_rules)
+
+    st.dataframe(styled_log, use_container_width=True, hide_index=True)

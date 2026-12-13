@@ -1,0 +1,47 @@
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    # Her 4 saatte bir :17 geçe çalışır (saat başı yoğunluğunu ve 12 saatlik uyku sınırını aşmamak için)
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-streamlit-awake
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      APP_URL: "https://liveportfolio-nrz2hoaefq3rzmvrnsmzvy.streamlit.app"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Keep Streamlit app awake
+        run: python scripts/keep_alive.py
+
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keep-alive-failure-screenshot
+          path: keep_alive_failure.png
+          if-no-files-found: ignore
+          retention-days: 7
