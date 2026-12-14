@@ -1,19 +1,27 @@
 import base64
 from datetime import date, datetime, timezone
+import hashlib
 import io
 import json
 import math
 import os
 import pathlib
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
+import urllib.error
 from openpyxl import load_workbook
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from config.settings import ASSET_NAMES, RISK_FREE_RATE, TROY_OUNCE_TO_GRAM
-from core.accounting import compute_available_qty, run_accounting_engine
+from core.accounting import (
+    TX_ACTION_PRIORITY,
+    compute_available_qty,
+    run_accounting_engine,
+    sort_raw_transactions,
+)
 from core.analytics import (
     build_ta_trade_markers,
     classify_watchlist_alert,
@@ -43,10 +51,13 @@ from core.rebalance import compute_cash_balances, compute_rebalance_plan
 from core.reports import generate_excel_report, generate_pdf_statement
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
+    backup_corrupt_file,
     build_merged_asset_names,
     delete_cash_entry,
     delete_transaction_entry,
+    find_duplicate_transactions,
     load_portfolio_store,
+    load_portfolio_store_safe,
     merge_transactions,
     normalize_store_data,
     parse_csv_transactions,
@@ -54,6 +65,7 @@ from data.store import (
     save_portfolio_store,
     update_cash_entry,
     update_transaction_entry,
+    validate_merged_transactions,
     validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
@@ -1344,5 +1356,420 @@ class Phase6CrudDynamicAndWorkspaceTest(unittest.TestCase):
             self.assertIn("Invesco NASDAQ 100 ETF", demo_back_md)
 
 
+class Phase7SecurityAndIntegrityTest(unittest.TestCase):
+    def setUp(self):
+        workspace_svc.reset_passcode_rate_limiter()
+        market_data_svc._LAST_GOOD_PULSE.clear()
+        market_data_svc._LAST_GOOD_SNAP.clear()
+        market_data_svc._LAST_GOOD_WATCHLIST.clear()
+        market_data_svc.clear_market_caches(scope="all")
+
+    def tearDown(self):
+        workspace_svc.reset_passcode_rate_limiter()
+
+    def test_github_vault_optimistic_locking_conflict_and_blob_fallback(self):
+        remote_store = normalize_store_data(
+            {
+                "schema_version": 2,
+                "transactions": {
+                    "VOO": [
+                        {"Date": "2026-01-10", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 1000.0, "Fee": 1.0}
+                    ]
+                },
+            }
+        )
+        remote_b64 = base64.b64encode(
+            json.dumps(remote_store).encode("utf-8")
+        ).decode("ascii")
+
+        class _FakeResp:
+            def __init__(self, body: dict):
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        env_cfg = {
+            "GITHUB_TOKEN": "ghp_mock_token",
+            "GITHUB_REPO": "owner/vault",
+            "GITHUB_BRANCH": "main",
+            "GITHUB_DATA_PATH": "data/portfolio_data.json",
+        }
+
+        # 1. Load records remote SHA; save pushes directly with zero blind GETs and updates SHA
+        recorded = []
+        mode = {"put_status": 200}
+
+        def _fake_urlopen(req, timeout=10):
+            url = req.full_url
+            method = req.get_method()
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            recorded.append({"url": url, "method": method, "body": body})
+            if method == "GET":
+                if "/git/blobs/" in url:
+                    return _FakeResp({"content": remote_b64, "encoding": "base64"})
+                if mode.get("get_large"):
+                    return _FakeResp({"sha": "blob_sha_999", "encoding": "none", "content": ""})
+                return _FakeResp({"sha": "sha_1", "content": remote_b64})
+            if mode["put_status"] == 409:
+                raise urllib.error.HTTPError(
+                    url, 409, "Conflict", {}, io.BytesIO(b'{"message":"sha mismatch"}')
+                )
+            return _FakeResp({"content": {"sha": "sha_2"}, "commit": {"sha": "c_2"}})
+
+        with patch.object(workspace_svc, "st") as mock_st, \
+             patch.dict(os.environ, env_cfg, clear=True), \
+             patch.object(workspace_svc.urllib.request, "urlopen", side_effect=_fake_urlopen), \
+             tempfile.TemporaryDirectory() as tmpdir:
+            mock_st.secrets = {}
+            mock_st.session_state = {}
+            local_p = pathlib.Path(tmpdir) / "vault.json"
+
+            loaded, src = workspace_svc.load_personal_workspace_store(local_path=local_p)
+            self.assertEqual(src, "GitHub Sync (owner/vault)")
+            self.assertEqual(mock_st.session_state["vault_remote_sha"], "sha_1")
+            self.assertFalse(mock_st.session_state["vault_remote_degraded"])
+
+            recorded.clear()
+            loaded["transactions"]["AAPL"] = [
+                {"Date": "2026-02-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 200.0, "Fee": 0.0}
+            ]
+            ok, msg = workspace_svc.persist_workspace_store(
+                loaded,
+                "PERSONAL",
+                local_path=local_p,
+                commit_message="Add BUY AAPL",
+            )
+            self.assertTrue(ok)
+            self.assertIn("Synced to GitHub", msg)
+            # Zero GETs before PUT because session already tracks vault_remote_sha
+            self.assertEqual([r["method"] for r in recorded], ["PUT"])
+            self.assertEqual(recorded[0]["body"]["sha"], "sha_1")
+            self.assertEqual(recorded[0]["body"]["message"], "Add BUY AAPL")
+            self.assertEqual(mock_st.session_state["vault_remote_sha"], "sha_2")
+
+            # 2. HTTP 409 conflict must fail (False) even when local disk save succeeds
+            mode["put_status"] = 409
+            ok_conf, msg_conf = workspace_svc.persist_workspace_store(
+                loaded, "PERSONAL", local_path=local_p
+            )
+            self.assertFalse(ok_conf)
+            self.assertIn("conflict", msg_conf.lower())
+            self.assertIn("conflict", mock_st.session_state["vault_sync_conflict"].lower())
+
+            # 3. force_overwrite=True fetches latest remote SHA and recovers
+            mode["put_status"] = 200
+            recorded.clear()
+            ok_force, _msg_f = workspace_svc.persist_workspace_store(
+                loaded, "PERSONAL", local_path=local_p, force_overwrite=True
+            )
+            self.assertTrue(ok_force)
+            self.assertEqual([r["method"] for r in recorded], ["GET", "PUT"])
+            self.assertEqual(mock_st.session_state["vault_sync_conflict"], "")
+
+            # 4. >1MB file fallback via Git Blobs API
+            mode["get_large"] = True
+            large_loaded, large_src = workspace_svc.load_personal_workspace_store(local_path=local_p)
+            self.assertEqual(large_src, "GitHub Sync (owner/vault)")
+            self.assertIn("VOO", large_loaded["transactions"])
+            self.assertEqual(mock_st.session_state["vault_remote_sha"], "blob_sha_999")
+
+        # 5. Degraded remote load blocks remote push until reloaded
+        with patch.object(workspace_svc, "st") as mock_st, \
+             patch.dict(os.environ, env_cfg, clear=True), \
+             patch.object(workspace_svc.urllib.request, "urlopen", side_effect=RuntimeError("network down")), \
+             tempfile.TemporaryDirectory() as tmpdir:
+            mock_st.secrets = {}
+            mock_st.session_state = {}
+            local_p = pathlib.Path(tmpdir) / "vault.json"
+            _fb, fb_src = workspace_svc.load_personal_workspace_store(local_path=local_p)
+            self.assertTrue(fb_src.startswith("Local Fallback"))
+            self.assertTrue(mock_st.session_state["vault_remote_degraded"])
+            self.assertTrue(mock_st.session_state["vault_load_warning"])
+
+            ok_deg, msg_deg = workspace_svc.persist_workspace_store(
+                remote_store, "PERSONAL", local_path=local_p
+            )
+            self.assertFalse(ok_deg)
+            self.assertIn("blocked", msg_deg.lower())
+
+    def test_corrupted_json_backed_up_and_reported(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = pathlib.Path(tmpdir) / "portfolio_data.json"
+            p.write_text("{broken json", encoding="utf-8")
+
+            store1, err1, bkp1 = load_portfolio_store_safe(p)
+            self.assertEqual(store1["transactions"], {})
+            self.assertIsNotNone(err1)
+            self.assertIsNotNone(bkp1)
+            self.assertTrue(bkp1.exists())
+            self.assertIn(".corrupt.", bkp1.name)
+            self.assertEqual(bkp1.read_text(encoding="utf-8"), "{broken json")
+
+            # Second corrupt load (non-dict JSON) creates a second backup without overwriting the first
+            p.write_text("[1, 2, 3]", encoding="utf-8")
+            store2, err2, bkp2 = load_portfolio_store_safe(p)
+            self.assertEqual(store2["transactions"], {})
+            self.assertIsNotNone(err2)
+            self.assertIsNotNone(bkp2)
+            self.assertTrue(bkp2.exists())
+            self.assertNotEqual(bkp1, bkp2)
+            self.assertEqual(bkp1.read_text(encoding="utf-8"), "{broken json")
+            self.assertEqual(bkp2.read_text(encoding="utf-8"), "[1, 2, 3]")
+
+            # load_personal_workspace_store reports recovery warning in session state
+            with patch.object(workspace_svc, "st") as mock_st, \
+                 patch.dict(os.environ, {}, clear=True):
+                mock_st.secrets = {}
+                mock_st.session_state = {}
+                rec_store, rec_src = workspace_svc.load_personal_workspace_store(local_path=p)
+                self.assertEqual(rec_store["transactions"], {})
+                self.assertEqual(rec_src, "Local File (Recovered Backup)")
+                self.assertIn("Corrupted portfolio file", mock_st.session_state["vault_load_warning"])
+
+    def test_passcode_hash_and_bruteforce_rate_limiting(self):
+        hashed = workspace_svc.hash_passcode("my-vault-secret", iterations=1000)
+        self.assertTrue(hashed.startswith("pbkdf2_sha256$1000$"))
+        sha256_spec = "sha256$" + hashlib.sha256(b"alt-secret").hexdigest()
+
+        with patch.object(workspace_svc, "st") as mock_st:
+            mock_st.secrets = {}
+
+            with patch.dict(os.environ, {"PERSONAL_PASSCODE_HASH": hashed}, clear=True):
+                self.assertTrue(workspace_svc.is_passcode_configured())
+                self.assertTrue(workspace_svc.verify_passcode("my-vault-secret"))
+                self.assertFalse(workspace_svc.verify_passcode("wrong"))
+
+            with patch.dict(os.environ, {"PERSONAL_PASSCODE_HASH": sha256_spec}, clear=True):
+                self.assertTrue(workspace_svc.verify_passcode("alt-secret"))
+                self.assertFalse(workspace_svc.verify_passcode("wrong"))
+
+            for bad_hash in ("pbkdf2_sha256$bad", "bcrypt$abc", "sha256$nothex"):
+                with patch.dict(os.environ, {"PERSONAL_PASSCODE_HASH": bad_hash}, clear=True):
+                    self.assertFalse(workspace_svc.verify_passcode("anything"))
+
+            fake_clock = [100.0]
+            limiter = workspace_svc._PasscodeRateLimiter(clock=lambda: fake_clock[0])
+            with patch.object(workspace_svc, "_PASSCODE_LIMITER", limiter), \
+                 patch.dict(os.environ, {"PERSONAL_PASSCODE_HASH": hashed}, clear=True):
+                # First 4 failures warn without locking out
+                for idx in range(4):
+                    ok_a, msg_a = workspace_svc.authenticate_passcode("bad-guess")
+                    self.assertFalse(ok_a)
+                    self.assertIn("Invalid passcode", msg_a)
+                    self.assertEqual(workspace_svc.get_passcode_lockout_remaining(), 0, msg=f"attempt {idx}")
+
+                # 5th failure triggers 30s lockout
+                ok_5, msg_5 = workspace_svc.authenticate_passcode("bad-guess")
+                self.assertFalse(ok_5)
+                self.assertIn("30s", msg_5)
+                self.assertEqual(workspace_svc.get_passcode_lockout_remaining(), 30)
+
+                # Even correct passcode is rejected during active lockout
+                ok_locked, msg_locked = workspace_svc.authenticate_passcode("my-vault-secret")
+                self.assertFalse(ok_locked)
+                self.assertIn("Too many failed attempts", msg_locked)
+
+                # Advancing clock past 30s unlocks and resets counter
+                fake_clock[0] += 31.0
+                self.assertEqual(workspace_svc.get_passcode_lockout_remaining(), 0)
+                ok_final, msg_final = workspace_svc.authenticate_passcode("my-vault-secret")
+                self.assertTrue(ok_final)
+                self.assertEqual(msg_final, "")
+
+    def test_market_cache_thread_safety_and_session_nonce_isolation(self):
+        bucket: dict[str, dict] = {}
+        errors: list[Exception] = []
+
+        def _worker(tid: int):
+            try:
+                for step in range(80):
+                    key = f"SYM_{(tid * 7 + step) % (market_data_svc.MAX_LAST_GOOD_ENTRIES + 40)}"
+                    market_data_svc._set_last_good(bucket, key, {"price": float(step), "nested": [tid, step]})
+                    got = market_data_svc._get_last_good(bucket, key)
+                    if got is not None:
+                        got["nested"].append(-1)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(bucket), market_data_svc.MAX_LAST_GOOD_ENTRIES)
+
+        # Defensive copy check: mutating returned object does not alter bucket contents
+        market_data_svc._set_last_good(bucket, "COPY_CHK", {"price": 123.0})
+        snap = market_data_svc._get_last_good(bucket, "COPY_CHK")
+        snap["price"] = 999.0
+        self.assertEqual(market_data_svc._get_last_good(bucket, "COPY_CHK")["price"], 123.0)
+
+        # Session cache_nonce isolates manual refresh without global .clear()
+        idx = pd.date_range("2026-11-01", periods=10, freq="B")
+        raw = {"QQQ": [{"Date": "2026-11-05", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}]}
+        proc = run_accounting_engine(raw, method="WAC")
+        batch_a = _mock_yf_multi_df({
+            "USDTRY=X": (idx, [45.0] * 10),
+            "GC=F": (idx, [3110.35] * 10),
+            "^GSPC": (idx, [6000.0] * 10),
+            "XU100.IS": (idx, [10000.0] * 10),
+            "QQQ": (idx, [500.0] * 10),
+        })
+        batch_b = _mock_yf_multi_df({
+            "USDTRY=X": (idx, [45.0] * 10),
+            "GC=F": (idx, [3110.35] * 10),
+            "^GSPC": (idx, [6000.0] * 10),
+            "XU100.IS": (idx, [10000.0] * 10),
+            "QQQ": (idx, [525.0] * 10),
+        })
+        call_count = {"n": 0}
+
+        def _mock_dl(*_args, **_kwargs):
+            call_count["n"] += 1
+            return batch_a if call_count["n"] == 1 else batch_b
+
+        with patch.object(market_data_svc.yf, "download", side_effect=_mock_dl), \
+             patch.object(market_data_svc.yf, "Ticker") as mock_tkr:
+            mock_tkr.return_value.fast_info.last_price = None
+            res0, _, _, _ = market_data_svc.fetch_portfolio_data(proc, cache_nonce=0)
+            res0_cached, _, _, _ = market_data_svc.fetch_portfolio_data(proc, cache_nonce=0)
+            res1, _, _, _ = market_data_svc.fetch_portfolio_data(proc, cache_nonce=1)
+            res0_still, _, _, _ = market_data_svc.fetch_portfolio_data(proc, cache_nonce=0)
+
+        self.assertEqual(call_count["n"], 2)
+        self.assertAlmostEqual(res0[0]["Current Price"], 500.0, places=2)
+        self.assertAlmostEqual(res0_cached[0]["Current Price"], 500.0, places=2)
+        self.assertAlmostEqual(res1[0]["Current Price"], 525.0, places=2)
+        self.assertAlmostEqual(res0_still[0]["Current Price"], 500.0, places=2)
+
+        # Ensure UI modules do not trigger process-wide clear_market_caches
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        for rel in ("canli.py", "ui/header.py", "ui/tabs/simulator_tab.py", "ui/tabs/ledger_tab.py"):
+            src_txt = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("clear_market_caches(", src_txt, msg=rel)
+
+    def test_edit_preservation_and_csv_oversell_blocking(self):
+        # 1. Canonical sort_raw_transactions respects Seq across engine & validator
+        same_day = [
+            {"Date": "2026-06-01", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 110.0, "Fee": 0.0, "Seq": 2},
+            {"Date": "2026-06-01", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 0.0, "Seq": 1},
+        ]
+        sorted_tx = sort_raw_transactions(same_day)
+        self.assertEqual(sorted_tx[0]["Action"], "BUY")
+        self.assertEqual(validate_ticker_ledger_sequence("AAA", same_day), [])
+
+        bad_seq = [
+            {"Date": "2026-06-01", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 110.0, "Fee": 0.0, "Seq": 1},
+            {"Date": "2026-06-01", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 0.0, "Seq": 2},
+        ]
+        self.assertTrue(validate_ticker_ledger_sequence("AAA", bad_seq))
+
+        # 2. Validation rejects negative Fee_TRY, bool/non-numeric Seq, and non-finite TRY_Amount
+        self.assertTrue(validate_transaction_entry("AAA", {"Date": "2026-06-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "Fee_TRY": -5.0}))
+        self.assertTrue(validate_transaction_entry("AAA", {"Date": "2026-06-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "Seq": True}))
+        self.assertTrue(validate_transaction_entry("AAA", {"Date": "2026-06-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "Seq": "abc"}))
+        self.assertTrue(validate_transaction_entry("AAA", {"Date": "2026-06-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "TRY_Amount": float("nan")}))
+
+        # 3. CSV parser: Seq, Fee_TRY, blank rows, missing headers, oversell blocking, duplicate detection
+        missing_hdr_parsed, missing_hdr_warn = parse_csv_transactions("Foo,Bar\n1,2\n")
+        self.assertEqual(missing_hdr_parsed, {})
+        self.assertTrue(missing_hdr_warn and "missing required" in missing_hdr_warn[0].lower())
+
+        csv_seq = (
+            "Date,Ticker,Action,Quantity,Gross_Amount,Gross_Proceeds,Fee,Fee_TRY,Seq,Note\n"
+            "2026-11-10,NVDA,BUY,2,200,,1,45,1,Morning buy\n"
+            ",,,,,\n"
+            "2026-11-10,NVDA,SELL,5,,600,1,45,2,Oversell attempt\n"
+        )
+        parsed_seq, warn_seq = parse_csv_transactions(csv_seq)
+        self.assertEqual(warn_seq, [])
+        self.assertEqual(len(parsed_seq["NVDA"]), 2)
+        self.assertEqual(parsed_seq["NVDA"][0]["Seq"], 1)
+        self.assertEqual(parsed_seq["NVDA"][0]["Fee_TRY"], 45.0)
+
+        existing = {"NVDA": [{"Date": "2026-11-10", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 1.0}]}
+        merge_errs = validate_merged_transactions(existing, parsed_seq)
+        self.assertIn("NVDA", merge_errs)
+
+        dups = find_duplicate_transactions(existing, parsed_seq)
+        self.assertTrue(dups and "matches an existing transaction" in dups[0])
+
+        # 4. simulator_tab.py no longer references nonexistent Cost_Basis
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        sim_txt = (repo_root / "ui" / "tabs" / "simulator_tab.py").read_text(encoding="utf-8")
+        self.assertNotIn("Cost_Basis", sim_txt)
+
+        # 5. AppTest: Edit Trade clears Fee_TRY when set to 0 and preserves Seq
+        idx = pd.date_range("2026-01-01", "2026-12-12", freq="B")
+        n = len(idx)
+        mock_batch = _mock_yf_multi_df({
+            "USDTRY=X": (idx, [45.0] * n),
+            "GC=F": (idx, [3110.35] * n),
+            "^GSPC": (idx, [6000.0] * n),
+            "XU100.IS": (idx, [10000.0] * n),
+            "NVDA": (idx, [140.0] * n),
+        })
+        personal_with_seq = normalize_store_data({
+            "schema_version": 2,
+            "transactions": {
+                "NVDA": [
+                    {
+                        "Date": "2026-06-01",
+                        "Action": "BUY",
+                        "Quantity": 2.0,
+                        "Gross_Amount": 250.0,
+                        "Fee": 1.5,
+                        "Fee_TRY": 67.5,
+                        "Seq": 2,
+                        "Note": "Seq trade",
+                    }
+                ]
+            },
+        })
+
+        def _fake_tkr(_sym):
+            m = MagicMock()
+            m.fast_info.last_price = 140.0
+            m.history.return_value = pd.DataFrame()
+            return m
+
+        with patch.dict(os.environ, {"PERSONAL_PASSCODE": "phase7-key"}, clear=False), \
+             patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_fake_tkr), \
+             patch("streamlit_autorefresh.st_autorefresh", return_value=0), \
+             patch("services.workspace.load_personal_workspace_store", return_value=(personal_with_seq, "Local File")), \
+             patch("services.workspace.save_portfolio_store", return_value=(True, "Saved")):
+
+            at = AppTest.from_file("canli.py").run()
+            at.sidebar.text_input(key="personal_passcode_input").input("phase7-key").run()
+            next(b for b in at.sidebar.button if b.label == "Unlock Personal Vault").click().run()
+            self.assertEqual(at.session_state["workspace_mode"], "PERSONAL")
+
+            at.button_group("primary_nav").set_value("TRADES & REPORTS").run()
+            at.button_group("sub_nav_trades_ctrl").set_value("Trade Manager").run()
+            at.radio(key="tm_view_mode_PERSONAL").set_value("Edit / Delete Trade").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            rev_now = int(at.session_state["store_rev"])
+            fee_try_key = f"tm_ed_feetry_PERSONAL_{rev_now}_NVDA_0_BUY"
+            at.number_input(key=fee_try_key).set_value(0.0).run()
+            next(b for b in at.button if b.label == "Save Transaction Edit").click().run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            edited_tx = at.session_state["personal_store"]["transactions"]["NVDA"][0]
+            self.assertEqual(edited_tx["Seq"], 2)
+            self.assertNotIn("Fee_TRY", edited_tx)
+
+
 if __name__ == "__main__":
     unittest.main()
+

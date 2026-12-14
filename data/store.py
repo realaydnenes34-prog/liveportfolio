@@ -1,14 +1,19 @@
 import copy
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
 
 from config.settings import ASSET_METADATA, DEFAULT_WATCHLIST
+from core.accounting import sort_raw_transactions
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_STORE_PATH = Path(__file__).resolve().parent / "portfolio_data.json"
 
@@ -258,17 +263,56 @@ def build_merged_asset_names(store_data: dict | None = None) -> dict[str, str]:
     }
 
 
-def load_portfolio_store(path: Path | str = DEFAULT_STORE_PATH) -> dict:
-    """Load portfolio store JSON from disk with safe schema normalization."""
+def backup_corrupt_file(path: Path | str) -> Path | None:
+    """Copy a corrupted store file to a timestamped .corrupt.<ts> backup without overwriting."""
     p = Path(path)
     if not p.exists():
-        return _default_store()
+        return None
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    suffix = p.suffix or ".json"
+    candidate = p.with_name(f"{p.stem}.corrupt.{ts}{suffix}")
+    counter = 1
+    while candidate.exists():
+        candidate = p.with_name(f"{p.stem}.corrupt.{ts}_{counter}{suffix}")
+        counter += 1
+    try:
+        shutil.copy2(p, candidate)
+        return candidate
+    except OSError as exc:
+        logger.warning("Failed to back up corrupted file %s: %s", p, exc)
+        return None
+
+
+def load_portfolio_store_safe(
+    path: Path | str = DEFAULT_STORE_PATH,
+) -> tuple[dict, str | None, Path | None]:
+    """Load portfolio store JSON safely; back up corrupt files and return (store, error_msg, backup_path)."""
+    p = Path(path)
+    if not p.exists():
+        return _default_store(), None, None
     try:
         with p.open("r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        return normalize_store_data(raw)
-    except Exception:
-        return _default_store()
+        if not isinstance(raw, dict):
+            raise ValueError("Top-level portfolio JSON must be an object.")
+        return normalize_store_data(raw), None, None
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError) as exc:
+        backup_path = backup_corrupt_file(p)
+        logger.error("Failed to load portfolio store %s: %s", p, exc)
+        if backup_path is not None:
+            msg = (
+                f"Corrupted portfolio file '{p.name}' ({exc}). "
+                f"Original backed up to '{backup_path.name}'."
+            )
+        else:
+            msg = f"Corrupted portfolio file '{p.name}' ({exc})."
+        return _default_store(), msg, backup_path
+
+
+def load_portfolio_store(path: Path | str = DEFAULT_STORE_PATH) -> dict:
+    """Load portfolio store JSON from disk with safe schema normalization."""
+    store, _err, _bkp = load_portfolio_store_safe(path)
+    return store
 
 
 def save_portfolio_store(
@@ -371,6 +415,42 @@ def validate_transaction_entry(
         except (TypeError, ValueError):
             errs.append("DIVIDEND requires numeric Dividend.")
 
+    if "TRY_Amount" in tx and tx["TRY_Amount"] is not None:
+        raw_try = tx["TRY_Amount"]
+        if isinstance(raw_try, bool):
+            errs.append("TRY_Amount must be numeric.")
+        else:
+            try:
+                t_val = float(raw_try)
+                if not math.isfinite(t_val):
+                    errs.append("TRY_Amount must be a finite number.")
+            except (TypeError, ValueError):
+                errs.append("TRY_Amount must be numeric.")
+
+    if "Fee_TRY" in tx and tx["Fee_TRY"] is not None:
+        raw_ft = tx["Fee_TRY"]
+        if isinstance(raw_ft, bool):
+            errs.append("Fee_TRY must be numeric.")
+        else:
+            try:
+                ft_val = float(raw_ft)
+                if not math.isfinite(ft_val) or ft_val < 0:
+                    errs.append("Fee_TRY must be a non-negative finite number.")
+            except (TypeError, ValueError):
+                errs.append("Fee_TRY must be numeric.")
+
+    if "Seq" in tx and tx["Seq"] is not None:
+        raw_seq = tx["Seq"]
+        if isinstance(raw_seq, bool):
+            errs.append("Seq must be numeric.")
+        else:
+            try:
+                s_val = float(raw_seq)
+                if not math.isfinite(s_val):
+                    errs.append("Seq must be a finite number.")
+            except (TypeError, ValueError):
+                errs.append("Seq must be numeric.")
+
     return errs
 
 
@@ -388,23 +468,8 @@ def validate_ticker_ledger_sequence(ticker: str, raw_txs: list[dict]) -> list[st
     if errs:
         return errs
 
-    action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
-
-    def _sort_key(tx: dict):
-        dt = datetime.strptime(tx["Date"], "%Y-%m-%d")
-        if "Seq" in tx and tx["Seq"] is not None:
-            try:
-                return (dt, 0, float(tx["Seq"]))
-            except (TypeError, ValueError):
-                pass
-        return (
-            dt,
-            1,
-            float(action_priority.get(str(tx.get("Action", "BUY")).upper(), 5)),
-        )
-
     running_qty = 0.0
-    for tx in sorted(raw_txs, key=_sort_key):
+    for tx in sort_raw_transactions(raw_txs):
         action = str(tx.get("Action", "BUY")).strip().upper()
         qty = abs(float(tx.get("Quantity", 0.0)))
         if action in ("BUY", "DRIP"):
@@ -419,6 +484,76 @@ def validate_ticker_ledger_sequence(ticker: str, raw_txs: list[dict]) -> list[st
                 running_qty = 0.0
 
     return errs
+
+
+def validate_merged_transactions(existing: dict, incoming: dict) -> dict[str, list[str]]:
+    """Validate incoming transactions combined with existing ledger per ticker."""
+    errors_by_ticker: dict[str, list[str]] = {}
+    for ticker, new_txs in (incoming or {}).items():
+        tkr = str(ticker or "").strip().upper()
+        if not tkr or not isinstance(new_txs, list) or not new_txs:
+            continue
+        combined = list((existing or {}).get(tkr, [])) + list(new_txs)
+        errs = validate_ticker_ledger_sequence(tkr, combined)
+        if errs:
+            errors_by_ticker[tkr] = errs
+    return errors_by_ticker
+
+
+def _tx_fingerprint(ticker: str, tx: dict) -> tuple:
+    action = str(tx.get("Action", "BUY")).strip().upper()
+    qty = abs(float(tx.get("Quantity", 0.0) or 0.0))
+    fee = abs(float(tx.get("Fee", 0.0) or 0.0))
+    if action == "BUY":
+        amt = abs(float(tx.get("Gross_Amount", tx.get("Total_Cost", 0.0)) or 0.0))
+    elif action == "SELL":
+        amt = abs(float(tx.get("Gross_Proceeds", 0.0) or 0.0))
+    else:
+        amt = abs(float(tx.get("Dividend", 0.0) or 0.0))
+    return (
+        str(ticker or "").strip().upper(),
+        str(tx.get("Date", "")).strip(),
+        action,
+        round(qty, 6),
+        round(amt, 2),
+        round(fee, 2),
+    )
+
+
+def find_duplicate_transactions(existing: dict, incoming: dict) -> list[str]:
+    """Return human-readable warnings for incoming entries matching existing transactions."""
+    existing_fps: set[tuple] = set()
+    for ticker, txs in (existing or {}).items():
+        tkr = str(ticker or "").strip().upper()
+        if not tkr or not isinstance(txs, list):
+            continue
+        for tx in txs:
+            try:
+                existing_fps.add(_tx_fingerprint(tkr, tx))
+            except (TypeError, ValueError):
+                continue
+
+    warnings: list[str] = []
+    seen_incoming: set[tuple] = set()
+    for ticker, txs in (incoming or {}).items():
+        tkr = str(ticker or "").strip().upper()
+        if not tkr or not isinstance(txs, list):
+            continue
+        for tx in txs:
+            try:
+                fp = _tx_fingerprint(tkr, tx)
+            except (TypeError, ValueError):
+                continue
+            if fp in existing_fps:
+                warnings.append(
+                    f"{tkr} ({fp[1]} {fp[2]}, Qty {fp[3]:g}, Amt {fp[4]:,.2f}) matches an existing transaction."
+                )
+            elif fp in seen_incoming:
+                warnings.append(
+                    f"{tkr} ({fp[1]} {fp[2]}, Qty {fp[3]:g}, Amt {fp[4]:,.2f}) appears multiple times in import."
+                )
+            seen_incoming.add(fp)
+    return warnings
 
 
 def update_transaction_entry(
@@ -600,11 +735,17 @@ _HEADER_ALIASES = {
     "komisyon": "fee",
     "tax": "fee",
     "stopaj": "fee",
+    "fee_try": "fee_try",
+    "komisyon_tl": "fee_try",
+    "stopaj_tl": "fee_try",
     "fee_type": "fee_type",
     "kesinti_turu": "fee_type",
     "try_amount": "try_amount",
     "tl_tutar": "try_amount",
     "try": "try_amount",
+    "seq": "seq",
+    "sira": "seq",
+    "order": "seq",
     "note": "note",
     "not": "note",
     "aciklama": "note",
@@ -680,10 +821,19 @@ def parse_csv_transactions(
         if norm in _HEADER_ALIASES:
             col_map[raw_col] = _HEADER_ALIASES[norm]
 
+    mapped_cols = set(col_map.values())
+    if "date" not in mapped_cols or "ticker" not in mapped_cols:
+        return {}, [
+            f"CSV is missing required Date/Ticker columns. Detected headers: {', '.join(reader.fieldnames)}"
+        ]
+
     parsed: dict[str, list[dict]] = {}
     warnings: list[str] = []
 
     for row_num, raw_row in enumerate(reader, start=2):
+        if not any(str(v or "").strip() for v in raw_row.values()):
+            continue
+
         norm_row: dict[str, str] = {}
         for orig_k, v in raw_row.items():
             canon_k = col_map.get(orig_k)
@@ -701,6 +851,10 @@ def parse_csv_transactions(
         gross_proc = _parse_float_flexible(norm_row.get("gross_proceeds"))
         dividend = _parse_float_flexible(norm_row.get("dividend"))
         try_amt = _parse_float_flexible(norm_row.get("try_amount"))
+        raw_seq = norm_row.get("seq", "")
+        raw_fee_try = norm_row.get("fee_try", "")
+        seq_val = _parse_float_flexible(raw_seq) if raw_seq else None
+        fee_try_val = _parse_float_flexible(raw_fee_try) if raw_fee_try else None
         fee_type = norm_row.get("fee_type") or None
         note = norm_row.get("note") or f"CSV Import ({action})"
 
@@ -719,6 +873,16 @@ def parse_csv_transactions(
             tx["Fee_Type"] = fee_type
         if try_amt is not None:
             tx["TRY_Amount"] = abs(try_amt)
+        if raw_seq:
+            if seq_val is not None and math.isfinite(seq_val):
+                tx["Seq"] = int(seq_val) if float(seq_val).is_integer() else seq_val
+            else:
+                tx["Seq"] = raw_seq
+        if raw_fee_try:
+            if fee_try_val is not None and math.isfinite(fee_try_val) and fee_try_val >= 0:
+                tx["Fee_TRY"] = abs(fee_try_val)
+            else:
+                tx["Fee_TRY"] = fee_try_val if fee_try_val is not None else raw_fee_try
 
         if action == "BUY":
             tx["Gross_Amount"] = (

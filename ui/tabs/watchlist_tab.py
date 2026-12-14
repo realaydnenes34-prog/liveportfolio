@@ -34,6 +34,7 @@ def render_watchlist_tab(
     default_watchlist: list[dict],
     workspace_mode: str = "DEMO",
     store_rev: int = 0,
+    cache_nonce: int = 0,
 ) -> None:
     """Render Tab 4: Live Watchlist & Target Price Monitor."""
     st.markdown("#### Live Watchlist & Target Price Monitor")
@@ -47,7 +48,7 @@ def render_watchlist_tab(
     watchlist_items = store_obj["watchlist"]
 
     symbols = tuple(item["ticker"] for item in watchlist_items if item.get("ticker"))
-    quotes = fetch_watchlist_data(symbols)
+    quotes = fetch_watchlist_data(symbols, cache_nonce=cache_nonce)
 
     rows = []
     buy_zone_cnt = 0
@@ -163,6 +164,9 @@ def render_watchlist_tab(
         with m_col1:
             with st.form(f"watchlist_add_form_{key_ns}", clear_on_submit=False):
                 st.markdown("##### Add or Update Watchlist Symbol")
+                st.caption(
+                    "Target prices use the instrument's native quote currency ($ for US/Commodities, ₺ for BIST `.IS`)."
+                )
                 c1, c2 = st.columns(2)
                 new_tkr = (
                     c1.text_input(
@@ -185,7 +189,7 @@ def render_watchlist_tab(
                 ).strip()
                 c3, c4 = st.columns(2)
                 new_buy = c3.number_input(
-                    "Target Buy Price (0 = None)",
+                    "Target Buy Price (Native Ccy, 0 = None)",
                     min_value=0.0,
                     value=0.0,
                     step=1.0,
@@ -193,7 +197,7 @@ def render_watchlist_tab(
                     key=f"wl_buy_{key_ns}",
                 )
                 new_sell = c4.number_input(
-                    "Target Sell Price (0 = None)",
+                    "Target Sell Price (Native Ccy, 0 = None)",
                     min_value=0.0,
                     value=0.0,
                     step=1.0,
@@ -206,32 +210,44 @@ def render_watchlist_tab(
                 if submitted and new_tkr:
                     t_buy_val = float(new_buy) if new_buy > 0 else None
                     t_sell_val = float(new_sell) if new_sell > 0 else None
-                    updated = False
-                    for item in watchlist_items:
-                        if item["ticker"] == new_tkr:
-                            if new_name:
-                                item["name"] = new_name
-                            item["asset_class"] = new_class
-                            item["target_buy"] = t_buy_val
-                            item["target_sell"] = t_sell_val
-                            updated = True
-                            break
-                    if not updated:
-                        watchlist_items.append(
-                            {
-                                "ticker": new_tkr,
-                                "name": new_name or new_tkr,
-                                "asset_class": new_class,
-                                "target_buy": t_buy_val,
-                                "target_sell": t_sell_val,
-                            }
+                    if t_buy_val and t_sell_val and t_sell_val <= t_buy_val:
+                        st.error(
+                            "Target Sell price must be greater than Target Buy price."
                         )
-                    ok, msg = persist_workspace_store(store_obj, workspace_mode)
-                    if ok:
-                        st.toast(f"Watchlist saved ({msg}).")
                     else:
-                        st.info(msg)
-                    st.rerun()
+                        updated = False
+                        for item in watchlist_items:
+                            if item["ticker"] == new_tkr:
+                                if new_name:
+                                    item["name"] = new_name
+                                item["asset_class"] = new_class
+                                item["target_buy"] = t_buy_val
+                                item["target_sell"] = t_sell_val
+                                updated = True
+                                break
+                        if not updated:
+                            watchlist_items.append(
+                                {
+                                    "ticker": new_tkr,
+                                    "name": new_name or new_tkr,
+                                    "asset_class": new_class,
+                                    "target_buy": t_buy_val,
+                                    "target_sell": t_sell_val,
+                                }
+                            )
+                        ok, msg = persist_workspace_store(
+                            store_obj,
+                            workspace_mode,
+                            commit_message=f"Update watchlist ({new_tkr})",
+                        )
+                        st.session_state["store_rev"] = (
+                            int(st.session_state.get("store_rev", store_rev)) + 1
+                        )
+                        if ok:
+                            st.toast(f"Watchlist saved ({msg}).")
+                        else:
+                            st.toast(f"Saved in session; sync failed ({msg}).")
+                        st.rerun()
 
         with m_col2:
             st.markdown("##### Remove or Reset")
@@ -249,9 +265,18 @@ def render_watchlist_tab(
                     store_obj["watchlist"] = [
                         x for x in watchlist_items if x["ticker"] != rem_tkr
                     ]
-                    persist_workspace_store(store_obj, workspace_mode)
+                    ok, msg = persist_workspace_store(
+                        store_obj,
+                        workspace_mode,
+                        commit_message=f"Remove {rem_tkr} from watchlist",
+                    )
                     st.session_state["store_rev"] = (
                         int(st.session_state.get("store_rev", store_rev)) + 1
+                    )
+                    st.toast(
+                        f"Removed {rem_tkr} ({msg})."
+                        if ok
+                        else f"Removed in session; sync failed ({msg})."
                     )
                     st.rerun()
             if st.button(
@@ -260,8 +285,17 @@ def render_watchlist_tab(
                 key=f"wl_reset_btn_{key_ns}",
             ):
                 store_obj["watchlist"] = [dict(item) for item in default_watchlist]
-                persist_workspace_store(store_obj, workspace_mode)
+                ok, msg = persist_workspace_store(
+                    store_obj,
+                    workspace_mode,
+                    commit_message="Reset watchlist to defaults",
+                )
                 st.session_state["store_rev"] = (
                     int(st.session_state.get("store_rev", store_rev)) + 1
+                )
+                st.toast(
+                    f"Watchlist reset ({msg})."
+                    if ok
+                    else f"Reset in session; sync failed ({msg})."
                 )
                 st.rerun()

@@ -16,16 +16,17 @@ from core.analytics import compute_trade_scorecard, compute_twr_and_risk, comput
 from core.market_hours import get_market_statuses
 from core.rebalance import compute_cash_balances
 from data.demo_data import build_demo_portfolio_store
-from data.store import build_merged_asset_metadata
+from data.store import build_merged_asset_metadata, export_store_json_bytes
 from services.market_data import (
-    clear_market_caches,
     fetch_historical_chart_data,
     fetch_portfolio_data,
 )
 from services.workspace import (
+    authenticate_passcode,
+    get_passcode_lockout_remaining,
     is_passcode_configured,
     load_personal_workspace_store,
-    verify_passcode,
+    persist_workspace_store,
 )
 from ui.header import render_kpi_strip, render_sidebar, render_ticker_bar
 from ui.styles import inject_global_styles
@@ -128,6 +129,7 @@ def _build_analytics_bundle(
     manual_prices: dict | None = None,
     asset_overrides: dict | None = None,
     asset_names: dict | None = None,
+    cache_nonce: int = 0,
 ) -> dict:
     """Compute historical series, TWR/risk metrics, XIRR, and scorecard on demand."""
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
@@ -136,6 +138,7 @@ def _build_analytics_bundle(
         selected_b_ticker,
         manual_prices=manual_prices,
         asset_overrides=asset_overrides,
+        cache_nonce=cache_nonce,
     )
     twr_res = compute_twr_and_risk(
         df_history, portfolio_transactions, risk_free_rate=RISK_FREE_RATE
@@ -179,6 +182,10 @@ if "personal_store" not in st.session_state:
 if "personal_source" not in st.session_state:
     st.session_state["personal_source"] = "Local File"
 st.session_state.setdefault("vault_error", "")
+st.session_state.setdefault("market_cache_nonce", 0)
+st.session_state.setdefault("vault_sync_conflict", "")
+st.session_state.setdefault("vault_load_warning", "")
+st.session_state.setdefault("vault_remote_degraded", False)
 
 if (
     st.session_state["workspace_mode"] == "PERSONAL"
@@ -193,7 +200,6 @@ def _on_reset_demo() -> None:
     st.session_state["portfolio_store"] = fresh_demo
     st.session_state["vault_error"] = ""
     st.session_state["store_rev"] = int(st.session_state.get("store_rev", 0)) + 1
-    clear_market_caches(scope="portfolio")
 
 
 def _on_lock_personal() -> None:
@@ -201,13 +207,17 @@ def _on_lock_personal() -> None:
     st.session_state["personal_store"] = None
     st.session_state["portfolio_store"] = st.session_state["demo_store"]
     st.session_state["vault_error"] = ""
+    st.session_state["vault_sync_conflict"] = ""
+    st.session_state["vault_load_warning"] = ""
+    st.session_state["vault_remote_degraded"] = False
+    st.session_state.pop("vault_remote_sha", None)
     st.session_state["store_rev"] = int(st.session_state.get("store_rev", 0)) + 1
-    clear_market_caches(scope="portfolio")
 
 
 def _on_unlock_personal() -> None:
     attempt = st.session_state.get("personal_passcode_input", "")
-    if verify_passcode(attempt):
+    ok_auth, auth_msg = authenticate_passcode(attempt)
+    if ok_auth:
         p_store, p_src = load_personal_workspace_store()
         st.session_state["personal_store"] = p_store
         st.session_state["personal_source"] = p_src
@@ -215,15 +225,13 @@ def _on_unlock_personal() -> None:
         st.session_state["workspace_mode"] = "PERSONAL"
         st.session_state["vault_error"] = ""
         st.session_state["store_rev"] = int(st.session_state.get("store_rev", 0)) + 1
-        clear_market_caches(scope="portfolio")
     else:
-        st.session_state["vault_error"] = (
-            "Invalid passcode. Staying in Demo Showcase mode."
-        )
+        st.session_state["vault_error"] = auth_msg
 
 
 workspace_mode = st.session_state["workspace_mode"]
 store_rev = int(st.session_state["store_rev"])
+market_cache_nonce = int(st.session_state.get("market_cache_nonce", 0))
 passcode_configured = is_passcode_configured()
 sync_source = (
     st.session_state["personal_source"]
@@ -239,6 +247,7 @@ settings = render_sidebar(
     on_lock=_on_lock_personal,
     on_reset_demo=_on_reset_demo,
     vault_error=st.session_state.get("vault_error", ""),
+    lockout_remaining=get_passcode_lockout_remaining(),
 )
 
 store_data = (
@@ -274,6 +283,7 @@ results, errors, usd_try_rate, market_pulse = fetch_portfolio_data(
     portfolio_transactions,
     manual_prices=manual_prices,
     asset_overrides=asset_overrides,
+    cache_nonce=market_cache_nonce,
 )
 market_statuses = get_market_statuses()
 fx_multiplier = 1.0 if "USD" in settings["base_currency"] else usd_try_rate
@@ -289,6 +299,61 @@ render_ticker_bar(
     cost_method=cost_method,
     workspace_mode=workspace_mode,
 )
+
+if workspace_mode == "PERSONAL" and st.session_state.get("vault_load_warning"):
+    st.warning(st.session_state["vault_load_warning"])
+
+if workspace_mode == "PERSONAL" and st.session_state.get("vault_sync_conflict"):
+    st.error(st.session_state["vault_sync_conflict"])
+    c_rec1, c_rec2, c_rec3 = st.columns([1.0, 1.0, 1.2])
+    with c_rec1:
+        if st.button(
+            "Reload Remote Vault",
+            use_container_width=True,
+            key="vault_conflict_reload_btn",
+        ):
+            p_store, p_src = load_personal_workspace_store()
+            st.session_state["personal_store"] = p_store
+            st.session_state["personal_source"] = p_src
+            st.session_state["portfolio_store"] = p_store
+            st.session_state["store_rev"] = (
+                int(st.session_state.get("store_rev", 0)) + 1
+            )
+            st.session_state["market_cache_nonce"] = (
+                int(st.session_state.get("market_cache_nonce", 0)) + 1
+            )
+            st.rerun()
+    with c_rec2:
+        st.download_button(
+            "Download Local JSON Backup",
+            data=export_store_json_bytes(store_data),
+            file_name="portfolio_conflict_backup.json",
+            mime="application/json",
+            use_container_width=True,
+            key="vault_conflict_backup_btn",
+        )
+    with c_rec3:
+        confirm_force = st.checkbox(
+            "Confirm overwrite remote",
+            key="vault_conflict_force_chk",
+        )
+        if st.button(
+            "Force Push Local State",
+            disabled=not confirm_force,
+            use_container_width=True,
+            key="vault_conflict_force_btn",
+        ):
+            ok_f, msg_f = persist_workspace_store(
+                store_data,
+                workspace_mode,
+                commit_message="Force sync portfolio store from Live Portfolio Pro",
+                force_overwrite=True,
+            )
+            if ok_f:
+                st.toast(f"Remote vault updated ({msg_f}).")
+                st.rerun()
+            else:
+                st.error(msg_f)
 
 if errors:
     for err in errors:
@@ -362,6 +427,7 @@ elif active_section == "PERFORMANCE":
         manual_prices=manual_prices,
         asset_overrides=asset_overrides,
         asset_names=merged_asset_names,
+        cache_nonce=market_cache_nonce,
     )
     render_performance_tab(
         portfolio_transactions=portfolio_transactions,
@@ -394,6 +460,7 @@ elif active_section == "MARKETS & TA":
             asset_metadata=merged_asset_metadata,
             manual_tickers=manual_tickers,
             workspace_mode=workspace_mode,
+            cache_nonce=market_cache_nonce,
         )
     else:
         open_tickers = (
@@ -407,6 +474,7 @@ elif active_section == "MARKETS & TA":
             default_watchlist=DEFAULT_WATCHLIST,
             workspace_mode=workspace_mode,
             store_rev=store_rev,
+            cache_nonce=market_cache_nonce,
         )
 
 elif active_section == "CASH & REBALANCE":
@@ -466,6 +534,7 @@ elif active_section == "TRADES & REPORTS":
                 manual_prices=manual_prices,
                 asset_overrides=asset_overrides,
                 asset_names=merged_asset_names,
+                cache_nonce=market_cache_nonce,
             ),
             workspace_mode=workspace_mode,
             store_rev=store_rev,

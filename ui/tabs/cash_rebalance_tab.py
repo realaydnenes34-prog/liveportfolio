@@ -239,11 +239,15 @@ def render_cash_rebalance_tab(
             key=f"reb_save_tgt_{key_ns}",
         ):
             store_data["target_allocation"] = edited_targets
-            ok, msg = persist_workspace_store(store_data, workspace_mode)
+            ok, msg = persist_workspace_store(
+                store_data,
+                workspace_mode,
+                commit_message="Update target allocation",
+            )
             if ok:
                 st.toast(f"Target weights saved ({msg}).")
             else:
-                st.info(msg)
+                st.warning(msg)
 
     class_val_map = (
         {
@@ -414,14 +418,18 @@ def render_cash_rebalance_tab(
                         "Note": c_note.strip() or f"{c_type.title()} ({c_ccy})",
                     }
                     store_data.setdefault("cash_ledger", []).append(new_entry)
-                    ok, msg = persist_workspace_store(store_data, workspace_mode)
+                    ok, msg = persist_workspace_store(
+                        store_data,
+                        workspace_mode,
+                        commit_message=f"Add {c_type} {c_ccy} cash entry",
+                    )
                     st.session_state["store_rev"] = (
                         int(st.session_state.get("store_rev", store_rev)) + 1
                     )
                     if ok:
                         st.toast(f"Cash entry recorded ({msg}).")
                     else:
-                        st.info(msg)
+                        st.toast(f"Recorded locally; sync failed ({msg}).")
                     st.rerun()
 
         with c_col2:
@@ -500,11 +508,19 @@ def render_cash_rebalance_tab(
                                 st.error(er)
                         else:
                             store_data["cash_ledger"] = new_ledger
-                            ok, msg = persist_workspace_store(store_data, workspace_mode)
+                            ok, msg = persist_workspace_store(
+                                store_data,
+                                workspace_mode,
+                                commit_message="Edit cash entry",
+                            )
                             st.session_state["store_rev"] = (
                                 int(st.session_state.get("store_rev", store_rev)) + 1
                             )
-                            st.toast(f"Cash entry updated ({msg}).")
+                            st.toast(
+                                f"Cash entry updated ({msg})."
+                                if ok
+                                else f"Updated locally; sync failed ({msg})."
+                            )
                             st.rerun()
 
                 d_col1, d_col2 = st.columns(2)
@@ -519,11 +535,19 @@ def render_cash_rebalance_tab(
                             st.error("; ".join(errs))
                         else:
                             store_data["cash_ledger"] = new_ledger
-                            ok, msg = persist_workspace_store(store_data, workspace_mode)
+                            ok, msg = persist_workspace_store(
+                                store_data,
+                                workspace_mode,
+                                commit_message="Delete cash entry",
+                            )
                             st.session_state["store_rev"] = (
                                 int(st.session_state.get("store_rev", store_rev)) + 1
                             )
-                            st.toast(f"Cash entry deleted ({msg}).")
+                            st.toast(
+                                f"Cash entry deleted ({msg})."
+                                if ok
+                                else f"Deleted locally; sync failed ({msg})."
+                            )
                             st.rerun()
                 with d_col2:
                     confirm_clear = st.checkbox(
@@ -537,9 +561,18 @@ def render_cash_rebalance_tab(
                         key=f"cash_clear_all_{key_ns}",
                     ):
                         store_data["cash_ledger"] = []
-                        persist_workspace_store(store_data, workspace_mode)
+                        ok, msg = persist_workspace_store(
+                            store_data,
+                            workspace_mode,
+                            commit_message="Clear cash ledger",
+                        )
                         st.session_state["store_rev"] = (
                             int(st.session_state.get("store_rev", store_rev)) + 1
+                        )
+                        st.toast(
+                            f"Cash ledger cleared ({msg})."
+                            if ok
+                            else f"Cleared locally; sync failed ({msg})."
                         )
                         st.rerun()
             else:

@@ -1,4 +1,11 @@
-from core.accounting import clean_zero, compute_available_qty, run_accounting_engine
+from core.accounting import (
+    TX_ACTION_PRIORITY,
+    clean_zero,
+    compute_available_qty,
+    run_accounting_engine,
+    sort_raw_transactions,
+    tx_sort_key,
+)
 from core.analytics import (
     build_ta_trade_markers,
     classify_watchlist_alert,
@@ -36,6 +43,7 @@ from core.reports import generate_excel_report, generate_pdf_statement
 
 __all__ = [
     "PRIVACY_MASK",
+    "TX_ACTION_PRIORITY",
     "apply_table_styles",
     "badge_class",
     "build_ta_trade_markers",
@@ -62,7 +70,9 @@ __all__ = [
     "generate_pdf_statement",
     "get_market_statuses",
     "run_accounting_engine",
+    "sort_raw_transactions",
     "style_pnl_cells",
     "style_status_cells",
     "style_tx_type",
+    "tx_sort_key",
 ]

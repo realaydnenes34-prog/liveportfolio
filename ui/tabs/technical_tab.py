@@ -48,6 +48,7 @@ def render_technical_tab(
     asset_metadata: dict | None = None,
     manual_tickers: set[str] | None = None,
     workspace_mode: str = "DEMO",
+    cache_nonce: int = 0,
 ) -> None:
     """Render Tab 3: Pro Technical Analysis Terminal with Distinct BUY / DRIP / SELL Markers."""
     st.markdown("#### Live Market & Technical Analysis Terminal")
@@ -162,7 +163,9 @@ def render_technical_tab(
 
     try:
         try:
-            ta_full = fetch_ta_history(selected_ta_ticker, fetch_period)
+            ta_full = fetch_ta_history(
+                selected_ta_ticker, fetch_period, cache_nonce=cache_nonce
+            )
         except ValueError:
             ta_full = pd.DataFrame()
 

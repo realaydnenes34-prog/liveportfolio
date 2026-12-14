@@ -16,11 +16,12 @@ from core.reports import generate_excel_report, generate_pdf_statement
 from data.store import (
     build_sample_csv_template,
     export_store_json_bytes,
+    find_duplicate_transactions,
     merge_transactions,
     normalize_store_data,
     parse_csv_transactions,
+    validate_merged_transactions,
 )
-from services.market_data import clear_market_caches
 from services.workspace import persist_workspace_store
 
 
@@ -276,33 +277,23 @@ def render_ledger_tab(
                         for tx in lst
                     ]
                     if preview_rows:
-                        # Check for chronological SELL quantities exceeding available holdings
-                        action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
                         existing_map = store_data.get("transactions", {})
-                        oversell_warnings = []
-                        for tkr, new_txs in parsed_dict.items():
-                            new_ids = {id(t) for t in new_txs}
-                            combined = list(existing_map.get(tkr, [])) + list(new_txs)
-                            combined.sort(
-                                key=lambda x: (
-                                    datetime.strptime(x["Date"], "%Y-%m-%d"),
-                                    action_priority.get(str(x.get("Action", "BUY")).upper(), 5),
-                                )
-                            )
-                            running_q = 0.0
-                            for item in combined:
-                                act = str(item.get("Action", "BUY")).upper()
-                                q = abs(float(item.get("Quantity", 0.0)))
-                                if act in ("BUY", "DRIP"):
-                                    running_q += q
-                                elif act == "SELL":
-                                    if id(item) in new_ids and q > running_q + 1e-6:
-                                        oversell_warnings.append(
-                                            f"{tkr} ({item['Date']}): SELL {q:.4f} exceeds available {running_q:.4f} units."
-                                        )
-                                    running_q = max(0.0, running_q - q)
-                        for ow in oversell_warnings[:5]:
-                            st.warning(f"Oversell warning — {ow}")
+                        merge_errors_by_tkr = validate_merged_transactions(
+                            existing_map, parsed_dict
+                        )
+                        flat_merge_errors = [
+                            f"{tkr}: {err}"
+                            for tkr, errs in merge_errors_by_tkr.items()
+                            for err in errs
+                        ]
+                        for err in flat_merge_errors[:8]:
+                            st.error(f"Ledger validation error — {err}")
+
+                        dup_warnings = find_duplicate_transactions(
+                            existing_map, parsed_dict
+                        )
+                        for dw in dup_warnings[:5]:
+                            st.warning(f"Potential duplicate — {dw}")
 
                         st.success(
                             f"Parsed {len(preview_rows)} valid trade(s) across {len(parsed_dict)} ticker(s)."
@@ -315,20 +306,37 @@ def render_ledger_tab(
                         if st.button(
                             "Merge Imported Trades into Portfolio",
                             type="primary",
+                            disabled=bool(flat_merge_errors),
                             use_container_width=True,
                             key=f"ledger_merge_btn_{key_ns}",
                         ):
-                            merged, added = merge_transactions(
-                                store_data.get("transactions", {}), parsed_dict
+                            recheck_errs = validate_merged_transactions(
+                                existing_map, parsed_dict
                             )
-                            store_data["transactions"] = merged
-                            ok, msg = persist_workspace_store(store_data, workspace_mode)
-                            st.session_state["store_rev"] = (
-                                int(st.session_state.get("store_rev", store_rev)) + 1
-                            )
-                            clear_market_caches(scope="portfolio")
-                            st.toast(f"Merged {added} trades ({msg}).")
-                            st.rerun()
+                            if recheck_errs:
+                                st.error(
+                                    "Import blocked due to chronological oversell or validation errors."
+                                )
+                            else:
+                                merged, added = merge_transactions(
+                                    store_data.get("transactions", {}), parsed_dict
+                                )
+                                store_data["transactions"] = merged
+                                ok, msg = persist_workspace_store(
+                                    store_data,
+                                    workspace_mode,
+                                    commit_message=f"Import {added} CSV trades",
+                                )
+                                st.session_state["store_rev"] = (
+                                    int(st.session_state.get("store_rev", store_rev))
+                                    + 1
+                                )
+                                st.toast(
+                                    f"Merged {added} trades ({msg})."
+                                    if ok
+                                    else f"Merged locally; sync failed ({msg})."
+                                )
+                                st.rerun()
                     else:
                         st.error("No valid transactions could be parsed from this CSV.")
 
@@ -351,12 +359,19 @@ def render_ledger_tab(
                                 st.session_state["personal_store"] = restored
                             else:
                                 st.session_state["demo_store"] = restored
-                            ok, msg = persist_workspace_store(restored, workspace_mode)
+                            ok, msg = persist_workspace_store(
+                                restored,
+                                workspace_mode,
+                                commit_message="Restore portfolio store from JSON backup",
+                            )
                             st.session_state["store_rev"] = (
                                 int(st.session_state.get("store_rev", store_rev)) + 1
                             )
-                            clear_market_caches(scope="portfolio")
-                            st.toast(f"Portfolio restored ({msg}).")
+                            st.toast(
+                                f"Portfolio restored ({msg})."
+                                if ok
+                                else f"Restored locally; sync failed ({msg})."
+                            )
                             st.rerun()
                     except Exception as exc:
                         st.error(f"Invalid JSON backup file: {exc}")

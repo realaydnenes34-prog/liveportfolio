@@ -1,3 +1,5 @@
+import copy
+import threading
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -15,9 +17,26 @@ from core.indicators import compute_rsi
 from data.store import resolve_ticker_meta
 
 # In-process resilience cache so transient Yahoo timeouts do not wipe active quotes
+_CACHE_LOCK = threading.Lock()
+MAX_LAST_GOOD_ENTRIES = 500
 _LAST_GOOD_PULSE: dict[str, dict] = {}
 _LAST_GOOD_SNAP: dict[str, dict] = {}
 _LAST_GOOD_WATCHLIST: dict[str, dict] = {}
+
+
+def _get_last_good(bucket: dict[str, dict], key: str) -> dict | None:
+    with _CACHE_LOCK:
+        val = bucket.get(key)
+        return copy.deepcopy(val) if val is not None else None
+
+
+def _set_last_good(bucket: dict[str, dict], key: str, value: dict) -> None:
+    with _CACHE_LOCK:
+        if key in bucket:
+            bucket.pop(key, None)
+        elif len(bucket) >= MAX_LAST_GOOD_ENTRIES:
+            bucket.pop(next(iter(bucket)), None)
+        bucket[key] = copy.deepcopy(value)
 
 
 def _extract_symbol_df(batch_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
@@ -61,8 +80,9 @@ def _pulse_from_df(
             prev_close = float(closes.iloc[-2]) if len(closes) > 1 else price
 
     if price is None or pd.isna(price) or price <= 0:
-        if symbol in _LAST_GOOD_PULSE:
-            return _LAST_GOOD_PULSE[symbol]
+        cached = _get_last_good(_LAST_GOOD_PULSE, symbol)
+        if cached is not None:
+            return cached
         return {"price": float(fallback_price), "change_pct": 0.0}
 
     price = price / divisor
@@ -73,7 +93,7 @@ def _pulse_from_df(
         change_pct = 0.0
 
     quote = {"price": float(price), "change_pct": float(change_pct)}
-    _LAST_GOOD_PULSE[symbol] = quote
+    _set_last_good(_LAST_GOOD_PULSE, symbol, quote)
     return quote
 
 
@@ -122,8 +142,9 @@ def _snap_from_df(ticker: str, hist: pd.DataFrame) -> dict:
             pass
 
     if price_data is None or pd.isna(price_data):
-        if ticker in _LAST_GOOD_SNAP:
-            return _LAST_GOOD_SNAP[ticker]
+        cached = _get_last_good(_LAST_GOOD_SNAP, ticker)
+        if cached is not None:
+            return cached
         return {
             "last_price": None,
             "prev_close": None,
@@ -142,12 +163,18 @@ def _snap_from_df(ticker: str, hist: pd.DataFrame) -> dict:
         "high_52w": high_52w,
         "sparkline_30d": sparkline_30d,
     }
-    _LAST_GOOD_SNAP[ticker] = snap
+    _set_last_good(_LAST_GOOD_SNAP, ticker, snap)
     return snap
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_portfolio_data(transactions_dict, manual_prices=None, asset_overrides=None):
+@st.cache_data(ttl=60, max_entries=128, show_spinner=False)
+def fetch_portfolio_data(
+    transactions_dict,
+    manual_prices=None,
+    asset_overrides=None,
+    cache_nonce: int = 0,
+):
+    _ = cache_nonce
     results = []
     errors = []
     manual_prices_map = manual_prices or {}
@@ -462,10 +489,15 @@ def _clean_close_series(sub_df: pd.DataFrame) -> pd.Series | None:
     return s
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=64, show_spinner=False)
 def fetch_historical_chart_data(
-    transactions_dict, benchmark_ticker=None, manual_prices=None, asset_overrides=None
+    transactions_dict,
+    benchmark_ticker=None,
+    manual_prices=None,
+    asset_overrides=None,
+    cache_nonce: int = 0,
 ):
+    _ = cache_nonce
     manual_prices_map = manual_prices or {}
     overrides_map = asset_overrides or {}
 
@@ -695,8 +727,9 @@ def fetch_historical_chart_data(
     return df_history
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_ta_history(ticker: str, period: str) -> pd.DataFrame:
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False)
+def fetch_ta_history(ticker: str, period: str, cache_nonce: int = 0) -> pd.DataFrame:
+    _ = cache_nonce
     hist = yf.Ticker(ticker).history(period=period)
     if hist is None or hist.empty:
         raise ValueError(f"Empty history for {ticker} ({period})")
@@ -713,7 +746,7 @@ def _safe_float(val) -> float | None:
         return None
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, max_entries=128, show_spinner=False)
 def fetch_instrument_fundamentals(ticker: str) -> dict:
     """Safely fetch optional fundamental stats (Beta, Yield, P/E, 52W) for TA snapshot strip."""
     out = {
@@ -767,9 +800,12 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
     return out
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
+@st.cache_data(ttl=120, max_entries=128, show_spinner=False)
+def fetch_watchlist_data(
+    symbols: tuple[str, ...], cache_nonce: int = 0
+) -> dict[str, dict]:
     """Fetch 6M history in a single batch for Watchlist price, 1D/1M %, RSI(14), and sparklines."""
+    _ = cache_nonce
     clean_syms = [s.strip().upper() for s in symbols if s and s.strip()]
     if not clean_syms:
         return {}
@@ -792,14 +828,16 @@ def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
             sub = _fetch_single_history_fallback(sym, period="6mo")
 
         if sub is None or sub.empty or "Close" not in sub.columns:
-            if sym in _LAST_GOOD_WATCHLIST:
-                results[sym] = _LAST_GOOD_WATCHLIST[sym]
+            cached = _get_last_good(_LAST_GOOD_WATCHLIST, sym)
+            if cached is not None:
+                results[sym] = cached
             continue
 
         closes = sub["Close"].dropna().astype(float)
         if closes.empty:
-            if sym in _LAST_GOOD_WATCHLIST:
-                results[sym] = _LAST_GOOD_WATCHLIST[sym]
+            cached = _get_last_good(_LAST_GOOD_WATCHLIST, sym)
+            if cached is not None:
+                results[sym] = cached
             continue
 
         divisor = TROY_OUNCE_TO_GRAM if sym == "GC=F" else 1.0
@@ -837,7 +875,7 @@ def fetch_watchlist_data(symbols: tuple[str, ...]) -> dict[str, dict]:
             "high_6m": high_6m,
             "currency": "₺" if sym.endswith(".IS") else "$",
         }
-        _LAST_GOOD_WATCHLIST[sym] = entry
+        _set_last_good(_LAST_GOOD_WATCHLIST, sym, entry)
         results[sym] = entry
 
     return results

@@ -3,7 +3,6 @@ import streamlit as st
 
 from config.settings import BENCHMARK_OPTIONS
 from core.formatters import PRIVACY_MASK, badge_class, fmt_currency, fmt_money
-from services.market_data import clear_market_caches
 
 
 def render_sidebar(
@@ -14,6 +13,7 @@ def render_sidebar(
     on_lock=None,
     on_reset_demo=None,
     vault_error: str = "",
+    lockout_remaining: int = 0,
 ) -> dict:
     """Render sidebar terminal settings + workspace controls and return active control state."""
     mode_norm = str(workspace_mode or "DEMO").upper()
@@ -59,7 +59,9 @@ def render_sidebar(
         st.markdown("---")
         auto_refresh = st.toggle("Live Market Feed (60s)", value=True, key="sb_auto_refresh")
         if st.button("Sync Data Now", use_container_width=True, key="sb_sync_btn"):
-            clear_market_caches(scope="live")
+            st.session_state["market_cache_nonce"] = (
+                int(st.session_state.get("market_cache_nonce", 0)) + 1
+            )
             st.rerun()
 
         st.markdown("---")
@@ -86,6 +88,10 @@ def render_sidebar(
             )
 
             if passcode_configured:
+                if lockout_remaining > 0:
+                    st.warning(
+                        f"Unlock temporarily locked ({lockout_remaining}s remaining)."
+                    )
                 with st.form("personal_unlock_form", clear_on_submit=True):
                     st.text_input(
                         "Personal Vault Passcode",

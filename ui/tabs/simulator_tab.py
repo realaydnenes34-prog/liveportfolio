@@ -19,7 +19,6 @@ from data.store import (
     validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
-from services.market_data import clear_market_caches
 from services.workspace import (
     load_personal_workspace_store,
     persist_workspace_store,
@@ -612,13 +611,16 @@ def _render_add_trade_view(
                                 "currency": custom_ccy,
                                 "updated_at": str(sim_date),
                             }
-                    ok, msg = persist_workspace_store(store_data, workspace_mode)
+                    ok, msg = persist_workspace_store(
+                        store_data,
+                        workspace_mode,
+                        commit_message=f"Add {tx_payload['Action']} {active_ticker} ({tx_payload['Date']})",
+                    )
                     _bump_store_rev(store_rev)
-                    clear_market_caches(scope="portfolio")
                     if ok:
                         st.toast(f"Added {tx_payload['Action']} for {active_ticker} ({msg}).")
                     else:
-                        st.toast(f"Added {tx_payload['Action']} to session ({msg}).")
+                        st.toast(f"Added {tx_payload['Action']} locally; sync failed ({msg}).")
                     st.rerun()
 
     with sim_col2:
@@ -640,7 +642,9 @@ def _render_add_trade_view(
                 st.session_state["portfolio_store"] = reloaded
                 st.session_state["personal_source"] = src_lbl
                 _bump_store_rev(store_rev)
-                clear_market_caches(scope="portfolio")
+                st.session_state["market_cache_nonce"] = (
+                    int(st.session_state.get("market_cache_nonce", 0)) + 1
+                )
                 st.rerun()
         else:
             st.info(
@@ -655,7 +659,6 @@ def _render_add_trade_view(
                 st.session_state["demo_store"] = fresh_demo
                 st.session_state["portfolio_store"] = fresh_demo
                 _bump_store_rev(store_rev)
-                clear_market_caches(scope="portfolio")
                 st.rerun()
 
         preview_payload = dict(tx_payload)
@@ -734,6 +737,8 @@ def _render_edit_delete_trade_view(
     )
     cur_tx = raw_list[sel_idx]
     entry_ns = f"{key_ns}_{ed_ticker}_{sel_idx}"
+    if "Seq" in cur_tx and cur_tx["Seq"] is not None:
+        st.caption(f"Same-day sequence order preserved (`Seq={cur_tx['Seq']}`).")
 
     action_opts = ["BUY", "SELL", "DRIP", "DIVIDEND"]
     cur_action = str(cur_tx.get("Action", "BUY")).upper()
@@ -792,9 +797,14 @@ def _render_edit_delete_trade_view(
             )
 
         if ed_action == "BUY":
-            def_gross = float(
-                cur_tx.get("Gross_Amount", cur_tx.get("Cost_Basis", 10.0)) or 10.0
-            )
+            if cur_tx.get("Gross_Amount") is not None:
+                def_gross = float(cur_tx["Gross_Amount"])
+            elif cur_tx.get("Total_Cost") is not None:
+                def_gross = float(cur_tx["Total_Cost"]) - float(
+                    cur_tx.get("Fee", 0.0) or 0.0
+                )
+            else:
+                def_gross = 10.0
             ed_gross = r5.number_input(
                 "Gross Amount ($)",
                 min_value=0.01,
@@ -833,13 +843,22 @@ def _render_edit_delete_trade_view(
                 key=f"tm_ed_div_{form_ns}",
             )
 
-        r7, r8 = st.columns([1.0, 1.5])
-        ed_fee_type = r7.text_input(
+        raw_fee_try_val = cur_tx.get("Fee_TRY")
+        r7, r8, r9 = st.columns([0.9, 1.0, 1.4])
+        ed_fee_try = r7.number_input(
+            "Original TRY Fee / Tax (0 = None)",
+            min_value=0.0,
+            value=abs(float(raw_fee_try_val)) if raw_fee_try_val is not None else 0.0,
+            step=5.0,
+            format="%.2f",
+            key=f"tm_ed_feetry_{form_ns}",
+        )
+        ed_fee_type = r8.text_input(
             "Fee Category (Optional)",
             value=str(cur_tx.get("Fee_Type", "") or ""),
             key=f"tm_ed_feetype_{form_ns}",
         ).strip()
-        ed_note = r8.text_input(
+        ed_note = r9.text_input(
             "Note",
             value=str(cur_tx.get("Note", "") or ""),
             key=f"tm_ed_note_{form_ns}",
@@ -868,8 +887,10 @@ def _render_edit_delete_trade_view(
                     if ed_action == "SELL"
                     else round(float(ed_try_amt), 2)
                 )
-            if cur_tx.get("Fee_TRY") is not None:
-                updated_tx["Fee_TRY"] = float(cur_tx["Fee_TRY"])
+            if ed_fee_try > 0:
+                updated_tx["Fee_TRY"] = round(float(ed_fee_try), 2)
+            if "Seq" in cur_tx and cur_tx["Seq"] is not None:
+                updated_tx["Seq"] = cur_tx["Seq"]
 
             new_tx_map, errs = update_transaction_entry(
                 tx_map, ed_ticker, sel_idx, updated_tx
@@ -879,10 +900,17 @@ def _render_edit_delete_trade_view(
                     st.error(er)
             else:
                 store_data["transactions"] = new_tx_map
-                ok, msg = persist_workspace_store(store_data, workspace_mode)
+                ok, msg = persist_workspace_store(
+                    store_data,
+                    workspace_mode,
+                    commit_message=f"Edit {ed_action} {ed_ticker} ({updated_tx['Date']})",
+                )
                 _bump_store_rev(store_rev)
-                clear_market_caches(scope="portfolio")
-                st.toast(f"Transaction updated ({msg}).")
+                st.toast(
+                    f"Transaction updated ({msg})."
+                    if ok
+                    else f"Updated locally; sync failed ({msg})."
+                )
                 st.rerun()
 
     if st.button(
@@ -896,10 +924,17 @@ def _render_edit_delete_trade_view(
                 st.error(er)
         else:
             store_data["transactions"] = new_tx_map
-            ok, msg = persist_workspace_store(store_data, workspace_mode)
+            ok, msg = persist_workspace_store(
+                store_data,
+                workspace_mode,
+                commit_message=f"Delete transaction #{sel_idx + 1} for {ed_ticker}",
+            )
             _bump_store_rev(store_rev)
-            clear_market_caches(scope="portfolio")
-            st.toast(f"Transaction deleted ({msg}).")
+            st.toast(
+                f"Transaction deleted ({msg})."
+                if ok
+                else f"Deleted locally; sync failed ({msg})."
+            )
             st.rerun()
 
 
@@ -1018,10 +1053,17 @@ def _render_manual_prices_view(
                     ov_base["is_manual"] = bool(mark_manual)
                     ov_base["native_currency"] = new_ccy
                     overrides[m_ticker] = ov_base
-                    ok, msg = persist_workspace_store(store_data, workspace_mode)
+                    ok, msg = persist_workspace_store(
+                        store_data,
+                        workspace_mode,
+                        commit_message=f"Update manual price {m_ticker}",
+                    )
                     _bump_store_rev(store_rev)
-                    clear_market_caches(scope="portfolio")
-                    st.toast(f"Saved manual price for {m_ticker} ({msg}).")
+                    st.toast(
+                        f"Saved manual price for {m_ticker} ({msg})."
+                        if ok
+                        else f"Saved locally; sync failed ({msg})."
+                    )
                     st.rerun()
 
     with c_m2:
@@ -1043,10 +1085,17 @@ def _render_manual_prices_view(
                 key=f"tm_man_del_btn_{key_ns}",
             ):
                 manual_prices.pop(rem_m, None)
-                ok, msg = persist_workspace_store(store_data, workspace_mode)
+                ok, msg = persist_workspace_store(
+                    store_data,
+                    workspace_mode,
+                    commit_message=f"Remove manual price {rem_m}",
+                )
                 _bump_store_rev(store_rev)
-                clear_market_caches(scope="portfolio")
-                st.toast(f"Removed manual price for {rem_m} ({msg}).")
+                st.toast(
+                    f"Removed manual price for {rem_m} ({msg})."
+                    if ok
+                    else f"Removed locally; sync failed ({msg})."
+                )
                 st.rerun()
         else:
             st.caption("No saved manual prices to remove.")

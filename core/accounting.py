@@ -1,6 +1,32 @@
 from collections import deque
 from datetime import datetime
+import math
 from config.settings import US_DEFAULT_FEE, US_STOCK_TICKERS
+
+TX_ACTION_PRIORITY = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
+
+
+def tx_sort_key(tx: dict) -> tuple:
+    """Return canonical chronological sort key honoring optional numeric Seq."""
+    dt = datetime.strptime(tx["Date"], "%Y-%m-%d")
+    seq_val = tx.get("Seq")
+    if seq_val is not None and not isinstance(seq_val, bool):
+        try:
+            f_seq = float(seq_val)
+            if math.isfinite(f_seq):
+                return (dt, 0, f_seq)
+        except (TypeError, ValueError):
+            pass
+    return (
+        dt,
+        1,
+        float(TX_ACTION_PRIORITY.get(str(tx.get("Action", "BUY")).upper(), 5)),
+    )
+
+
+def sort_raw_transactions(raw_txs: list[dict] | None) -> list[dict]:
+    """Return raw transactions sorted chronologically using tx_sort_key."""
+    return sorted(raw_txs or [], key=tx_sort_key)
 
 
 def clean_zero(val) -> float:
@@ -16,22 +42,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
     processed_dict = {}
 
     for ticker, raw_list in raw_tx_dict.items():
-        action_priority = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
-
-        def _tx_sort_key(tx: dict):
-            dt = datetime.strptime(tx["Date"], "%Y-%m-%d")
-            if "Seq" in tx and tx["Seq"] is not None:
-                try:
-                    return (dt, 0, float(tx["Seq"]))
-                except (TypeError, ValueError):
-                    pass
-            return (
-                dt,
-                1,
-                float(action_priority.get(str(tx.get("Action", "BUY")).upper(), 5)),
-            )
-
-        sorted_txs = sorted(raw_list, key=_tx_sort_key)
+        sorted_txs = sort_raw_transactions(raw_list)
 
         running_qty = 0.0
         running_cost = 0.0
