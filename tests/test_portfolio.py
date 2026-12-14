@@ -1843,6 +1843,54 @@ print("HOT_RELOAD_OK")
         )
         self.assertIn("HOT_RELOAD_OK", proc.stdout)
 
+    def test_concurrent_hot_reload_import_lock_prevents_deadlock(self):
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        probe = """
+import pathlib, sys, threading, time
+root = pathlib.Path.cwd()
+preamble = (root / "canli.py").read_text(encoding="utf-8").split("\\nNAV_SECTIONS =", 1)[0]
+code = compile(preamble, str(root / "canli.py"), "exec")
+
+exec(code, {"__file__": str(root / "canli.py"), "__name__": "canli_init"})
+
+for _round in range(10):
+    sys.modules["_liveportfolio_module_mtimes"].mtimes["services.workspace"] -= 10.0
+    barrier = threading.Barrier(4)
+    errs = []
+
+    def _worker(idx: int):
+        try:
+            barrier.wait()
+            if idx > 0:
+                time.sleep(idx * 0.001)
+            exec(code, {"__file__": str(root / "canli.py"), "__name__": f"canli_w{idx}"})
+        except BaseException as exc:
+            errs.append((type(exc).__module__, type(exc).__name__, str(exc)))
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errs, f"Concurrent hot-reload raised: {errs}"
+
+assert "_liveportfolio_reload_lock_holder" in sys.modules
+print("CONCURRENT_RELOAD_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"stdout={proc.stdout}\nstderr={proc.stderr}",
+        )
+        self.assertIn("CONCURRENT_RELOAD_OK", proc.stdout)
+
 
 class Phase8AccuracyAndUxTest(unittest.TestCase):
     def setUp(self):

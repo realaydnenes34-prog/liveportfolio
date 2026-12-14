@@ -2,6 +2,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import sys
+import threading
 import types
 import pandas as pd
 import streamlit as st
@@ -9,6 +10,7 @@ import streamlit as st
 _LOCAL_ROOT = Path(__file__).resolve().parent
 _LOCAL_PKG_PREFIXES = ("config", "core", "data", "services", "ui")
 _MTIME_SENTINEL_KEY = "_liveportfolio_module_mtimes"
+_RELOAD_LOCK_HOLDER_KEY = "_liveportfolio_reload_lock_holder"
 
 
 def _is_local_module(name: str, mod) -> bool:
@@ -25,105 +27,127 @@ def _is_local_module(name: str, mod) -> bool:
         return False
 
 
+def _get_reload_lock() -> threading.RLock:
+    holder = sys.modules.setdefault(
+        _RELOAD_LOCK_HOLDER_KEY, types.SimpleNamespace(lock=threading.RLock())
+    )
+    lock = getattr(holder, "lock", None)
+    if lock is None:
+        lock = threading.RLock()
+        holder.lock = lock
+    return lock
+
+
 def _get_mtime_registry() -> dict[str, float]:
-    sentinel = sys.modules.get(_MTIME_SENTINEL_KEY)
-    if sentinel is None or not isinstance(getattr(sentinel, "mtimes", None), dict):
-        sentinel = types.SimpleNamespace(mtimes={})
-        sys.modules[_MTIME_SENTINEL_KEY] = sentinel
-    return sentinel.mtimes
+    sentinel = sys.modules.setdefault(
+        _MTIME_SENTINEL_KEY, types.SimpleNamespace(mtimes={})
+    )
+    mtimes = getattr(sentinel, "mtimes", None)
+    if not isinstance(mtimes, dict):
+        mtimes = {}
+        sentinel.mtimes = mtimes
+    return mtimes
 
 
 def _evict_local_modules() -> None:
-    for mod_name in [
-        n for n, m in list(sys.modules.items()) if _is_local_module(n, m)
-    ]:
-        sys.modules.pop(mod_name, None)
-    _get_mtime_registry().clear()
+    with _get_reload_lock():
+        for mod_name in [
+            n for n, m in list(sys.modules.items()) if _is_local_module(n, m)
+        ]:
+            sys.modules.pop(mod_name, None)
+        _get_mtime_registry().clear()
 
 
 def _evict_if_local_modules_changed() -> bool:
-    registry = _get_mtime_registry()
-    if not registry:
+    with _get_reload_lock():
+        registry = _get_mtime_registry()
+        if not registry:
+            return False
+        for mod_name, prev_mtime in list(registry.items()):
+            mod = sys.modules.get(mod_name)
+            mod_file = getattr(mod, "__file__", None) if mod is not None else None
+            if mod is None or not mod_file:
+                continue
+            try:
+                cur_mtime = os.path.getmtime(mod_file)
+            except OSError:
+                _evict_local_modules()
+                return True
+            if abs(cur_mtime - prev_mtime) > 1e-6:
+                _evict_local_modules()
+                return True
         return False
-    for mod_name, prev_mtime in list(registry.items()):
-        mod = sys.modules.get(mod_name)
-        mod_file = getattr(mod, "__file__", None) if mod is not None else None
-        if mod is None or not mod_file:
-            continue
-        try:
-            cur_mtime = os.path.getmtime(mod_file)
-        except OSError:
-            _evict_local_modules()
-            return True
-        if abs(cur_mtime - prev_mtime) > 1e-6:
-            _evict_local_modules()
-            return True
-    return False
 
 
 def _record_local_module_mtimes() -> None:
-    registry = _get_mtime_registry()
-    for mod_name, mod in list(sys.modules.items()):
-        if not _is_local_module(mod_name, mod):
-            continue
-        mod_file = getattr(mod, "__file__", None)
-        if not mod_file:
-            continue
+    with _get_reload_lock():
+        registry = _get_mtime_registry()
+        for mod_name, mod in list(sys.modules.items()):
+            if not _is_local_module(mod_name, mod):
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            if not mod_file:
+                continue
+            try:
+                registry[mod_name] = os.path.getmtime(mod_file)
+            except OSError:
+                continue
+
+
+with _get_reload_lock():
+    _evict_if_local_modules_changed()
+
+    for _import_attempt in range(2):
         try:
-            registry[mod_name] = os.path.getmtime(mod_file)
-        except OSError:
-            continue
+            from config.settings import (
+                ASSET_NAMES,
+                BENCHMARK_OPTIONS,
+                DEFAULT_WATCHLIST,
+                NON_YF_TICKERS,
+                RISK_FREE_RATE,
+                TZ_TR,
+            )
+            from core.accounting import clean_zero, run_accounting_engine
+            from core.analytics import compute_trade_scorecard, compute_twr_and_risk, compute_xirr
+            from core.market_hours import get_market_statuses
+            from core.rebalance import compute_cash_balances
+            from data.demo_data import build_demo_portfolio_store
+            from data.store import build_merged_asset_metadata, export_store_json_bytes
+            from services.market_data import (
+                fetch_historical_chart_data,
+                fetch_portfolio_data,
+            )
+            from services.workspace import (
+                authenticate_passcode,
+                get_passcode_lockout_remaining,
+                is_passcode_configured,
+                load_personal_workspace_store,
+                persist_workspace_store,
+            )
+            from ui.header import render_kpi_strip, render_sidebar, render_ticker_bar
+            from ui.styles import inject_global_styles
+            from ui.tabs import (
+                render_cash_rebalance_tab,
+                render_ledger_tab,
+                render_performance_tab,
+                render_portfolio_tab,
+                render_simulator_tab,
+                render_tax_passive_tab,
+                render_technical_tab,
+                render_watchlist_tab,
+            )
+            break
+        except (ImportError, KeyError, RuntimeError) as _imp_exc:
+            if _import_attempt == 0 and (
+                isinstance(_imp_exc, (ImportError, KeyError))
+                or "deadlock" in str(_imp_exc).lower()
+                or type(_imp_exc).__name__ == "_DeadlockError"
+            ):
+                _evict_local_modules()
+                continue
+            raise
 
-
-_evict_if_local_modules_changed()
-
-for _import_attempt in range(2):
-    try:
-        from config.settings import (
-            ASSET_NAMES,
-            BENCHMARK_OPTIONS,
-            DEFAULT_WATCHLIST,
-            NON_YF_TICKERS,
-            RISK_FREE_RATE,
-            TZ_TR,
-        )
-        from core.accounting import clean_zero, run_accounting_engine
-        from core.analytics import compute_trade_scorecard, compute_twr_and_risk, compute_xirr
-        from core.market_hours import get_market_statuses
-        from core.rebalance import compute_cash_balances
-        from data.demo_data import build_demo_portfolio_store
-        from data.store import build_merged_asset_metadata, export_store_json_bytes
-        from services.market_data import (
-            fetch_historical_chart_data,
-            fetch_portfolio_data,
-        )
-        from services.workspace import (
-            authenticate_passcode,
-            get_passcode_lockout_remaining,
-            is_passcode_configured,
-            load_personal_workspace_store,
-            persist_workspace_store,
-        )
-        from ui.header import render_kpi_strip, render_sidebar, render_ticker_bar
-        from ui.styles import inject_global_styles
-        from ui.tabs import (
-            render_cash_rebalance_tab,
-            render_ledger_tab,
-            render_performance_tab,
-            render_portfolio_tab,
-            render_simulator_tab,
-            render_tax_passive_tab,
-            render_technical_tab,
-            render_watchlist_tab,
-        )
-        break
-    except ImportError:
-        if _import_attempt == 0:
-            _evict_local_modules()
-            continue
-        raise
-
-_record_local_module_mtimes()
+    _record_local_module_mtimes()
 
 NAV_SECTIONS = [
     "PORTFOLIO",

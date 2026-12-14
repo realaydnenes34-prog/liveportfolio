@@ -1,10 +1,20 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import threading
+import _strptime  # noqa: F401
+import zoneinfo  # noqa: F401
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+try:
+    import yfinance.scrapers.quote  # noqa: F401
+except Exception:
+    pass
+try:
+    import pyarrow.pandas_compat  # noqa: F401
+except Exception:
+    pass
 
 from config.settings import (
     ASSET_CLASSES,
@@ -342,16 +352,11 @@ def fetch_portfolio_data(
                 fast_prices[sym] = fp
 
     tefas_snapshots: dict[str, dict | None] = {}
-    if open_tefas_tickers:
-        def _pull_tefas(sym: str):
-            try:
-                return sym, fetch_tefas_snapshot(sym, cache_nonce=cache_nonce)
-            except Exception:
-                return sym, None
-
-        with ThreadPoolExecutor(max_workers=min(3, len(open_tefas_tickers))) as pool:
-            for sym, snap_t in pool.map(_pull_tefas, open_tefas_tickers):
-                tefas_snapshots[sym] = snap_t
+    for sym in open_tefas_tickers:
+        try:
+            tefas_snapshots[sym] = fetch_tefas_snapshot(sym, cache_nonce=cache_nonce)
+        except Exception:
+            tefas_snapshots[sym] = None
 
     open_snapshots = {
         t: _snap_from_df(
