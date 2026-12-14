@@ -6,6 +6,8 @@ import json
 import math
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -1768,6 +1770,66 @@ class Phase7SecurityAndIntegrityTest(unittest.TestCase):
             edited_tx = at.session_state["personal_store"]["transactions"]["NVDA"][0]
             self.assertEqual(edited_tx["Seq"], 2)
             self.assertNotIn("Fee_TRY", edited_tx)
+
+    def test_stale_submodule_hot_reload_recovery(self):
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        probe = """
+import pathlib, sys, types
+root = pathlib.Path.cwd()
+
+# Simulate warm Streamlit Cloud process holding stale submodules from an older commit
+stale_svc_pkg = types.ModuleType("services")
+stale_svc_pkg.__file__ = str(root / "services" / "__init__.py")
+stale_svc_pkg.__path__ = [str(root / "services")]
+sys.modules["services"] = stale_svc_pkg
+
+stale_ws = types.ModuleType("services.workspace")
+stale_ws.__file__ = str(root / "services" / "workspace.py")
+sys.modules["services.workspace"] = stale_ws
+
+stale_data_pkg = types.ModuleType("data")
+stale_data_pkg.__file__ = str(root / "data" / "__init__.py")
+stale_data_pkg.__path__ = [str(root / "data")]
+sys.modules["data"] = stale_data_pkg
+
+stale_store = types.ModuleType("data.store")
+stale_store.__file__ = str(root / "data" / "store.py")
+sys.modules["data.store"] = stale_store
+
+preamble = (root / "canli.py").read_text(encoding="utf-8").split("\\nNAV_SECTIONS =", 1)[0]
+ns = {"__file__": str(root / "canli.py"), "__name__": "canli_hotreload_probe"}
+exec(compile(preamble, str(root / "canli.py"), "exec"), ns)
+
+assert callable(ns["authenticate_passcode"])
+assert callable(ns["export_store_json_bytes"])
+assert "services.workspace" in sys.modules
+assert hasattr(sys.modules["services.workspace"], "authenticate_passcode")
+assert "_liveportfolio_module_mtimes" in sys.modules
+assert "services.workspace" in sys.modules["_liveportfolio_module_mtimes"].mtimes
+
+# Normal rerun without file changes must NOT evict local modules
+assert ns["_evict_if_local_modules_changed"]() is False
+
+# Simulated mtime drift (e.g. git pull) evicts all stale local modules cleanly
+sys.modules["_liveportfolio_module_mtimes"].mtimes["services.workspace"] -= 10.0
+assert ns["_evict_if_local_modules_changed"]() is True
+assert "services.workspace" not in sys.modules
+assert "data.store" not in sys.modules
+print("HOT_RELOAD_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"stdout={proc.stdout}\nstderr={proc.stderr}",
+        )
+        self.assertIn("HOT_RELOAD_OK", proc.stdout)
 
 
 if __name__ == "__main__":
