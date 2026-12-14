@@ -71,6 +71,8 @@ def style_tx_type(val) -> str:
         return "color: #00E676; font-weight: 600;"
     if "SELL" in s:
         return "color: #FF3B69; font-weight: 600;"
+    if "SPLIT" in s:
+        return "color: #FFAB00; font-weight: 600;"
     if "DRIP" in s or "DIVIDEND" in s or "YIELD" in s:
         return "color: #2962FF; font-weight: 600;"
     return ""

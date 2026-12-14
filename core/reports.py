@@ -252,12 +252,18 @@ def generate_excel_report(
     tx_items.sort(key=lambda x: x[2]["Date"], reverse=True)
     for tkr, asset, tx in tx_items:
         try_amt = tx.get("TRY_Amount")
+        raw_act = str(tx.get("Action", "")).upper()
+        act_disp = (
+            f"SPLIT ({float(tx.get('Ratio', 1.0)):g}x)"
+            if raw_act == "SPLIT"
+            else tx.get("Action", "")
+        )
         ws_tx.append(
             [
                 tx["Date"],
                 tkr,
                 asset,
-                tx.get("Action", ""),
+                act_disp,
                 PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Quantity", 0.0)),
                 PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Total_Cost", 0.0) * fx_multiplier),
                 PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Running_Avg_Cost", 0.0) * fx_multiplier),

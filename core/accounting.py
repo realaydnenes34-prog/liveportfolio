@@ -3,7 +3,7 @@ from datetime import datetime
 import math
 from config.settings import US_DEFAULT_FEE, US_STOCK_TICKERS
 
-TX_ACTION_PRIORITY = {"BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
+TX_ACTION_PRIORITY = {"SPLIT": 0, "BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
 
 
 def tx_sort_key(tx: dict) -> tuple:
@@ -96,6 +96,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     "Fee_Type": fee_type,
                     "Sell_Ratio_Pct": 0.0,
                     "Running_Qty": running_qty,
+                    "Running_Cost": round(running_cost, 4),
                     "Running_Avg_Cost": avg_cost_now,
                     "TRY_Amount": try_amt,
                     "Note": note,
@@ -124,9 +125,50 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     "Fee_Type": None,
                     "Sell_Ratio_Pct": 0.0,
                     "Running_Qty": running_qty,
+                    "Running_Cost": round(running_cost, 4),
                     "Running_Avg_Cost": avg_cost_now,
                     "TRY_Amount": try_amt,
                     "Note": note,
+                    "Cost_Method": cost_method,
+                }
+                if is_sim:
+                    entry["__sim__"] = True
+                processed_list.append(entry)
+
+            elif action == "SPLIT":
+                try:
+                    ratio = float(tx.get("Ratio", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    ratio = 1.0
+                if not math.isfinite(ratio) or ratio <= 0:
+                    ratio = 1.0
+
+                prev_qty = running_qty
+                new_qty = prev_qty * ratio
+                qty_delta = new_qty - prev_qty
+                running_qty = new_qty
+                if cost_method == "FIFO":
+                    for lot in lots:
+                        lot["qty"] = float(lot["qty"]) * ratio
+                avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
+
+                entry = {
+                    "Date": date_str,
+                    "Action": "SPLIT",
+                    "Ratio": ratio,
+                    "Quantity": qty_delta,
+                    "Total_Cost": 0.0,
+                    "Realized_Profit": 0.0,
+                    "Dividend": 0.0,
+                    "Fee": 0.0,
+                    "Fee_TRY": None,
+                    "Fee_Type": None,
+                    "Sell_Ratio_Pct": 0.0,
+                    "Running_Qty": running_qty,
+                    "Running_Cost": round(running_cost, 4),
+                    "Running_Avg_Cost": avg_cost_now,
+                    "TRY_Amount": try_amt,
+                    "Note": note or f"Stock Split / Bedelsiz ({ratio:g}x)",
                     "Cost_Method": cost_method,
                 }
                 if is_sim:
@@ -204,6 +246,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     "Net_Proceeds": net_proceeds,
                     "Sell_Ratio_Pct": sell_ratio * 100.0,
                     "Running_Qty": running_qty,
+                    "Running_Cost": round(running_cost, 4),
                     "Running_Avg_Cost": avg_cost_after,
                     "TRY_Amount": -abs(try_amt) if try_amt is not None else None,
                     "Note": note,
@@ -228,6 +271,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     "Fee_Type": fee_type,
                     "Sell_Ratio_Pct": 0.0,
                     "Running_Qty": running_qty,
+                    "Running_Cost": round(running_cost, 4),
                     "Running_Avg_Cost": avg_cost_now,
                     "TRY_Amount": try_amt,
                     "Note": note,

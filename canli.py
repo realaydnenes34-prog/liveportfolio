@@ -5,7 +5,6 @@ import sys
 import types
 import pandas as pd
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
 
 _LOCAL_ROOT = Path(__file__).resolve().parent
 _LOCAL_PKG_PREFIXES = ("config", "core", "data", "services", "ui")
@@ -162,6 +161,17 @@ EMPTY_PORTFOLIO_COLUMNS = [
 ]
 
 
+def _queue_navigation(
+    section: str, sub_nav: str | None = None, ticker: str | None = None
+) -> None:
+    """Queue a deferred cross-tab jump applied safely before navigation controls render."""
+    st.session_state["_pending_nav"] = {
+        "section": section,
+        "sub_nav": sub_nav,
+        "ticker": str(ticker).strip().upper() if ticker else None,
+    }
+
+
 def _render_nav_pills(
     options: list[str],
     key: str,
@@ -185,10 +195,12 @@ def _render_nav_pills(
             else:
                 st.session_state[backup_key] = cur
 
+        if key not in st.session_state or st.session_state[key] not in options:
+            st.session_state[key] = st.session_state[backup_key]
+
         picked = st.segmented_control(
             label,
             options=options,
-            default=st.session_state[backup_key],
             format_func=format_func or (lambda x: x),
             key=key,
             label_visibility="collapsed",
@@ -206,6 +218,42 @@ def _render_nav_pills(
     )
 
 
+def _build_display_df(results_list: list[dict], fx_mult: float) -> pd.DataFrame:
+    if not results_list:
+        return pd.DataFrame(columns=EMPTY_PORTFOLIO_COLUMNS)
+
+    df_out = pd.DataFrame(results_list)
+    money_cols = [
+        "Avg. Cost",
+        "Current Price",
+        "Daily P/L",
+        "Total Cost",
+        "Current Value",
+        "Unrealized P/L",
+        "Realized P/L",
+        "Dividends",
+        "Fees & Tax",
+        "Total Net Return",
+    ]
+    for col in money_cols:
+        df_out[col] = (df_out[col] * fx_mult).apply(clean_zero)
+
+    for col in ["52W Low", "52W High"]:
+        df_out[col] = df_out[col].apply(
+            lambda v: clean_zero(v * fx_mult)
+            if v is not None and pd.notna(v)
+            else None
+        )
+
+    if fx_mult != 1.0:
+        df_out["Sparkline"] = df_out["Sparkline"].apply(
+            lambda arr: [round(x * fx_mult, 4) for x in arr]
+            if isinstance(arr, list)
+            else None
+        )
+    return df_out
+
+
 def _build_analytics_bundle(
     portfolio_transactions: dict,
     df: pd.DataFrame,
@@ -215,6 +263,7 @@ def _build_analytics_bundle(
     asset_overrides: dict | None = None,
     asset_names: dict | None = None,
     cache_nonce: int = 0,
+    curr_symbol: str = "$",
 ) -> dict:
     """Compute historical series, TWR/risk metrics, XIRR, and scorecard on demand."""
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
@@ -225,15 +274,31 @@ def _build_analytics_bundle(
         asset_overrides=asset_overrides,
         cache_nonce=cache_nonce,
     )
+    c_mode = "TRY" if curr_symbol == "₺" else "USD"
+    fx_hist_series = (
+        df_history["USDTRY"]
+        if (
+            c_mode == "TRY"
+            and df_history is not None
+            and not df_history.empty
+            and "USDTRY" in df_history.columns
+        )
+        else None
+    )
     twr_res = compute_twr_and_risk(
-        df_history, portfolio_transactions, risk_free_rate=RISK_FREE_RATE
+        df_history,
+        portfolio_transactions,
+        risk_free_rate=RISK_FREE_RATE,
+        currency_mode=c_mode,
     )
     active_value_usd = (
         float(df["Current Value"].sum()) / fx_multiplier
         if (df is not None and not df.empty and fx_multiplier > 0)
         else 0.0
     )
-    xirr_pct = compute_xirr(portfolio_transactions, active_value_usd)
+    xirr_pct = compute_xirr(
+        portfolio_transactions, active_value_usd, fx_series=fx_hist_series
+    )
     scorecard = compute_trade_scorecard(
         portfolio_transactions, asset_names or ASSET_NAMES
     )
@@ -342,9 +407,6 @@ store_data = (
 )
 st.session_state["portfolio_store"] = store_data
 
-if settings["auto_refresh"]:
-    st_autorefresh(interval=60000, key="portfolio_update")
-
 # --- ACCOUNTING ENGINE & DYNAMIC METADATA ---
 curr_symbol = settings["curr_symbol"]
 cost_method = settings["cost_method"]
@@ -370,20 +432,9 @@ results, errors, usd_try_rate, market_pulse = fetch_portfolio_data(
     asset_overrides=asset_overrides,
     cache_nonce=market_cache_nonce,
 )
-market_statuses = get_market_statuses()
 fx_multiplier = 1.0 if "USD" in settings["base_currency"] else usd_try_rate
-sync_time_str = datetime.now(TZ_TR).strftime("%H:%M:%S")
 total_tx_count = sum(len(v) for v in portfolio_transactions.values())
-
-render_ticker_bar(
-    usd_try_rate=usd_try_rate,
-    market_pulse=market_pulse,
-    market_statuses=market_statuses,
-    sync_time_str=sync_time_str,
-    privacy_mode=privacy_mode,
-    cost_method=cost_method,
-    workspace_mode=workspace_mode,
-)
+df = _build_display_df(results, fx_multiplier)
 
 if workspace_mode == "PERSONAL" and st.session_state.get("vault_load_warning"):
     st.warning(st.session_state["vault_load_warning"])
@@ -440,50 +491,76 @@ if workspace_mode == "PERSONAL" and st.session_state.get("vault_sync_conflict"):
             else:
                 st.error(msg_f)
 
-if errors:
-    for err in errors:
-        if "temporarily valued at Avg Cost" in err:
-            st.warning(err)
-        else:
-            st.error(err)
+_live_interval = 60 if settings["auto_refresh"] else None
 
-if results:
-    df = pd.DataFrame(results)
 
-    money_cols = [
-        "Avg. Cost",
-        "Current Price",
-        "Daily P/L",
-        "Total Cost",
-        "Current Value",
-        "Unrealized P/L",
-        "Realized P/L",
-        "Dividends",
-        "Fees & Tax",
-        "Total Net Return",
-    ]
-    for col in money_cols:
-        df[col] = (df[col] * fx_multiplier).apply(clean_zero)
+@st.fragment(run_every=_live_interval)
+def _render_live_header_fragment() -> None:
+    frag_nonce = int(st.session_state.get("market_cache_nonce", 0))
+    f_results, f_errors, f_fx_rate, f_pulse = fetch_portfolio_data(
+        portfolio_transactions,
+        manual_prices=manual_prices,
+        asset_overrides=asset_overrides,
+        cache_nonce=frag_nonce,
+    )
+    f_statuses = get_market_statuses()
+    f_fx_mult = 1.0 if "USD" in settings["base_currency"] else f_fx_rate
+    f_sync_str = datetime.now(TZ_TR).strftime("%H:%M:%S")
+    f_df = _build_display_df(f_results, f_fx_mult)
 
-    for col in ["52W Low", "52W High"]:
-        df[col] = df[col].apply(
-            lambda v: clean_zero(v * fx_multiplier)
-            if v is not None and pd.notna(v)
-            else None
+    render_ticker_bar(
+        usd_try_rate=f_fx_rate,
+        market_pulse=f_pulse,
+        market_statuses=f_statuses,
+        sync_time_str=f_sync_str,
+        privacy_mode=privacy_mode,
+        cost_method=cost_method,
+        workspace_mode=workspace_mode,
+    )
+
+    if f_pulse.get("USDTRY", {}).get("is_fallback"):
+        st.warning(
+            f"Live USD/TRY exchange rate unavailable — temporarily using fallback rate (₺{f_fx_rate:,.2f}). TRY valuations and conversions are approximate."
         )
 
-    if fx_multiplier != 1.0:
-        df["Sparkline"] = df["Sparkline"].apply(
-            lambda arr: [round(x * fx_multiplier, 4) for x in arr]
-            if isinstance(arr, list)
-            else None
-        )
-else:
-    df = pd.DataFrame(columns=EMPTY_PORTFOLIO_COLUMNS)
-    if raw_transactions:
-        st.warning("No valid portfolio valuation rows available for current transactions.")
+    if f_errors:
+        for err in f_errors:
+            if "temporarily valued at Avg Cost" in err:
+                st.warning(err)
+            else:
+                st.error(err)
 
-render_kpi_strip(df, curr_symbol, privacy_mode=privacy_mode)
+    if not f_results and raw_transactions:
+        st.warning(
+            "No valid portfolio valuation rows available for current transactions."
+        )
+
+    render_kpi_strip(f_df, curr_symbol, privacy_mode=privacy_mode)
+
+
+_render_live_header_fragment()
+
+pending_nav = st.session_state.pop("_pending_nav", None)
+if isinstance(pending_nav, dict):
+    target_sec = pending_nav.get("section")
+    target_sub = pending_nav.get("sub_nav")
+    target_tkr = pending_nav.get("ticker")
+    if target_sec in NAV_SECTIONS:
+        st.session_state["primary_nav"] = target_sec
+        st.session_state["_nav_last_primary_nav"] = target_sec
+        if target_sec == "MARKETS & TA":
+            if target_sub in ("Technical Analysis", "Watchlist"):
+                st.session_state["sub_nav_markets_ctrl"] = target_sub
+                st.session_state["_nav_last_sub_nav_markets_ctrl"] = target_sub
+            if target_tkr:
+                st.session_state["_pending_ta_ticker"] = target_tkr
+        elif target_sec == "TRADES & REPORTS":
+            if target_sub in ("Ledger & Reports", "Trade Manager"):
+                st.session_state["sub_nav_trades_ctrl"] = target_sub
+                st.session_state["_nav_last_sub_nav_trades_ctrl"] = target_sub
+            if target_tkr:
+                st.session_state[f"tm_view_mode_{workspace_mode}"] = "Add / Simulate Trade"
+                st.session_state["_pending_trade_ticker"] = target_tkr
 
 with st.container(key="primary_nav_wrap"):
     active_section = _render_nav_pills(
@@ -501,6 +578,7 @@ if active_section == "PORTFOLIO":
         curr_symbol=curr_symbol,
         privacy_mode=privacy_mode,
         asset_metadata=merged_asset_metadata,
+        on_navigate=_queue_navigation,
     )
 
 elif active_section == "PERFORMANCE":
@@ -513,6 +591,7 @@ elif active_section == "PERFORMANCE":
         asset_overrides=asset_overrides,
         asset_names=merged_asset_names,
         cache_nonce=market_cache_nonce,
+        curr_symbol=curr_symbol,
     )
     render_performance_tab(
         portfolio_transactions=portfolio_transactions,
@@ -560,6 +639,7 @@ elif active_section == "MARKETS & TA":
             workspace_mode=workspace_mode,
             store_rev=store_rev,
             cache_nonce=market_cache_nonce,
+            on_navigate=_queue_navigation,
         )
 
 elif active_section == "CASH & REBALANCE":
@@ -620,6 +700,7 @@ elif active_section == "TRADES & REPORTS":
                 asset_overrides=asset_overrides,
                 asset_names=merged_asset_names,
                 cache_nonce=market_cache_nonce,
+                curr_symbol=curr_symbol,
             ),
             workspace_mode=workspace_mode,
             store_rev=store_rev,

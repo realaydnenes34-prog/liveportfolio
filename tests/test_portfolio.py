@@ -48,13 +48,23 @@ from core.indicators import (
     compute_rsi,
     compute_sma,
 )
-from core.market_hours import get_market_statuses
-from core.rebalance import compute_cash_balances, compute_rebalance_plan
+from core.market_hours import (
+    get_bist_market_holidays,
+    get_market_statuses,
+    get_us_market_holidays,
+    is_market_active_for_ticker,
+)
+from core.rebalance import (
+    build_cash_entry_for_trade,
+    compute_cash_balances,
+    compute_rebalance_plan,
+)
 from core.reports import generate_excel_report, generate_pdf_statement
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
     backup_corrupt_file,
     build_merged_asset_names,
+    build_sample_csv_template,
     delete_cash_entry,
     delete_transaction_entry,
     find_duplicate_transactions,
@@ -67,11 +77,13 @@ from data.store import (
     save_portfolio_store,
     update_cash_entry,
     update_transaction_entry,
+    validate_cash_entry,
     validate_merged_transactions,
     validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
 import services.market_data as market_data_svc
+import services.tefas as tefas_svc
 import services.workspace as workspace_svc
 from ui.charts import _load_ts_chart_template, build_sparkline_svg
 import ui.tabs.cash_rebalance_tab as cash_tab_mod
@@ -1830,6 +1842,541 @@ print("HOT_RELOAD_OK")
             msg=f"stdout={proc.stdout}\nstderr={proc.stderr}",
         )
         self.assertIn("HOT_RELOAD_OK", proc.stdout)
+
+
+class Phase8AccuracyAndUxTest(unittest.TestCase):
+    def setUp(self):
+        market_data_svc._LAST_GOOD_PULSE.clear()
+        market_data_svc._LAST_GOOD_SNAP.clear()
+        market_data_svc._LAST_GOOD_WATCHLIST.clear()
+        tefas_svc._LAST_GOOD_TEFAS_HIST.clear()
+        tefas_svc._LAST_GOOD_TEFAS_INFO.clear()
+        market_data_svc.clear_market_caches(scope="all")
+
+    def test_twr_same_day_rotation_and_daily_cost_reopen_residue(self):
+        # Day 0: BUY A $100 -> Day 1: A = $110 (+10%) -> Day 2: SELL A $110 + BUY B $110, B ends Day 2 at $121 (+10%)
+        idx = pd.date_range("2026-11-02", periods=3, freq="B")
+        d0, d1, d2 = [d.strftime("%Y-%m-%d") for d in idx]
+        raw_rot = {
+            "A": [
+                {"Date": d0, "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                {"Date": d2, "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 110.0, "Fee": 0.0, "Seq": 1},
+            ],
+            "B": [
+                {"Date": d2, "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 110.0, "Fee": 0.0, "Seq": 2},
+            ],
+        }
+        proc_rot = run_accounting_engine(raw_rot, method="WAC")
+        df_hist = pd.DataFrame(
+            {
+                "Active_Cost": [100.0, 100.0, 110.0],
+                "Active_Value": [100.0, 110.0, 121.0],
+                "Total_Net_Profit": [0.0, 10.0, 21.0],
+            },
+            index=idx,
+        )
+        twr_out = compute_twr_and_risk(df_hist, proc_rot, risk_free_rate=RISK_FREE_RATE)
+        # Same-day rotation must yield +21.00% (1.10 * 1.10 - 1), NOT ~+15.24% double-counted denominator
+        self.assertAlmostEqual(twr_out["metrics"]["twr_total_pct"], 21.0, places=4)
+
+        # Close/reopen cycle must have zero leftover WAC rounding residue in Active_Cost
+        end_dt = max(pd.Timestamp("2026-12-14"), pd.Timestamp.now().normalize())
+        h_idx = pd.date_range("2026-11-02", end_dt, freq="B")
+        raw_reopen = {
+            "QQQ": [
+                {"Date": "2026-11-02", "Action": "BUY", "Quantity": 3.0, "Gross_Amount": 300.0, "Fee": 0.0},
+                {"Date": "2026-11-04", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 100.0, "Fee": 0.0},
+                {"Date": "2026-11-06", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 200.0, "Fee": 0.0},
+                {"Date": "2026-11-12", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 100.0, "Fee": 0.0},
+            ]
+        }
+        proc_reopen = run_accounting_engine(raw_reopen, method="WAC")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (h_idx, [45.0] * len(h_idx)),
+                "QQQ": (h_idx, [100.0] * len(h_idx)),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            df_h = market_data_svc.fetch_historical_chart_data(proc_reopen)
+        self.assertIn("USDTRY", df_h.columns)
+        # While closed (2026-11-09..2026-11-11), Active_Cost == 0.0; after reopen (2026-11-12+), exact 100.0
+        self.assertAlmostEqual(float(df_h.loc["2026-11-10", "Active_Cost"]), 0.0, places=6)
+        self.assertAlmostEqual(float(df_h.loc["2026-11-12", "Active_Cost"]), 100.0, places=6)
+
+    def test_try_historical_fx_conversion_twr_and_xirr(self):
+        # Exact 1-year test: asset flat at $100 USD while USD/TRY climbs 40 -> 50 (+25%), BIST100 climbs 10000 -> 15000 (+50% TRY)
+        end_dt = max(pd.Timestamp("2026-11-03"), pd.Timestamp.now().normalize())
+        h_idx = pd.date_range("2025-11-03", end_dt, freq="B")
+        n = len(h_idx)
+        usd_series = [40.0 + (10.0 * i / max(n - 1, 1)) for i in range(n)]
+        xu_series = [10000.0 + (5000.0 * i / max(n - 1, 1)) for i in range(n)]
+        raw = {
+            "GRID": [
+                {"Date": "2025-11-03", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}
+            ]
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (h_idx, usd_series),
+                "GRID": (h_idx, [100.0] * n),
+                "XU100.IS": (h_idx, xu_series),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            df_h = market_data_svc.fetch_historical_chart_data(proc, benchmark_ticker="XU100.IS")
+
+        self.assertIn("USDTRY", df_h.columns)
+        usd_res = compute_twr_and_risk(df_h, proc, currency_mode="USD")
+        try_res = compute_twr_and_risk(df_h, proc, currency_mode="TRY")
+        self.assertAlmostEqual(usd_res["metrics"]["twr_total_pct"], 0.0, places=4)
+        self.assertAlmostEqual(try_res["metrics"]["twr_total_pct"], 25.0, places=2)
+        # In TRY mode, XU100.IS benchmark reflects true native TRY +50% return
+        self.assertAlmostEqual(try_res["metrics"]["benchmark_total_pct"], 50.0, places=2)
+
+        # Synthetic exact 1-year TRY XIRR check: $100 at 40.0 -> $100 at 50.0 = +25.00%
+        synth_idx = pd.DatetimeIndex([pd.Timestamp("2025-01-01"), pd.Timestamp("2026-01-01")])
+        fx_synth = pd.Series([40.0, 50.0], index=synth_idx)
+        synth_proc = run_accounting_engine(
+            {"GRID": [{"Date": "2025-01-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}]}
+        )
+        xirr_usd = compute_xirr(synth_proc, 100.0, as_of_date=date(2026, 1, 1))
+        xirr_try = compute_xirr(synth_proc, 100.0, as_of_date=date(2026, 1, 1), fx_series=fx_synth)
+        self.assertAlmostEqual(xirr_usd, 0.0, places=2)
+        self.assertAlmostEqual(xirr_try, 25.0, places=2)
+
+    def test_stock_split_accounting_validation_csv_and_history(self):
+        raw_split = {
+            "NVDA": [
+                {"Date": "2026-11-02", "Action": "BUY", "Quantity": 4.0, "Gross_Amount": 400.0, "Fee": 0.0},
+                {"Date": "2026-11-04", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 300.0, "Fee": 0.0},
+                {"Date": "2026-11-09", "Action": "SPLIT", "Quantity": 0.0, "Ratio": 2.0, "Fee": 0.0, "Note": "2:1 Split"},
+                {"Date": "2026-11-12", "Action": "SELL", "Quantity": 8.0, "Gross_Proceeds": 600.0, "Fee": 0.0},
+            ]
+        }
+        wac = run_accounting_engine(raw_split, method="WAC")["NVDA"]
+        fifo = run_accounting_engine(raw_split, method="FIFO")["NVDA"]
+
+        # Pre-split: 6 shares, $700 cost. At 2:1 split -> 12 shares, $700 cost unchanged
+        self.assertAlmostEqual(wac[2]["Running_Qty"], 12.0, places=6)
+        self.assertAlmostEqual(wac[2]["Running_Cost"], 700.0, places=4)
+        self.assertAlmostEqual(wac[2]["Total_Cost"], 0.0, places=4)
+        self.assertAlmostEqual(wac[2]["Running_Avg_Cost"], 700.0 / 12.0, places=4)
+
+        # Post-split SELL of 8 shares: FIFO matches first lot (4*2=8 shares @ $400 cost) -> $200 realized gain
+        self.assertAlmostEqual(fifo[3]["Realized_Profit"], 200.0, places=2)
+        self.assertAlmostEqual(fifo[3]["Running_Qty"], 4.0, places=6)
+        self.assertAlmostEqual(fifo[3]["Running_Cost"], 300.0, places=2)
+
+        # Reverse split 1:2 halves share count and preserves cost
+        rev_split = run_accounting_engine(
+            {
+                "REV": [
+                    {"Date": "2026-11-02", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                    {"Date": "2026-11-05", "Action": "SPLIT", "Quantity": 0.0, "Ratio": 0.5, "Fee": 0.0},
+                ]
+            }
+        )["REV"]
+        self.assertAlmostEqual(rev_split[-1]["Running_Qty"], 5.0, places=6)
+        self.assertAlmostEqual(rev_split[-1]["Running_Avg_Cost"], 20.0, places=4)
+
+        # Validation guards: reject SPLIT with 0 holdings, invalid Ratio, and deleting required SPLIT
+        self.assertTrue(
+            validate_ticker_ledger_sequence(
+                "EMPTY",
+                [{"Date": "2026-11-02", "Action": "SPLIT", "Quantity": 0.0, "Ratio": 2.0, "Fee": 0.0}],
+            )
+        )
+        self.assertTrue(
+            validate_transaction_entry(
+                "NVDA",
+                {"Date": "2026-11-02", "Action": "SPLIT", "Quantity": 0.0, "Ratio": 0.0, "Fee": 0.0},
+            )
+        )
+        _unchanged, del_errs = delete_transaction_entry(raw_split, "NVDA", 2)
+        self.assertTrue(del_errs)
+
+        # CSV parser handles SPLIT & Turkish BEDELSIZ + sample CSV template parses cleanly
+        csv_text = (
+            "Tarih;Sembol;Islem_Tipi;Adet;Oran;Tutar;Not\n"
+            "2026-11-01;ASELS.IS;ALIS;10;;1000;Ilk alim\n"
+            "2026-11-10;ASELS.IS;BEDELSIZ;0;2,5;;%150 Bedelsiz\n"
+        )
+        parsed_csv, csv_warns = parse_csv_transactions(csv_text)
+        self.assertEqual(csv_warns, [])
+        self.assertEqual(parsed_csv["ASELS.IS"][1]["Action"], "SPLIT")
+        self.assertAlmostEqual(parsed_csv["ASELS.IS"][1]["Ratio"], 2.5, places=4)
+
+        tpl_parsed, tpl_warns = parse_csv_transactions(build_sample_csv_template())
+        self.assertEqual(tpl_warns, [])
+        self.assertIn("GRID", tpl_parsed)
+        self.assertEqual(tpl_parsed["GRID"][-1]["Action"], "SPLIT")
+
+        # Historical chart un-adjusts Yahoo split-adjusted closes so Active_Value stays continuous
+        end_dt = max(pd.Timestamp("2026-11-12"), pd.Timestamp.now().normalize())
+        h_idx = pd.date_range("2026-11-02", end_dt, freq="B")
+        proc_hist = run_accounting_engine(
+            {
+                "NVDA": [
+                    {"Date": "2026-11-02", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 0.0},
+                    {"Date": "2026-11-06", "Action": "SPLIT", "Quantity": 0.0, "Ratio": 2.0, "Fee": 0.0},
+                ]
+            }
+        )
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (h_idx, [45.0] * len(h_idx)),
+                "NVDA": (h_idx, [50.0] * len(h_idx)),  # Yahoo split-adjusted to $50 across full range
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            df_sp_hist = market_data_svc.fetch_historical_chart_data(proc_hist)
+        self.assertAlmostEqual(float(df_sp_hist.loc["2026-11-05", "Active_Value"]), 200.0, places=2)
+        self.assertAlmostEqual(float(df_sp_hist.loc["2026-11-06", "Active_Value"]), 200.0, places=2)
+
+        # TA trade markers emit SPLIT marker
+        markers = build_ta_trade_markers(proc_hist["NVDA"], h_idx)
+        self.assertTrue(any(m["text"] == "SPLIT" for m in markers))
+
+    def test_tefas_auto_nav_client_precedence_and_fallback(self):
+        self.assertTrue(tefas_svc.is_tefas_ticker("IOG", {"asset_class": "TEFAS Fund"}))
+        self.assertFalse(tefas_svc.is_tefas_ticker("QQQ", {"asset_class": "US ETF"}))
+        self.assertFalse(tefas_svc.is_tefas_ticker("MYFUND", {"asset_class": "TEFAS Fund"}))
+        self.assertFalse(tefas_svc.is_tefas_ticker("USD_NEMA", None))
+
+        call_state = {"iog_hits": 0}
+
+        class _FakeResp:
+            def __init__(self, body_str: str, content_type: str = "application/json"):
+                self._raw = body_str.encode("utf-8")
+                self.headers = {"Content-Type": content_type}
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def _mock_urlopen(req, timeout=8.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            code = payload.get("fonKodu")
+            if code == "IOG":
+                call_state["iog_hits"] += 1
+                if call_state["iog_hits"] == 1:
+                    raise urllib.error.HTTPError(req.full_url, 429, "Rate Limit", {}, io.BytesIO(b""))
+                return _FakeResp(
+                    json.dumps(
+                        {
+                            "errorCode": None,
+                            "errorMessage": None,
+                            "resultList": [
+                                {"fonKodu": "IOG", "tarih": "2026-11-10", "fiyat": 9.0},
+                                {"fonKodu": "IOG", "tarih": "2026-11-12", "fiyat": 10.0},
+                                {"fonKodu": "IOG", "tarih": "2026-11-13", "fiyat": 11.25},
+                            ],
+                        }
+                    )
+                )
+            if code == "EMPTY":
+                return _FakeResp(
+                    json.dumps({"errorCode": "ERR-001", "errorMessage": "Index 0 out of bounds for length 0", "resultList": []})
+                )
+            if code == "WAF":
+                return _FakeResp("<html><body>Blocked</body></html>", content_type="text/html")
+            return _FakeResp(json.dumps({"errorCode": None, "resultList": []}))
+
+        with patch.object(tefas_svc.urllib.request, "urlopen", side_effect=_mock_urlopen), \
+             patch.object(tefas_svc.time, "sleep", return_value=None):
+            s_iog = tefas_svc.fetch_tefas_history("IOG", period_months="1")
+            self.assertEqual(len(s_iog), 3)
+            self.assertAlmostEqual(float(s_iog.iloc[-1]), 11.25, places=4)
+            self.assertTrue(tefas_svc.fetch_tefas_history("EMPTY", period_months="1").empty)
+            self.assertTrue(tefas_svc.fetch_tefas_history("WAF", period_months="1").empty)
+
+            # Precedence test: IOG (no manual price) uses Auto TEFAS NAV; TLY (explicit manual override) keeps manual price
+            raw = {
+                "IOG": [{"Date": "2026-11-10", "Action": "BUY", "Quantity": 100.0, "Gross_Amount": 20.0, "Fee": 0.0}],
+                "TLY": [{"Date": "2026-11-10", "Action": "BUY", "Quantity": 100.0, "Gross_Amount": 100.0, "Fee": 0.0}],
+            }
+            overrides = {
+                "IOG": {"name": "IOG • Silver Fund", "asset_class": "TEFAS Fund", "native_currency": "TRY", "is_manual": True},
+                "TLY": {"name": "TLY • Tera Fund", "asset_class": "TEFAS Fund", "native_currency": "TRY", "is_manual": True},
+            }
+            manual_prices = {
+                "TLY": {"price": 67.5, "currency": "TRY", "updated_at": "2026-12-12"},
+            }
+            proc = run_accounting_engine(raw, method="WAC")
+            idx = pd.date_range("2026-11-09", max(pd.Timestamp("2026-11-16"), pd.Timestamp.now().normalize()), freq="B")
+            mock_batch = _mock_yf_multi_df(
+                {
+                    "USDTRY=X": (idx, [45.0] * len(idx)),
+                    "GC=F": (idx, [3110.35] * len(idx)),
+                    "^GSPC": (idx, [6000.0] * len(idx)),
+                    "XU100.IS": (idx, [10000.0] * len(idx)),
+                }
+            )
+            with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+                res, errs, fx_r, _pulse = market_data_svc.fetch_portfolio_data(
+                    proc, manual_prices=manual_prices, asset_overrides=overrides
+                )
+                df_h = market_data_svc.fetch_historical_chart_data(
+                    proc, manual_prices=manual_prices, asset_overrides=overrides
+                )
+
+            self.assertEqual(errs, [])
+            by_tkr = {r["Ticker"]: r for r in res}
+            # IOG valued at 11.25 TRY / 45.0 = $0.25 -> 100 * 0.25 = $25.00 with real 12.5% 1D change
+            self.assertAlmostEqual(by_tkr["IOG"]["Current Price"], 0.25, places=4)
+            self.assertAlmostEqual(by_tkr["IOG"]["Current Value"], 25.0, places=2)
+            self.assertAlmostEqual(by_tkr["IOG"]["Daily Change (%)"], 12.5, places=2)
+            self.assertIsNotNone(by_tkr["IOG"]["Sparkline"])
+            # TLY explicit manual override takes priority over TEFAS: 67.5 / 45.0 = $1.50
+            self.assertAlmostEqual(by_tkr["TLY"]["Current Price"], 1.50, places=4)
+            self.assertFalse(df_h.empty)
+            self.assertAlmostEqual(float(df_h["Active_Value"].iloc[-1]), 25.0 + 150.0, places=2)
+
+    def test_market_holidays_and_conditional_parallel_fast_info_and_fx_warning(self):
+        # US holidays: Observed July 4 2026 (July 3), Thanksgiving Nov 26, Christmas Dec 25, Good Friday Apr 3
+        us_2026 = get_us_market_holidays(2026)
+        self.assertIn(date(2026, 4, 3), us_2026)
+        self.assertIn(date(2026, 7, 3), us_2026)
+        self.assertIn(date(2026, 11, 26), us_2026)
+        self.assertIn(date(2026, 12, 25), us_2026)
+        st_thanksgiving = get_market_statuses(datetime(2026, 11, 26, 16, 0, tzinfo=timezone.utc))
+        self.assertEqual(st_thanksgiving["US"]["label"], "HOLIDAY")
+        self.assertEqual(st_thanksgiving["US"]["state"], "closed")
+
+        # BIST holidays: Apr 23, Oct 29, Kurban Bayrami May 27 2026
+        bist_2026 = get_bist_market_holidays(2026)
+        self.assertIn(date(2026, 4, 23), bist_2026)
+        self.assertIn(date(2026, 10, 29), bist_2026)
+        self.assertIn(date(2026, 5, 27), bist_2026)
+        st_cumhuriyet = get_market_statuses(datetime(2026, 10, 29, 10, 0, tzinfo=timezone.utc))
+        self.assertEqual(st_cumhuriyet["BIST"]["label"], "HOLIDAY")
+        self.assertFalse(is_market_active_for_ticker("ASELS.IS", st_cumhuriyet))
+        self.assertFalse(is_market_active_for_ticker("QQQ", st_thanksgiving))
+        self.assertTrue(is_market_active_for_ticker("GC=F", st_thanksgiving))
+
+        # Conditional fast_info: 0 calls when markets closed; concurrent calls when US open
+        idx = pd.date_range("2026-12-01", periods=5, freq="B")
+        raw = {
+            "QQQ": [{"Date": "2026-12-02", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 500.0, "Fee": 0.0}],
+            "MSFT": [{"Date": "2026-12-02", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 400.0, "Fee": 0.0}],
+        }
+        proc = run_accounting_engine(raw)
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (idx, [45.0] * 5),
+                "GC=F": (idx, [3110.35] * 5),
+                "^GSPC": (idx, [6000.0] * 5),
+                "XU100.IS": (idx, [10000.0] * 5),
+                "QQQ": (idx, [500.0] * 5),
+                "MSFT": (idx, [400.0] * 5),
+            }
+        )
+        fast_calls = []
+
+        def _spy_ticker(sym):
+            m = MagicMock()
+            type(m.fast_info).last_price = property(
+                lambda _self, s=sym: (fast_calls.append(s) or (505.0 if s == "QQQ" else 408.0))
+            )
+            m.history.return_value = pd.DataFrame()
+            return m
+
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_spy_ticker), \
+             patch.object(
+                 market_data_svc,
+                 "get_market_statuses",
+                 return_value={"US": {"label": "CLOSED", "state": "closed"}, "BIST": {"label": "CLOSED", "state": "closed"}},
+             ):
+            market_data_svc.fetch_portfolio_data(proc, cache_nonce=101)
+            self.assertEqual(fast_calls, [])
+
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_spy_ticker), \
+             patch.object(
+                 market_data_svc,
+                 "get_market_statuses",
+                 return_value={"US": {"label": "OPEN", "state": "open"}, "BIST": {"label": "CLOSED", "state": "closed"}},
+             ):
+            res_open, _, _, _ = market_data_svc.fetch_portfolio_data(proc, cache_nonce=102)
+            self.assertEqual(set(fast_calls), {"QQQ", "MSFT"})
+            by_t = {r["Ticker"]: r for r in res_open}
+            self.assertAlmostEqual(by_t["QQQ"]["Current Price"], 505.0, places=2)
+            self.assertAlmostEqual(by_t["MSFT"]["Current Price"], 408.0, places=2)
+
+        # Fallback FX warning when USDTRY=X fails completely
+        no_fx_batch = _mock_yf_multi_df(
+            {
+                "GC=F": (idx, [3110.35] * 5),
+                "^GSPC": (idx, [6000.0] * 5),
+                "XU100.IS": (idx, [10000.0] * 5),
+                "QQQ": (idx, [500.0] * 5),
+                "MSFT": (idx, [400.0] * 5),
+            }
+        )
+        market_data_svc._LAST_GOOD_PULSE.clear()
+        with patch.object(market_data_svc.yf, "download", return_value=no_fx_batch), \
+             patch.object(market_data_svc.yf, "Ticker") as mk_t:
+            mk_t.return_value.fast_info.last_price = None
+            mk_t.return_value.history.return_value = pd.DataFrame()
+            _res, _errs, _fx, pulse_fb = market_data_svc.fetch_portfolio_data(proc, cache_nonce=103)
+            self.assertTrue(pulse_fb["USDTRY"]["is_fallback"])
+
+            at_fx = AppTest.from_file("canli.py").run()
+            self.assertEqual(len(at_fx.exception), 0, msg=str(at_fx.exception))
+            self.assertTrue(
+                any("fallback" in w.value.lower() for w in at_fx.warning),
+                msg=f"Warnings={[w.value for w in at_fx.warning]}",
+            )
+
+    def test_trade_cash_auto_sync_helper(self):
+        c_buy = build_cash_entry_for_trade(
+            "GRID",
+            {"Date": "2026-12-01", "Action": "BUY"},
+            input_currency="USD",
+            gross_input=100.0,
+            fee_input=1.5,
+        )
+        self.assertIsNotNone(c_buy)
+        self.assertEqual(c_buy["Type"], "WITHDRAWAL")
+        self.assertEqual(c_buy["Currency"], "USD")
+        self.assertAlmostEqual(c_buy["Amount"], 101.5, places=2)
+        self.assertEqual(validate_cash_entry(c_buy), [])
+
+        c_sell = build_cash_entry_for_trade(
+            "ASELS.IS",
+            {"Date": "2026-12-02", "Action": "SELL"},
+            input_currency="TRY",
+            gross_input=5000.0,
+            fee_input=25.0,
+        )
+        self.assertEqual(c_sell["Type"], "DEPOSIT")
+        self.assertEqual(c_sell["Currency"], "TRY")
+        self.assertAlmostEqual(c_sell["Amount"], 4975.0, places=2)
+        self.assertEqual(validate_cash_entry(c_sell), [])
+
+        c_div = build_cash_entry_for_trade(
+            "QQQ",
+            {"Date": "2026-12-03", "Action": "DIVIDEND"},
+            input_currency="USD",
+            gross_input=12.0,
+            fee_input=1.2,
+        )
+        self.assertEqual(c_div["Type"], "INTEREST")
+        self.assertAlmostEqual(c_div["Amount"], 10.8, places=2)
+        self.assertEqual(validate_cash_entry(c_div), [])
+
+        self.assertIsNone(
+            build_cash_entry_for_trade("QQQ", {"Date": "2026-12-03", "Action": "DRIP"}, gross_input=10.0)
+        )
+        self.assertIsNone(
+            build_cash_entry_for_trade("NVDA", {"Date": "2026-12-03", "Action": "SPLIT"}, gross_input=0.0)
+        )
+
+    def test_fragment_refresh_cross_tab_navigation_and_custom_ta_symbol_apptest(self):
+        idx = pd.date_range("2025-01-01", max(pd.Timestamp("2026-12-14"), pd.Timestamp.now().normalize()), freq="B")
+        n = len(idx)
+        all_mock_syms = {
+            "USDTRY=X": (idx, [45.0] * n),
+            "GC=F": (idx, [3110.35 + (i % 7) for i in range(n)]),
+            "^GSPC": (idx, [6000.0] * n),
+            "XU100.IS": (idx, [10000.0] * n),
+            "QQQ": (idx, [520.0 + (i % 5) for i in range(n)]),
+            "MSFT": (idx, [450.0 + (i % 4) for i in range(n)]),
+            "NVDA": (idx, [140.0 + (i % 3) for i in range(n)]),
+            "GRID": (idx, [155.0 + (i % 5) for i in range(n)]),
+            "ASELS.IS": (idx, [160.0 + (i % 4) for i in range(n)]),
+            "THYAO.IS": (idx, [330.0] * n),
+            "SPY": (idx, [580.0] * n),
+            "AAPL": (idx, [225.0] * n),
+        }
+        mock_batch = _mock_yf_multi_df(all_mock_syms)
+        single_hist = pd.DataFrame(
+            {
+                "Open": [100.0 + (i % 3) for i in range(n)],
+                "High": [105.0 + (i % 3) for i in range(n)],
+                "Low": [96.0 + (i % 3) for i in range(n)],
+                "Close": [102.0 + (i % 4) for i in range(n)],
+                "Volume": [1500.0] * n,
+            },
+            index=idx,
+        )
+
+        def _healthy_ticker(_sym):
+            m = MagicMock()
+            m.fast_info.last_price = 102.0
+            m.info = {"beta": 1.1, "trailingPE": 22.0, "dividendYield": 0.015, "currency": "USD"}
+            m.history.return_value = single_hist
+            return m
+
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), \
+             patch.object(market_data_svc.yf, "Ticker", side_effect=_healthy_ticker):
+            at = AppTest.from_file("canli.py").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            # @st.fragment live refresh toggle OFF and ON
+            at.sidebar.toggle(key="sb_auto_refresh").set_value(False).run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            at.sidebar.toggle(key="sb_auto_refresh").set_value(True).run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            # PORTFOLIO Quick Action jump -> MARKETS & TA -> Technical Analysis (MSFT)
+            at.selectbox(key="port_quick_nav_sym").set_value("MSFT").run()
+            next(b for b in at.button if b.label == "Open Technical Analysis").click().run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(at.button_group("primary_nav").value, "MARKETS & TA")
+            self.assertEqual(at.button_group("sub_nav_markets_ctrl").value, "Technical Analysis")
+            self.assertEqual(at.selectbox(key="ta_inst_DEMO").value, "MSFT")
+
+            # Custom free-form symbol search in Technical Analysis (BTC-USD)
+            at.text_input(key="ta_custom_sym_DEMO").input("BTC-USD").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertTrue(
+                any("BTC-USD" in c.value for c in at.caption),
+                msg=f"Captions={[c.value for c in at.caption]}",
+            )
+
+            # Watchlist Quick Action jump -> Trade Manager pre-filled for unheld symbol (AAPL)
+            at.button_group("sub_nav_markets_ctrl").set_value("Watchlist").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            at.selectbox(key="wl_quick_nav_sym_DEMO").set_value("AAPL").run()
+            next(b for b in at.button if b.label == "Simulate / Add Trade").click().run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertEqual(at.button_group("primary_nav").value, "TRADES & REPORTS")
+            self.assertEqual(at.button_group("sub_nav_trades_ctrl").value, "Trade Manager")
+            rev_now = int(at.session_state["store_rev"])
+            self.assertEqual(at.selectbox(key=f"tm_add_sel_tkr_DEMO_{rev_now}").value, "+ ADD NEW ASSET")
+            self.assertEqual(at.text_input(key=f"tm_new_sym_DEMO_{rev_now}").value, "AAPL")
+
+            # Switch to SPLIT order & back to BUY with Cash Ledger auto-sync
+            at.radio(key=f"tm_action_DEMO_{rev_now}").set_value("Stock Split / Bedelsiz (SPLIT)").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+
+            before_cash_len = len(at.session_state["demo_store"]["cash_ledger"])
+            at.radio(key=f"tm_action_DEMO_{rev_now}").set_value("Buy (BUY)").run()
+            at.checkbox(key=f"tm_sync_cash_DEMO_{rev_now}").check().run()
+            next(b for b in at.button if b.label == "+ Add Trade Directly to Portfolio").click().run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            after_cash = at.session_state["demo_store"]["cash_ledger"]
+            self.assertEqual(len(after_cash), before_cash_len + 1)
+            self.assertEqual(after_cash[-1]["Type"], "WITHDRAWAL")
+            self.assertEqual(after_cash[-1]["Note"], "Auto: BUY AAPL")
+
+            # TRY historical mode in PERFORMANCE renders cleanly
+            at.sidebar.radio(key="sb_base_currency").set_value("TRY (₺)").run()
+            at.button_group("primary_nav").set_value("PERFORMANCE").run()
+            self.assertEqual(len(at.exception), 0, msg=str(at.exception))
+            self.assertTrue(
+                any("daily historical USD/TRY" in c.value for c in at.caption),
+                msg=f"Captions={[c.value for c in at.caption]}",
+            )
 
 
 if __name__ == "__main__":

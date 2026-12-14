@@ -73,13 +73,24 @@ def render_performance_tab(
     )
 
     if twr_res is None:
+        c_mode = "TRY" if curr_symbol == "₺" else "USD"
         twr_res = compute_twr_and_risk(
-            df_history, portfolio_transactions, risk_free_rate=RISK_FREE_RATE
+            df_history,
+            portfolio_transactions,
+            risk_free_rate=RISK_FREE_RATE,
+            currency_mode=c_mode,
         )
     series_df = twr_res["series"]
     m = twr_res["metrics"]
     if analytics_bundle is None:
-        xirr_pct = compute_xirr(portfolio_transactions, active_value_usd)
+        fx_hist_arg = (
+            df_history["USDTRY"]
+            if (curr_symbol == "₺" and "USDTRY" in df_history.columns)
+            else None
+        )
+        xirr_pct = compute_xirr(
+            portfolio_transactions, active_value_usd, fx_series=fx_hist_arg
+        )
     if scorecard is None:
         scorecard = compute_trade_scorecard(portfolio_transactions, names_map)
 
@@ -121,15 +132,25 @@ def render_performance_tab(
     )
     st.markdown(risk_kpi_html, unsafe_allow_html=True)
 
+    has_hist_fx = curr_symbol == "₺" and "USDTRY" in df_history.columns
     notes = []
-    if selected_b_ticker and str(selected_b_ticker).upper().endswith(".IS"):
+    if (
+        selected_b_ticker
+        and str(selected_b_ticker).upper().endswith(".IS")
+        and curr_symbol != "₺"
+    ):
         notes.append(
             f"{benchmark_choice} is FX-adjusted to USD for apples-to-apples comparison against USD-basis portfolio TWR."
         )
     if curr_symbol == "₺":
-        notes.append(
-            "TWR, XIRR, Drawdown, and risk ratios are computed on a USD basis; monetary charts convert USD values at spot USD/TRY."
-        )
+        if has_hist_fx:
+            notes.append(
+                "TRY mode uses daily historical USD/TRY rates across Portfolio Value, Cost Basis, TWR, XIRR, Benchmark, and Monthly Net Return Heatmap."
+            )
+        else:
+            notes.append(
+                "TWR, XIRR, Drawdown, and risk ratios are computed on a USD basis; monetary charts convert USD values at spot USD/TRY."
+            )
     if notes:
         st.caption(" • ".join(notes))
 
@@ -376,7 +397,25 @@ def render_performance_tab(
                 st.plotly_chart(fig_sc, use_container_width=True, config=PLOTLY_CONFIG)
 
     # 5. Cumulative Net Profit
-    profit_series = (df_history["Total_Net_Profit"] * fx_multiplier).dropna()
+    has_hist_fx = curr_symbol == "₺" and "USDTRY" in df_history.columns
+    if has_hist_fx:
+        hist_fx = (
+            pd.to_numeric(df_history["USDTRY"], errors="coerce")
+            .where(lambda s: s > 0, np.nan)
+            .ffill()
+            .bfill()
+            .fillna(fx_multiplier)
+            .astype(float)
+        )
+        profit_series = (df_history["Total_Net_Profit"] * hist_fx).dropna()
+        val_series = (df_history["Active_Value"] * hist_fx).dropna()
+        cost_series = (df_history["Active_Cost"] * hist_fx).dropna()
+    else:
+        hist_fx = None
+        profit_series = (df_history["Total_Net_Profit"] * fx_multiplier).dropna()
+        val_series = (df_history["Active_Value"] * fx_multiplier).dropna()
+        cost_series = (df_history["Active_Cost"] * fx_multiplier).dropna()
+
     profit_points = [
         {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
         for dt, val in profit_series.items()
@@ -396,8 +435,6 @@ def render_performance_tab(
     )
 
     # 6. Active Portfolio Value vs Invested Cost Basis
-    val_series = (df_history["Active_Value"] * fx_multiplier).dropna()
-    cost_series = (df_history["Active_Cost"] * fx_multiplier).dropna()
     val_points = [
         {"time": dt.strftime("%Y-%m-%d"), "value": float(val)}
         for dt, val in val_series.items()
@@ -432,9 +469,15 @@ def render_performance_tab(
     )
 
     # 7. Monthly Net Return Heatmap
-    monthly_cum = (df_history["Total_Net_Profit"] * fx_multiplier).resample("ME").last()
-    monthly_delta = monthly_cum.diff()
-    monthly_delta.iloc[0] = monthly_cum.iloc[0]
+    if hist_fx is not None:
+        usd_net = df_history["Total_Net_Profit"].astype(float)
+        daily_delta_usd = usd_net.diff()
+        daily_delta_usd.iloc[0] = usd_net.iloc[0]
+        monthly_delta = (daily_delta_usd.fillna(0.0) * hist_fx).resample("ME").sum()
+    else:
+        monthly_cum = (df_history["Total_Net_Profit"] * fx_multiplier).resample("ME").last()
+        monthly_delta = monthly_cum.diff()
+        monthly_delta.iloc[0] = monthly_cum.iloc[0]
 
     df_hm = pd.DataFrame(
         {

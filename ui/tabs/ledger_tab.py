@@ -100,6 +100,9 @@ def render_ledger_tab(
                 tx_type = "DIVIDEND / YIELD"
             elif action == "DRIP":
                 tx_type = "DRIP (REINVESTMENT)"
+            elif action == "SPLIT":
+                ratio_v = float(tx.get("Ratio", 1.0) or 1.0)
+                tx_type = f"SPLIT ({ratio_v:g}x)"
             elif action == "BUY":
                 tx_type = "BUY"
             else:
@@ -392,7 +395,7 @@ def render_ledger_tab(
     with f_col2:
         filter_action = st.selectbox(
             "Filter by Action",
-            options=["All", "BUY", "SELL", "DRIP", "DIVIDEND"],
+            options=["All", "BUY", "SELL", "DRIP", "DIVIDEND", "SPLIT"],
             key=f"ledger_filter_action_{key_ns}",
         )
 

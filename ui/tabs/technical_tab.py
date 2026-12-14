@@ -15,6 +15,7 @@ from core.indicators import (
     compute_sma,
 )
 from services.market_data import fetch_instrument_fundamentals, fetch_ta_history
+from services.tefas import is_tefas_ticker
 from ui.charts import render_terminal_timeseries_chart
 
 
@@ -56,8 +57,16 @@ def render_technical_tab(
     meta_map = asset_metadata or ASSET_METADATA
     excluded_manual = set(NON_YF_TICKERS) | set(manual_tickers or set())
     for k, v in meta_map.items():
-        if v.get("is_manual"):
+        if v.get("is_manual") and not is_tefas_ticker(k, v):
             excluded_manual.add(k)
+    excluded_manual.add("USD_NEMA")
+
+    def _is_ta_excluded(tkr: str) -> bool:
+        if tkr == "USD_NEMA":
+            return True
+        if is_tefas_ticker(tkr, meta_map.get(tkr)):
+            return False
+        return tkr in excluded_manual
 
     watchlist_names = {
         item["ticker"]: f"{item['ticker']} • {item['name']}"
@@ -75,7 +84,7 @@ def render_technical_tab(
     if df is not None and not df.empty and "Ticker" in df.columns:
         for _, row in df.iterrows():
             t = str(row["Ticker"])
-            if t in excluded_manual:
+            if _is_ta_excluded(t):
                 continue
             if row.get("Status") == "OPEN":
                 open_non_manual.append(t)
@@ -83,13 +92,13 @@ def render_technical_tab(
                 closed_non_manual.append(t)
     else:
         for t in portfolio_transactions.keys():
-            if t not in excluded_manual:
+            if not _is_ta_excluded(t):
                 open_non_manual.append(t)
 
     wl_non_manual = [
         item["ticker"]
         for item in (watchlist_items or [])
-        if item.get("ticker") and item["ticker"] not in excluded_manual
+        if item.get("ticker") and not _is_ta_excluded(item["ticker"])
     ]
     instrument_options = list(
         dict.fromkeys(
@@ -97,15 +106,39 @@ def render_technical_tab(
         )
     )
 
-    c_sel1, c_sel2, c_sel3, c_sel4 = st.columns([2.0, 0.9, 1.3, 1.1])
+    inst_key = f"ta_inst_{workspace_mode}"
+    custom_key = f"ta_custom_sym_{workspace_mode}"
+    pending_ta = st.session_state.pop("_pending_ta_ticker", None)
+    if pending_ta:
+        clean_pend = str(pending_ta).strip().upper()
+        if clean_pend:
+            if clean_pend in instrument_options:
+                st.session_state[inst_key] = clean_pend
+                st.session_state[custom_key] = ""
+            else:
+                st.session_state[custom_key] = clean_pend
+
+    c_sel1, c_cust, c_sel2, c_sel3, c_sel4 = st.columns([1.6, 1.0, 0.7, 1.15, 1.05])
 
     with c_sel1:
-        selected_ta_ticker = st.selectbox(
+        picked_ta_ticker = st.selectbox(
             "Instrument",
             options=instrument_options,
             format_func=lambda x: ta_names.get(x, x),
-            key=f"ta_inst_{workspace_mode}",
+            key=inst_key,
         )
+    with c_cust:
+        custom_symbol = (
+            st.text_input(
+                "Custom Symbol Search",
+                placeholder="BTC-USD, AAPL, IOG",
+                key=custom_key,
+            )
+            .strip()
+            .upper()
+        )
+    selected_ta_ticker = custom_symbol if custom_symbol else picked_ta_ticker
+
     with c_sel2:
         period_labels = {
             "1mo": "1M",
@@ -132,6 +165,9 @@ def render_technical_tab(
             options=["RSI (14)", "MACD (12, 26, 9)", "None"],
             index=0,
         )
+
+    if custom_symbol:
+        st.caption(f"Showing custom symbol `{selected_ta_ticker}` (clear the search box to return to dropdown).")
 
     show_layers = st.multiselect(
         "Overlays & Trade Markers",
@@ -160,34 +196,51 @@ def render_technical_tab(
         if ("EMA 200" in show_layers or ta_period == "2y")
         else ("1y" if ta_period in ("1mo", "3mo", "6mo", "1y") else ta_period)
     )
+    is_tefas_ta = is_tefas_ticker(
+        selected_ta_ticker, meta_map.get(selected_ta_ticker)
+    )
 
     try:
         try:
             ta_full = fetch_ta_history(
-                selected_ta_ticker, fetch_period, cache_nonce=cache_nonce
+                selected_ta_ticker,
+                fetch_period,
+                cache_nonce=cache_nonce,
+                is_tefas=is_tefas_ta,
             )
         except ValueError:
             ta_full = pd.DataFrame()
 
         if ta_full.empty:
-            st.warning("No historical chart data found for the selected instrument.")
+            st.warning(
+                f"No historical chart data found for '{selected_ta_ticker}'."
+            )
             return
 
         ta_full = ta_full.copy()
         ta_full.index = pd.to_datetime(ta_full.index).tz_localize(None).normalize()
         ta_full = ta_full[~ta_full.index.duplicated(keep="last")].sort_index()
 
+        # Fundamentals & Snapshot Strip
+        fundamentals = fetch_instrument_fundamentals(selected_ta_ticker)
+        fund_ccy = str(fundamentals.get("currency") or "").upper()
         if selected_ta_ticker == "GC=F":
             for col in ["Open", "High", "Low", "Close"]:
                 ta_full[col] = ta_full[col] / 31.1035
             unit_label = "USD / Gram"
             ta_curr_symbol = "$"
-        elif selected_ta_ticker.endswith(".IS"):
+        elif (
+            selected_ta_ticker.endswith(".IS")
+            or is_tefas_ta
+            or meta_map.get(selected_ta_ticker, {}).get("native_currency") == "TRY"
+            or fund_ccy == "TRY"
+        ):
             unit_label = "TRY (₺)"
             ta_curr_symbol = "₺"
         else:
-            unit_label = "USD ($)"
-            ta_curr_symbol = "$"
+            ccy_sym_map = {"USD": "$", "EUR": "€", "GBP": "£", "TRY": "₺"}
+            ta_curr_symbol = ccy_sym_map.get(fund_ccy, "$")
+            unit_label = f"{fund_ccy or 'USD'} ({ta_curr_symbol})"
 
         # Compute indicators on full warm-up series
         ta_full["SMA20"] = compute_sma(ta_full["Close"], 20)
@@ -205,8 +258,6 @@ def render_technical_tab(
         # Slice to user-selected timeframe
         ta_df = _slice_period_df(ta_full, ta_period)
 
-        # Fundamentals & Snapshot Strip
-        fundamentals = fetch_instrument_fundamentals(selected_ta_ticker)
         closes_clean = ta_full["Close"].dropna()
         last_close = float(closes_clean.iloc[-1])
         prev_close = float(closes_clean.iloc[-2]) if len(closes_clean) > 1 else last_close
@@ -251,7 +302,7 @@ def render_technical_tab(
         if not open_match.empty:
             pos_row = open_match.iloc[0]
             avg_usd = float(pos_row["Avg. Cost"]) / fx_multiplier if fx_multiplier > 0 else 0.0
-            ta_avg_cost = avg_usd * usd_try_rate if selected_ta_ticker.endswith(".IS") else avg_usd
+            ta_avg_cost = avg_usd * usd_try_rate if ta_curr_symbol == "₺" else avg_usd
             unreal_pct = float(pos_row["Unrealized P/L (%)"])
             pos_cls = "pos" if unreal_pct > 1e-4 else ("neg" if unreal_pct < -1e-4 else "")
             if privacy_mode:
@@ -266,7 +317,7 @@ def render_technical_tab(
             pos_sub_str = f"{len(portfolio_transactions[selected_ta_ticker])} historical entries"
         else:
             pos_cls = ""
-            pos_val_str = "WATCHLIST"
+            pos_val_str = "MARKET"
             pos_sub_str = "Not held in portfolio"
 
         fund_strip_html = "".join(
@@ -282,8 +333,12 @@ def render_technical_tab(
         )
         st.markdown(fund_strip_html, unsafe_allow_html=True)
 
-        # Build main series
-        is_candle = ta_chart_type == "Candlestick"
+        # Build main series (use clean Area Curve for TEFAS daily single-NAV points)
+        is_candle = (ta_chart_type == "Candlestick") and not (
+            is_tefas_ta
+            and {"High", "Low"}.issubset(ta_df.columns)
+            and bool((ta_df["High"] == ta_df["Low"]).all())
+        )
         if is_candle:
             ohlc_clean = ta_df.dropna(subset=["Open", "High", "Low", "Close"])
             ta_series_data = [
@@ -501,6 +556,9 @@ def render_technical_tab(
                         act_lbl = "DRIP (DIV REINVEST)"
                     elif act == "DIVIDEND":
                         act_lbl = "DIVIDEND (CASH)"
+                    elif act == "SPLIT":
+                        ratio_v = float(tx.get("Ratio", 1.0) or 1.0)
+                        act_lbl = f"SPLIT ({ratio_v:g}x)"
                     else:
                         act_lbl = act
 

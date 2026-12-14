@@ -60,6 +60,55 @@ def compute_cash_balances(cash_ledger: list[dict], usd_try_rate: float) -> dict:
     }
 
 
+def build_cash_entry_for_trade(
+    ticker: str,
+    tx_payload: dict,
+    input_currency: str = "USD",
+    gross_input: float = 0.0,
+    fee_input: float = 0.0,
+) -> dict | None:
+    """Build a cash ledger entry corresponding to a BUY, SELL, or cash DIVIDEND trade."""
+    tkr = str(ticker or "").strip().upper()
+    action = str((tx_payload or {}).get("Action", "")).strip().upper()
+    ccy = "TRY" if str(input_currency or "USD").strip().upper() == "TRY" else "USD"
+    date_str = str((tx_payload or {}).get("Date", "")).strip()
+
+    try:
+        gross = abs(float(gross_input or 0.0))
+    except (TypeError, ValueError):
+        gross = 0.0
+    try:
+        fee = max(0.0, float(fee_input or 0.0))
+    except (TypeError, ValueError):
+        fee = 0.0
+
+    if action == "BUY":
+        c_type = "WITHDRAWAL"
+        amt = round(gross + fee, 2)
+        note = f"Auto: BUY {tkr}"
+    elif action == "SELL":
+        c_type = "DEPOSIT"
+        amt = round(max(0.0, gross - fee), 2)
+        note = f"Auto: SELL {tkr}"
+    elif action == "DIVIDEND":
+        c_type = "INTEREST"
+        amt = round(max(0.0, gross - fee), 2)
+        note = f"Auto: DIVIDEND {tkr}"
+    else:
+        return None
+
+    if amt <= 0 or not date_str:
+        return None
+
+    return {
+        "Date": date_str,
+        "Type": c_type,
+        "Currency": ccy,
+        "Amount": amt,
+        "Note": note,
+    }
+
+
 def compute_exposure_breakdown(
     df: pd.DataFrame,
     cash_summary: dict,

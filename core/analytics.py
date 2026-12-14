@@ -10,8 +10,28 @@ def compute_xirr(
     portfolio_transactions: dict,
     active_portfolio_value_usd: float,
     as_of_date: date | None = None,
+    fx_series: pd.Series | None = None,
 ) -> float | None:
-    """Compute money-weighted annualized return (XIRR %) from external USD cash flows."""
+    """Compute money-weighted annualized return (XIRR %) from external cash flows (USD, or TRY when fx_series given)."""
+    fx_clean = None
+    if fx_series is not None and not fx_series.empty:
+        s_fx = pd.to_numeric(fx_series, errors="coerce").dropna()
+        s_fx = s_fx[s_fx > 0]
+        if not s_fx.empty:
+            s_fx = s_fx.copy()
+            s_fx.index = pd.to_datetime(s_fx.index).tz_localize(None).normalize()
+            s_fx = s_fx[~s_fx.index.duplicated(keep="last")].sort_index()
+            fx_clean = s_fx
+
+    def _fx_at(d: date) -> float:
+        if fx_clean is None or fx_clean.empty:
+            return 1.0
+        ts = pd.Timestamp(d).normalize()
+        pos = int(fx_clean.index.searchsorted(ts))
+        if pos >= len(fx_clean):
+            pos = len(fx_clean) - 1
+        return float(fx_clean.iloc[pos])
+
     by_day: dict[date, float] = {}
     max_tx_dt: date | None = None
 
@@ -34,11 +54,11 @@ def compute_xirr(
             elif action == "DIVIDEND" and float(tx.get("Quantity", 0.0)) == 0.0:
                 cf = float(tx.get("Dividend", 0.0))
             else:
-                # DRIP stays internal and is reflected in terminal value
+                # DRIP and SPLIT stay internal and are reflected in terminal value
                 cf = 0.0
 
             if abs(cf) > 1e-9:
-                by_day[dt] = by_day.get(dt, 0.0) + cf
+                by_day[dt] = by_day.get(dt, 0.0) + (cf * _fx_at(dt))
 
     if not by_day:
         return None
@@ -48,8 +68,9 @@ def compute_xirr(
         terminal_dt = max_tx_dt
 
     if active_portfolio_value_usd > 1e-4:
-        by_day[terminal_dt] = by_day.get(terminal_dt, 0.0) + float(
-            active_portfolio_value_usd
+        term_fx = float(fx_clean.iloc[-1]) if (fx_clean is not None and not fx_clean.empty) else 1.0
+        by_day[terminal_dt] = by_day.get(terminal_dt, 0.0) + (
+            float(active_portfolio_value_usd) * term_fx
         )
 
     flows = sorted(
@@ -158,6 +179,7 @@ def compute_twr_and_risk(
     df_history: pd.DataFrame,
     portfolio_transactions: dict,
     risk_free_rate: float = RISK_FREE_RATE,
+    currency_mode: str = "USD",
 ) -> dict:
     """Compute cash-flow-adjusted daily TWR series, drawdown, Sharpe, Sortino, and Benchmark Alpha/Beta."""
     empty_metrics = {
@@ -184,13 +206,41 @@ def compute_twr_and_risk(
 
     idx = df_history.index
     daily_buys = pd.Series(0.0, index=idx)
+    daily_net_cf = pd.Series(0.0, index=idx)
     for _ticker, txs in portfolio_transactions.items():
         for tx in txs:
-            if str(tx.get("Action", "")).upper() == "BUY":
-                tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
-                pos = int(idx.searchsorted(tx_dt))
-                if pos < len(idx):
-                    daily_buys.iloc[pos] += float(tx.get("Total_Cost", 0.0))
+            action = str(tx.get("Action", "")).upper()
+            tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+            pos = int(idx.searchsorted(tx_dt))
+            if pos >= len(idx):
+                continue
+
+            if action == "BUY":
+                if "Total_Cost" in tx and tx.get("Total_Cost") is not None:
+                    buy_amt = abs(float(tx.get("Total_Cost", 0.0) or 0.0))
+                else:
+                    buy_amt = float(tx.get("Gross_Amount", 0.0) or 0.0) + float(
+                        tx.get("Fee", 0.0) or 0.0
+                    )
+                daily_buys.iloc[pos] += buy_amt
+                daily_net_cf.iloc[pos] += buy_amt
+            elif action == "SELL":
+                if "Net_Proceeds" in tx and tx.get("Net_Proceeds") is not None:
+                    sell_proc = float(tx["Net_Proceeds"])
+                elif "Gross_Proceeds" in tx and tx.get("Gross_Proceeds") is not None:
+                    sell_proc = float(tx["Gross_Proceeds"]) - float(
+                        tx.get("Fee", 0.0) or 0.0
+                    )
+                else:
+                    sell_proc = abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
+                        tx.get("Realized_Profit", 0.0) or 0.0
+                    )
+                daily_net_cf.iloc[pos] -= sell_proc
+            elif (
+                action == "DIVIDEND"
+                and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
+            ):
+                daily_net_cf.iloc[pos] -= float(tx.get("Dividend", 0.0) or 0.0)
 
     total_net = df_history["Total_Net_Profit"].astype(float)
     delta_pnl = total_net.diff()
@@ -199,18 +249,44 @@ def compute_twr_and_risk(
 
     prev_val = df_history["Active_Value"].astype(float).shift(1).fillna(0.0)
     active_cost = df_history["Active_Cost"].astype(float)
-    flow_base = prev_val.to_numpy() + daily_buys.to_numpy()
-    cap_base = np.where(flow_base >= 1.0, flow_base, active_cost.to_numpy())
+    net_inflow = np.maximum(daily_net_cf.to_numpy(), 0.0)
+    flow_base = prev_val.to_numpy() + net_inflow
+    cap_base = np.where(
+        flow_base >= 1.0,
+        flow_base,
+        np.where(
+            active_cost.to_numpy() >= 1.0,
+            active_cost.to_numpy(),
+            daily_buys.to_numpy(),
+        ),
+    )
 
     raw_r = np.where(cap_base >= 1.0, delta_pnl.to_numpy() / cap_base, 0.0)
     r = np.clip(raw_r, -0.50, 0.50)
+
+    active_mask = cap_base >= 1.0
+    use_try = (
+        str(currency_mode or "USD").strip().upper() == "TRY"
+        and "USDTRY" in df_history.columns
+    )
+    fx_s = None
+    if use_try:
+        cand_fx = pd.to_numeric(df_history["USDTRY"], errors="coerce")
+        cand_fx = cand_fx.where(cand_fx > 0, np.nan).ffill().bfill()
+        if not cand_fx.isna().any() and len(cand_fx) == len(idx):
+            fx_s = cand_fx.astype(float)
+            fx_r = fx_s.pct_change().fillna(0.0).to_numpy()
+            r = np.where(
+                active_mask,
+                np.clip((1.0 + r) * (1.0 + fx_r) - 1.0, -0.60, 0.60),
+                0.0,
+            )
 
     wealth = pd.Series(1.0 + r, index=idx).cumprod()
     twr_pct = (wealth - 1.0) * 100.0
     running_peak = wealth.cummax()
     drawdown_pct = ((wealth / running_peak) - 1.0) * 100.0
 
-    active_mask = cap_base >= 1.0
     return_mask = active_mask.copy()
     if len(idx) > 1 and prev_val.iloc[0] == 0.0 and abs(r[0]) < 1e-12:
         return_mask[0] = False
@@ -292,8 +368,12 @@ def compute_twr_and_risk(
 
     if "Benchmark (%)" in df_history.columns and not df_history["Benchmark (%)"].dropna().empty:
         bench_pct = df_history["Benchmark (%)"].ffill().bfill().astype(float)
+        if fx_s is not None and float(fx_s.iloc[0]) > 0:
+            bench_wealth = (1.0 + (bench_pct / 100.0)) * (fx_s / float(fx_s.iloc[0]))
+            bench_pct = (bench_wealth - 1.0) * 100.0
+        else:
+            bench_wealth = 1.0 + (bench_pct / 100.0)
         series_df["Benchmark_Pct"] = bench_pct
-        bench_wealth = 1.0 + (bench_pct / 100.0)
         b_r = bench_wealth.pct_change().fillna(0.0).to_numpy()
 
         b_active = b_r[return_mask]
@@ -504,6 +584,10 @@ def build_ta_trade_markers(
             if not show_buy_sell:
                 continue
             side = "SELL"
+        elif action == "SPLIT":
+            if not show_buy_sell:
+                continue
+            side = "SPLIT"
         else:
             continue
 
@@ -512,7 +596,7 @@ def build_ta_trade_markers(
         key = (snap_str, side)
         marker_buckets[key] = marker_buckets.get(key, 0) + 1
 
-    side_priority = {"BUY": 0, "DRIP": 1, "SELL": 2}
+    side_priority = {"SPLIT": 0, "BUY": 1, "DRIP": 2, "SELL": 3}
     markers = []
     for (snap_str, side), count in sorted(
         marker_buckets.items(), key=lambda kv: (kv[0][0], side_priority.get(kv[0][1], 9))
@@ -535,6 +619,16 @@ def build_ta_trade_markers(
                     "color": "#00B0FF",
                     "shape": "circle",
                     "text": f"{count}× DRIP" if count > 1 else "DRIP",
+                }
+            )
+        elif side == "SPLIT":
+            markers.append(
+                {
+                    "time": snap_str,
+                    "position": "aboveBar",
+                    "color": "#FFAB00",
+                    "shape": "square",
+                    "text": f"{count}× SPLIT" if count > 1 else "SPLIT",
                 }
             )
         else:

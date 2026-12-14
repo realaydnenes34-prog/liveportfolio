@@ -25,7 +25,7 @@ DEFAULT_TARGET_ALLOCATION = {
     "Cash": 5.0,
 }
 
-VALID_ACTIONS = {"BUY", "SELL", "DRIP", "DIVIDEND"}
+VALID_ACTIONS = {"BUY", "SELL", "DRIP", "DIVIDEND", "SPLIT"}
 VALID_CASH_TYPES = {"DEPOSIT", "WITHDRAWAL", "INTEREST"}
 VALID_CURRENCIES = {"USD", "TRY"}
 
@@ -357,7 +357,7 @@ def validate_transaction_entry(
 
     action = str(tx.get("Action", "")).strip().upper()
     if action not in VALID_ACTIONS:
-        errs.append(f"Invalid Action '{action}' (expected BUY, SELL, DRIP, or DIVIDEND).")
+        errs.append(f"Invalid Action '{action}' (expected BUY, SELL, DRIP, DIVIDEND, or SPLIT).")
 
     try:
         qty = float(tx.get("Quantity", 0.0))
@@ -414,6 +414,17 @@ def validate_transaction_entry(
                 errs.append("DIVIDEND requires Dividend >= 0.")
         except (TypeError, ValueError):
             errs.append("DIVIDEND requires numeric Dividend.")
+    elif action == "SPLIT":
+        raw_ratio = tx.get("Ratio")
+        if isinstance(raw_ratio, bool):
+            errs.append("SPLIT Ratio must be numeric.")
+        else:
+            try:
+                r_val = float(raw_ratio)
+                if not math.isfinite(r_val) or r_val <= 0:
+                    errs.append("SPLIT requires Ratio > 0.")
+            except (TypeError, ValueError):
+                errs.append("SPLIT requires numeric Ratio.")
 
     if "TRY_Amount" in tx and tx["TRY_Amount"] is not None:
         raw_try = tx["TRY_Amount"]
@@ -474,6 +485,13 @@ def validate_ticker_ledger_sequence(ticker: str, raw_txs: list[dict]) -> list[st
         qty = abs(float(tx.get("Quantity", 0.0)))
         if action in ("BUY", "DRIP"):
             running_qty += qty
+        elif action == "SPLIT":
+            if running_qty <= 1e-9:
+                errs.append(
+                    f"SPLIT on {tx['Date']} requires existing holdings > 0."
+                )
+            else:
+                running_qty *= float(tx.get("Ratio", 1.0))
         elif action == "SELL":
             if qty > running_qty + 1e-6:
                 errs.append(
@@ -508,6 +526,8 @@ def _tx_fingerprint(ticker: str, tx: dict) -> tuple:
         amt = abs(float(tx.get("Gross_Amount", tx.get("Total_Cost", 0.0)) or 0.0))
     elif action == "SELL":
         amt = abs(float(tx.get("Gross_Proceeds", 0.0) or 0.0))
+    elif action == "SPLIT":
+        amt = abs(float(tx.get("Ratio", 0.0) or 0.0))
     else:
         amt = abs(float(tx.get("Dividend", 0.0) or 0.0))
     return (
@@ -515,7 +535,7 @@ def _tx_fingerprint(ticker: str, tx: dict) -> tuple:
         str(tx.get("Date", "")).strip(),
         action,
         round(qty, 6),
-        round(amt, 2),
+        round(amt, 4) if action == "SPLIT" else round(amt, 2),
         round(fee, 2),
     )
 
@@ -746,6 +766,10 @@ _HEADER_ALIASES = {
     "seq": "seq",
     "sira": "seq",
     "order": "seq",
+    "ratio": "ratio",
+    "split_ratio": "ratio",
+    "oran": "ratio",
+    "bolunme_orani": "ratio",
     "note": "note",
     "not": "note",
     "aciklama": "note",
@@ -768,6 +792,10 @@ _ACTION_ALIASES = {
     "TEMETTU": "DIVIDEND",
     "NEMA": "DIVIDEND",
     "YIELD": "DIVIDEND",
+    "SPLIT": "SPLIT",
+    "BEDELSIZ": "SPLIT",
+    "BOLUNME": "SPLIT",
+    "STOCK_SPLIT": "SPLIT",
 }
 
 
@@ -850,6 +878,7 @@ def parse_csv_transactions(
         gross_amt = _parse_float_flexible(norm_row.get("gross_amount"))
         gross_proc = _parse_float_flexible(norm_row.get("gross_proceeds"))
         dividend = _parse_float_flexible(norm_row.get("dividend"))
+        ratio_val = _parse_float_flexible(norm_row.get("ratio"))
         try_amt = _parse_float_flexible(norm_row.get("try_amount"))
         raw_seq = norm_row.get("seq", "")
         raw_fee_try = norm_row.get("fee_try", "")
@@ -896,6 +925,11 @@ def parse_csv_transactions(
             tx["Dividend"] = abs(div_val) if div_val is not None else 0.0
             if action == "DIVIDEND":
                 tx["Quantity"] = 0.0
+        elif action == "SPLIT":
+            eff_ratio = abs(ratio_val) if ratio_val is not None else (abs(qty) if qty > 0 else 0.0)
+            tx["Ratio"] = eff_ratio
+            tx["Quantity"] = 0.0
+            tx["Fee"] = 0.0
 
         row_errs = validate_transaction_entry(ticker, tx)
         if row_errs:
@@ -923,13 +957,14 @@ def merge_transactions(existing: dict, incoming: dict) -> tuple[dict, int]:
 
 
 def build_sample_csv_template() -> bytes:
-    """Build a downloadable CSV template illustrating BUY, SELL, DRIP, and DIVIDEND rows."""
+    """Build a downloadable CSV template illustrating BUY, SELL, DRIP, DIVIDEND, and SPLIT rows."""
     lines = [
-        "Date,Ticker,Action,Quantity,Gross_Amount,Gross_Proceeds,Dividend,Fee,Fee_Type,TRY_Amount,Note",
-        "2026-11-10,GRID,BUY,1.5,230.00,,,1.50,US Brokerage Commission,,Sample US ETF Buy",
-        "2026-11-15,GRID,DRIP,0.0120,,,1.85,0.00,,,Sample Dividend Reinvestment",
-        "2026-11-20,GRID,DIVIDEND,0.0,,,0.45,0.00,,,Sample Cash Dividend",
-        "2026-12-01,GRID,SELL,0.5,,82.50,,1.50,US Brokerage Commission,,Sample Partial Sell",
+        "Date,Ticker,Action,Quantity,Gross_Amount,Gross_Proceeds,Dividend,Fee,Fee_Type,TRY_Amount,Ratio,Note",
+        "2026-11-10,GRID,BUY,1.5,230.00,,,1.50,US Brokerage Commission,,,Sample US ETF Buy",
+        "2026-11-15,GRID,DRIP,0.0120,,,1.85,0.00,,,,Sample Dividend Reinvestment",
+        "2026-11-20,GRID,DIVIDEND,0.0,,,0.45,0.00,,,,Sample Cash Dividend",
+        "2026-12-01,GRID,SELL,0.5,,82.50,,1.50,US Brokerage Commission,,,Sample Partial Sell",
+        "2026-12-05,GRID,SPLIT,0,,,,0.00,,,2.0,Sample 2:1 Stock Split",
     ]
     return ("\n".join(lines) + "\n").encode("utf-8")
 

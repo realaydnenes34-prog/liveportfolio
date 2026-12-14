@@ -35,6 +35,7 @@ def render_watchlist_tab(
     workspace_mode: str = "DEMO",
     store_rev: int = 0,
     cache_nonce: int = 0,
+    on_navigate=None,
 ) -> None:
     """Render Tab 4: Live Watchlist & Target Price Monitor."""
     st.markdown("#### Live Watchlist & Target Price Monitor")
@@ -156,6 +157,36 @@ def render_watchlist_tab(
         )
     else:
         st.info("Your watchlist is currently empty.")
+
+    if watchlist_items and on_navigate is not None:
+        wl_syms = [item["ticker"] for item in watchlist_items if item.get("ticker")]
+        wl_names_map = {
+            item["ticker"]: f"{item['ticker']} • {item.get('name', item['ticker'])}"
+            for item in watchlist_items
+            if item.get("ticker")
+        }
+        wqa1, wqa2, wqa3 = st.columns([1.8, 1.0, 1.0])
+        wqa_sym = wqa1.selectbox(
+            "Watchlist Quick Action",
+            options=wl_syms,
+            format_func=lambda t: wl_names_map.get(t, t),
+            key=f"wl_quick_nav_sym_{workspace_mode}",
+            label_visibility="collapsed",
+        )
+        if wqa2.button(
+            "Open Technical Analysis",
+            use_container_width=True,
+            key=f"wl_quick_ta_btn_{workspace_mode}",
+        ):
+            on_navigate("MARKETS & TA", "Technical Analysis", wqa_sym)
+            st.rerun()
+        if wqa3.button(
+            "Simulate / Add Trade",
+            use_container_width=True,
+            key=f"wl_quick_tm_btn_{workspace_mode}",
+        ):
+            on_navigate("TRADES & REPORTS", "Trade Manager", wqa_sym)
+            st.rerun()
 
     with st.expander("Add / Update / Remove Watchlist Symbols", expanded=False):
         m_col1, m_col2 = st.columns([1.3, 1.0])

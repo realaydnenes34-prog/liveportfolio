@@ -175,6 +175,7 @@ def render_portfolio_tab(
     privacy_mode: bool,
     hide_closed: bool = False,
     asset_metadata: dict | None = None,
+    on_navigate=None,
 ) -> None:
     """Render Tab 1: Active position cards, holdings table, and allocation/return charts."""
     if df is None or df.empty:
@@ -186,6 +187,32 @@ def render_portfolio_tab(
     _render_active_position_cards(
         df_open, curr_symbol, privacy_mode, asset_metadata=asset_metadata
     )
+
+    if not df_open.empty and on_navigate is not None:
+        meta_map = asset_metadata or ASSET_METADATA
+        open_syms = df_open["Ticker"].astype(str).tolist()
+        qa1, qa2, qa3 = st.columns([1.8, 1.0, 1.0])
+        qa_sym = qa1.selectbox(
+            "Quick Action Instrument",
+            options=open_syms,
+            format_func=lambda t: meta_map.get(t, {}).get("name", t),
+            key="port_quick_nav_sym",
+            label_visibility="collapsed",
+        )
+        if qa2.button(
+            "Open Technical Analysis",
+            use_container_width=True,
+            key="port_quick_ta_btn",
+        ):
+            on_navigate("MARKETS & TA", "Technical Analysis", qa_sym)
+            st.rerun()
+        if qa3.button(
+            "Add / Simulate Trade",
+            use_container_width=True,
+            key="port_quick_tm_btn",
+        ):
+            on_navigate("TRADES & REPORTS", "Trade Manager", qa_sym)
+            st.rerun()
 
     head_col, filter_col = st.columns([1.4, 1.0])
     with head_col:

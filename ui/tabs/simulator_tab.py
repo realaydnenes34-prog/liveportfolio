@@ -11,14 +11,17 @@ from config.settings import (
 )
 from core.accounting import compute_available_qty, run_accounting_engine
 from core.formatters import PRIVACY_MASK, fmt_currency
+from core.rebalance import build_cash_entry_for_trade
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
     delete_transaction_entry,
     resolve_ticker_meta,
     update_transaction_entry,
+    validate_cash_entry,
     validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
+from services.tefas import is_tefas_ticker
 from services.workspace import (
     load_personal_workspace_store,
     persist_workspace_store,
@@ -63,14 +66,29 @@ def _render_add_trade_view(
         elif "QQQ" in existing_tickers:
             default_idx = asset_options.index("QQQ")
 
+        sel_tkr_key = f"tm_add_sel_tkr_{key_ns}"
+        new_sym_key = f"tm_new_sym_{key_ns}"
+        st.session_state.setdefault(new_sym_key, "NVDA")
+
+        pending_trade = st.session_state.pop("_pending_trade_ticker", None)
+        if pending_trade:
+            clean_pt = str(pending_trade).strip().upper()
+            if clean_pt in existing_tickers:
+                st.session_state[sel_tkr_key] = clean_pt
+            elif clean_pt:
+                st.session_state[sel_tkr_key] = "+ ADD NEW ASSET"
+                st.session_state[new_sym_key] = clean_pt
+
+        if sel_tkr_key not in st.session_state or st.session_state[sel_tkr_key] not in asset_options:
+            st.session_state[sel_tkr_key] = asset_options[default_idx]
+
         selected_sim_ticker = st.selectbox(
             "Select Instrument",
             options=asset_options,
-            index=default_idx,
             format_func=lambda x: names_map.get(x, x)
             if x != "+ ADD NEW ASSET"
             else "+ Enter New Stock / ETF / TEFAS Symbol",
-            key=f"tm_add_sel_tkr_{key_ns}",
+            key=sel_tkr_key,
         )
 
         custom_name = ""
@@ -80,82 +98,83 @@ def _render_add_trade_view(
         custom_init_nav = 0.0
 
         if selected_sim_ticker == "+ ADD NEW ASSET":
-            custom_ticker = (
-                st.text_input(
-                    "New Symbol Code (e.g. AAPL, THYAO.IS, TLY)",
-                    value="NVDA",
-                    key=f"tm_new_sym_{key_ns}",
-                )
-                .upper()
-                .strip()
-            )
-            active_ticker = custom_ticker if custom_ticker else "NEW"
-            inferred = resolve_ticker_meta(
-                active_ticker, store_data.get("asset_overrides")
-            )
-            mc1, mc2 = st.columns([1.2, 1.0])
-            custom_name = mc1.text_input(
-                "Asset Display Name",
-                value="" if inferred.get("name") == active_ticker else str(inferred.get("name", "")),
-                placeholder="e.g. NVIDIA Corp. or TEFAS TLY Fund",
-                key=f"tm_new_name_{key_ns}_{active_ticker}",
-            ).strip()
-            cls_opts = [
-                "US Equity",
-                "US ETF",
-                "International ETF",
-                "BIST Equity",
-                "TEFAS Fund",
-                "Commodity",
-                "Fixed Income",
-                "Other",
-            ]
-            inf_cls = inferred.get("asset_class", "US Equity")
-            custom_class = mc2.selectbox(
-                "Asset Class",
-                options=cls_opts,
-                index=cls_opts.index(inf_cls) if inf_cls in cls_opts else 0,
-                key=f"tm_new_cls_{key_ns}_{active_ticker}",
-            )
-            mc3, mc4 = st.columns([0.9, 1.3])
-            inf_ccy = (
-                "TRY"
-                if custom_class == "TEFAS Fund"
-                else inferred.get("native_currency", "USD")
-            )
-            custom_ccy = mc3.radio(
-                "Native Currency",
-                options=["USD", "TRY"],
-                index=1 if inf_ccy == "TRY" else 0,
-                horizontal=True,
-                key=f"tm_new_ccy_{key_ns}_{active_ticker}_{custom_class}",
-            )
-            default_manual = (
-                True
-                if custom_class == "TEFAS Fund"
-                else bool(inferred.get("is_manual", False))
-            )
-            custom_is_manual = mc4.toggle(
-                "Manual / TEFAS Pricing (No Yahoo Quote)",
-                value=default_manual,
-                key=f"tm_new_manual_{key_ns}_{active_ticker}_{custom_class}",
-            )
-            if custom_is_manual:
-                custom_init_nav = float(
-                    st.number_input(
-                        f"Optional Current NAV ({custom_ccy}, 0 = Use Trade Avg Cost)",
-                        min_value=0.0,
-                        value=0.0,
-                        step=1.0,
-                        format="%.4f",
-                        key=f"tm_new_nav_{key_ns}_{active_ticker}",
+            with st.container():
+                custom_ticker = (
+                    st.text_input(
+                        "New Symbol Code (e.g. AAPL, THYAO.IS, TLY)",
+                        key=new_sym_key,
                     )
+                    .upper()
+                    .strip()
                 )
-            cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 100.0
-            existing_raw: list[dict] = list(
-                store_data.get("transactions", {}).get(active_ticker, [])
-            )
+                active_ticker = custom_ticker if custom_ticker else "NEW"
+                inferred = resolve_ticker_meta(
+                    active_ticker, store_data.get("asset_overrides")
+                )
+                mc1, mc2 = st.columns([1.2, 1.0])
+                custom_name = mc1.text_input(
+                    "Asset Display Name",
+                    value="" if inferred.get("name") == active_ticker else str(inferred.get("name", "")),
+                    placeholder="e.g. NVIDIA Corp. or TEFAS TLY Fund",
+                    key=f"tm_new_name_{key_ns}_{active_ticker}",
+                ).strip()
+                cls_opts = [
+                    "US Equity",
+                    "US ETF",
+                    "International ETF",
+                    "BIST Equity",
+                    "TEFAS Fund",
+                    "Commodity",
+                    "Fixed Income",
+                    "Other",
+                ]
+                inf_cls = inferred.get("asset_class", "US Equity")
+                custom_class = mc2.selectbox(
+                    "Asset Class",
+                    options=cls_opts,
+                    index=cls_opts.index(inf_cls) if inf_cls in cls_opts else 0,
+                    key=f"tm_new_cls_{key_ns}_{active_ticker}",
+                )
+                mc3, mc4 = st.columns([0.9, 1.3])
+                inf_ccy = (
+                    "TRY"
+                    if custom_class == "TEFAS Fund"
+                    else inferred.get("native_currency", "USD")
+                )
+                custom_ccy = mc3.radio(
+                    "Native Currency",
+                    options=["USD", "TRY"],
+                    index=1 if inf_ccy == "TRY" else 0,
+                    horizontal=True,
+                    key=f"tm_new_ccy_{key_ns}_{active_ticker}_{custom_class}",
+                )
+                default_manual = (
+                    True
+                    if custom_class == "TEFAS Fund"
+                    else bool(inferred.get("is_manual", False))
+                )
+                custom_is_manual = mc4.toggle(
+                    "Manual / TEFAS Pricing (No Yahoo Quote)",
+                    value=default_manual,
+                    key=f"tm_new_manual_{key_ns}_{active_ticker}_{custom_class}",
+                )
+                if custom_is_manual:
+                    custom_init_nav = float(
+                        st.number_input(
+                            f"Optional Current NAV ({custom_ccy}, 0 = Auto TEFAS / Avg Cost)",
+                            min_value=0.0,
+                            value=0.0,
+                            step=1.0,
+                            format="%.4f",
+                            key=f"tm_new_nav_{key_ns}_{active_ticker}",
+                        )
+                    )
+                cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 100.0
+                existing_raw: list[dict] = list(
+                    store_data.get("transactions", {}).get(active_ticker, [])
+                )
         else:
+            st.empty()
             active_ticker = selected_sim_ticker
             existing_raw = list(
                 store_data.get("transactions", {}).get(active_ticker, [])
@@ -196,10 +215,12 @@ def _render_add_trade_view(
                 "Partial / Full Sell (SELL)",
                 "Dividend Reinvestment (DRIP)",
                 "Cash Dividend / Yield (DIVIDEND)",
+                "Stock Split / Bedelsiz (SPLIT)",
             ],
             horizontal=True,
             key=f"tm_action_{key_ns}",
         )
+        is_split_action = "SPLIT" in sim_action
 
         active_meta = meta_map.get(active_ticker) or resolve_ticker_meta(
             active_ticker, store_data.get("asset_overrides")
@@ -212,32 +233,38 @@ def _render_add_trade_view(
                 or active_ticker.endswith(".IS")
             )
         )
-        ec1, ec2 = st.columns([1.2, 1.0])
-        entry_ccy_choice = ec1.radio(
-            "Input Currency",
-            options=["USD ($)", "TRY (₺)"],
-            index=1 if default_try_entry else 0,
-            horizontal=True,
-            key=f"tm_entry_ccy_{key_ns}_{active_ticker}_{custom_ccy}",
-        )
-        is_try_input = "TRY" in entry_ccy_choice
         spot_fx = float(usd_try_rate or DEFAULT_USD_TRY_FALLBACK)
         if spot_fx <= 0:
             spot_fx = DEFAULT_USD_TRY_FALLBACK
-        if is_try_input:
-            fx_used = float(
-                ec2.number_input(
-                    "FX Rate (USD/TRY)",
-                    min_value=1.0,
-                    value=round(spot_fx, 4),
-                    step=0.1,
-                    format="%.4f",
-                    key=f"tm_fx_{key_ns}",
-                )
+
+        if not is_split_action:
+            ec1, ec2 = st.columns([1.2, 1.0])
+            entry_ccy_choice = ec1.radio(
+                "Input Currency",
+                options=["USD ($)", "TRY (₺)"],
+                index=1 if default_try_entry else 0,
+                horizontal=True,
+                key=f"tm_entry_ccy_{key_ns}_{active_ticker}_{custom_ccy}",
             )
+            is_try_input = "TRY" in entry_ccy_choice
+            if is_try_input:
+                fx_used = float(
+                    ec2.number_input(
+                        "FX Rate (USD/TRY)",
+                        min_value=1.0,
+                        value=round(spot_fx, 4),
+                        step=0.1,
+                        format="%.4f",
+                        key=f"tm_fx_{key_ns}",
+                    )
+                )
+            else:
+                fx_used = 1.0
+                ec2.caption(f"Spot USD/TRY reference: ₺{spot_fx:,.2f}")
         else:
+            entry_ccy_choice = "USD ($)"
+            is_try_input = False
             fx_used = 1.0
-            ec2.caption(f"Spot USD/TRY reference: ₺{spot_fx:,.2f}")
 
         default_fee_usd = (
             1.50
@@ -251,6 +278,8 @@ def _render_add_trade_view(
             "Trade Note (Optional)", value="", key=f"tm_note_{key_ns}"
         )
         mask_preview_qty = False
+        cash_gross_inp = 0.0
+        cash_fee_inp = 0.0
 
         if "BUY" in sim_action:
             c1, c2, c3 = st.columns(3)
@@ -282,6 +311,8 @@ def _render_add_trade_view(
                 step=0.50,
                 key=f"tm_buy_fee_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
+            cash_gross_inp = float(sim_gross_inp)
+            cash_fee_inp = float(sim_fee_inp)
             sim_gross_usd = (
                 round(float(sim_gross_inp) / fx_used, 2)
                 if is_try_input
@@ -415,6 +446,8 @@ def _render_add_trade_view(
                 step=0.50,
                 key=f"tm_sell_fee_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
+            cash_gross_inp = float(sim_gross_inp)
+            cash_fee_inp = float(sim_fee_inp)
             sim_gross_proc = (
                 round(float(sim_gross_inp) / fx_used, 2)
                 if is_try_input
@@ -530,6 +563,53 @@ def _render_add_trade_view(
                     f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Diluted Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
 
+        elif is_split_action:
+            sp_c1, sp_c2 = st.columns([1.0, 1.4])
+            split_ratio = float(
+                sp_c1.number_input(
+                    "Split / Bedelsiz Ratio (Multiplier)",
+                    min_value=0.0001,
+                    value=2.0,
+                    step=0.5,
+                    format="%.4f",
+                    key=f"tm_split_ratio_{key_ns}_{active_ticker}",
+                    help="2.0 = 2:1 (+100% Bedelsiz), 1.5 = +50% Bedelsiz, 0.5 = 1:2 Reverse Split.",
+                )
+            )
+            sp_c2.caption(
+                "Examples: `2.0` = 2:1 / %100 Bedelsiz · `1.5` = %50 Bedelsiz · `0.5` = 1:2 Reverse Split"
+            )
+            tx_payload = {
+                "Date": str(sim_date),
+                "Action": "SPLIT",
+                "Quantity": 0.0,
+                "Ratio": round(split_ratio, 6),
+                "Fee": 0.0,
+                "Note": sim_note.strip()
+                or f"Stock Split / Bedelsiz ({split_ratio:g}x)",
+            }
+            sim_rows = run_accounting_engine(
+                {active_ticker: existing_raw + [dict(tx_payload, __sim__=True)]},
+                method=cost_method,
+            )[active_ticker]
+            sim_row = next(
+                (r for r in reversed(sim_rows) if r.get("__sim__")), sim_rows[-1]
+            )
+            new_qty = float(sim_row["Running_Qty"])
+            new_avg = float(sim_row["Running_Avg_Cost"])
+            if privacy_mode:
+                st.info(
+                    f"**Split Simulation Summary ({active_ticker} • {split_ratio:g}x):**\n"
+                    f"- **Previous / Post-Split Qty:** `{PRIVACY_MASK}`\n"
+                    f"- **Adjusted Avg. Cost:** `{PRIVACY_MASK}` (Cost Basis unchanged)"
+                )
+            else:
+                st.info(
+                    f"**Split Simulation Summary ({active_ticker} • {split_ratio:g}x):**\n"
+                    f"- **Shares:** `{cur_qty:.4f}` -> **`{new_qty:.4f}`**\n"
+                    f"- **Adjusted Avg. Cost:** `${cur_avg_usd:,.2f}` -> **`${new_avg:,.2f}`** (Cost Basis unchanged)"
+                )
+
         else:
             c1, c2 = st.columns(2)
             ccy_lbl = "₺" if is_try_input else "$"
@@ -547,6 +627,8 @@ def _render_add_trade_view(
                 step=0.10,
                 key=f"tm_div_fee_{key_ns}_{entry_ccy_choice}",
             )
+            cash_gross_inp = float(sim_div_inp)
+            cash_fee_inp = float(sim_fee_inp)
             sim_div_usd = (
                 round(float(sim_div_inp) / fx_used, 2)
                 if is_try_input
@@ -570,6 +652,32 @@ def _render_add_trade_view(
                 if sim_fee_inp > 0:
                     tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
 
+        cand_cash_entry = None
+        if tx_payload["Action"] in ("BUY", "SELL", "DIVIDEND"):
+            sync_cash_flag = st.checkbox(
+                "Auto-update Cash Ledger (deduct BUY / credit SELL & DIVIDEND)",
+                value=False,
+                key=f"tm_sync_cash_{key_ns}",
+            )
+            if sync_cash_flag:
+                cand_cash_entry = build_cash_entry_for_trade(
+                    active_ticker,
+                    tx_payload,
+                    input_currency="TRY" if is_try_input else "USD",
+                    gross_input=cash_gross_inp,
+                    fee_input=cash_fee_inp,
+                )
+                if cand_cash_entry is not None:
+                    cs_sym = "₺" if cand_cash_entry["Currency"] == "TRY" else "$"
+                    cs_amt = (
+                        PRIVACY_MASK
+                        if privacy_mode
+                        else f"{cs_sym}{cand_cash_entry['Amount']:,.2f}"
+                    )
+                    st.caption(
+                        f"Cash Ledger sync: `{cand_cash_entry['Type']}` {cs_amt} ({cand_cash_entry['Currency']})"
+                    )
+
         if st.button(
             "+ Add Trade Directly to Portfolio",
             type="primary",
@@ -590,12 +698,18 @@ def _render_add_trade_view(
                     errs = validate_ticker_ledger_sequence(
                         active_ticker, existing_raw + [tx_payload]
                     )
+                if not errs and cand_cash_entry is not None:
+                    errs = validate_cash_entry(cand_cash_entry)
                 if errs:
                     st.error("Validation error: " + "; ".join(errs))
                 else:
                     store_data.setdefault("transactions", {}).setdefault(
                         active_ticker, []
                     ).append(tx_payload)
+                    if cand_cash_entry is not None:
+                        store_data.setdefault("cash_ledger", []).append(
+                            cand_cash_entry
+                        )
                     if selected_sim_ticker == "+ ADD NEW ASSET":
                         overrides = store_data.setdefault("asset_overrides", {})
                         overrides[active_ticker] = {
@@ -679,9 +793,9 @@ def _render_add_trade_view(
         st.markdown("---")
         st.markdown("##### How It Works")
         st.markdown(
-            "1. **Pre-Trade Impact:** Test a buy, sell, DRIP, or dividend (in USD or TRY) on the left to inspect its impact on cost basis and realized P/L.\n"
-            "2. **Dynamic Tickers & TEFAS:** Choose **+ Enter New Stock / ETF / TEFAS Symbol** to track any new asset, optionally using Manual / TEFAS NAV pricing.\n"
-            "3. **Full Edit & Delete:** Switch to **Edit / Delete Trade** or **Manual / TEFAS Prices** above to amend historical entries with full oversell protection."
+            "1. **Pre-Trade Impact:** Test a buy, sell, DRIP, dividend, or stock split / bedelsiz (SPLIT) on the left to inspect its impact on cost basis and realized P/L.\n"
+            "2. **Optional Cash Sync:** Enable **Auto-update Cash Ledger** when adding BUY, SELL, or cash DIVIDEND entries to automatically deduct/credit cash.\n"
+            "3. **TEFAS & Overrides:** 3-letter TEFAS funds automatically pull live NAV via TEFAS JSON API unless you set a manual override under **Manual / TEFAS Prices**."
         )
 
 
@@ -725,8 +839,11 @@ def _render_edit_delete_trade_view(
         dt = t.get("Date", "")
         if privacy_mode:
             return f"#{idx + 1} · {dt} · {act} · ({PRIVACY_MASK})"
-        qty = float(t.get("Quantity", 0.0))
         note = str(t.get("Note", ""))[:28]
+        if act == "SPLIT":
+            ratio_v = float(t.get("Ratio", 1.0) or 1.0)
+            return f"#{idx + 1} · {dt} · SPLIT ({ratio_v:g}x) · {note}"
+        qty = float(t.get("Quantity", 0.0))
         return f"#{idx + 1} · {dt} · {act} · Qty {qty:,.4f} · {note}"
 
     sel_idx = c_pick2.selectbox(
@@ -740,7 +857,7 @@ def _render_edit_delete_trade_view(
     if "Seq" in cur_tx and cur_tx["Seq"] is not None:
         st.caption(f"Same-day sequence order preserved (`Seq={cur_tx['Seq']}`).")
 
-    action_opts = ["BUY", "SELL", "DRIP", "DIVIDEND"]
+    action_opts = ["BUY", "SELL", "DRIP", "DIVIDEND", "SPLIT"]
     cur_action = str(cur_tx.get("Action", "BUY")).upper()
     ed_action = st.selectbox(
         "Transaction Action",
@@ -776,10 +893,10 @@ def _render_edit_delete_trade_view(
         )
 
         r4, r5 = st.columns(2)
-        if ed_action == "DIVIDEND":
+        if ed_action in ("DIVIDEND", "SPLIT"):
             ed_qty = 0.0
             r4.number_input(
-                "Quantity (Fixed 0 for Cash Dividend)",
+                "Quantity (Fixed 0)",
                 min_value=0.0,
                 max_value=0.0,
                 value=0.0,
@@ -796,6 +913,7 @@ def _render_edit_delete_trade_view(
                 key=f"tm_ed_qty_{form_ns}",
             )
 
+        ed_ratio = 1.0
         if ed_action == "BUY":
             if cur_tx.get("Gross_Amount") is not None:
                 def_gross = float(cur_tx["Gross_Amount"])
@@ -832,6 +950,17 @@ def _render_edit_delete_trade_view(
                 key=f"tm_ed_proc_{form_ns}",
             )
             ed_div = 0.0
+        elif ed_action == "SPLIT":
+            ed_gross = 0.0
+            ed_div = 0.0
+            ed_ratio = r5.number_input(
+                "Split / Bedelsiz Ratio (Multiplier)",
+                min_value=0.0001,
+                value=max(0.0001, float(cur_tx.get("Ratio", 2.0) or 2.0)),
+                step=0.5,
+                format="%.4f",
+                key=f"tm_ed_ratio_{form_ns}",
+            )
         else:
             ed_gross = 0.0
             ed_div = r5.number_input(
@@ -868,18 +997,21 @@ def _render_edit_delete_trade_view(
             updated_tx = {
                 "Date": ed_date.strftime("%Y-%m-%d"),
                 "Action": ed_action,
-                "Quantity": round(float(ed_qty), 8),
-                "Fee": round(float(ed_fee), 2),
+                "Quantity": 0.0 if ed_action == "SPLIT" else round(float(ed_qty), 8),
+                "Fee": 0.0 if ed_action == "SPLIT" else round(float(ed_fee), 2),
                 "Note": ed_note or f"{ed_action.title()} Order",
             }
             if ed_action == "BUY":
                 updated_tx["Gross_Amount"] = round(float(ed_gross), 2)
             elif ed_action == "SELL":
                 updated_tx["Gross_Proceeds"] = round(float(ed_gross), 2)
+            elif ed_action == "SPLIT":
+                updated_tx["Ratio"] = round(float(ed_ratio), 6)
+                updated_tx["Note"] = ed_note or f"Stock Split / Bedelsiz ({float(ed_ratio):g}x)"
             else:
                 updated_tx["Dividend"] = round(float(ed_div), 2)
 
-            if ed_fee_type:
+            if ed_fee_type and ed_action != "SPLIT":
                 updated_tx["Fee_Type"] = ed_fee_type
             if ed_try_amt > 0:
                 updated_tx["TRY_Amount"] = (
@@ -887,7 +1019,7 @@ def _render_edit_delete_trade_view(
                     if ed_action == "SELL"
                     else round(float(ed_try_amt), 2)
                 )
-            if ed_fee_try > 0:
+            if ed_fee_try > 0 and ed_action != "SPLIT":
                 updated_tx["Fee_TRY"] = round(float(ed_fee_try), 2)
             if "Seq" in cur_tx and cur_tx["Seq"] is not None:
                 updated_tx["Seq"] = cur_tx["Seq"]
@@ -952,8 +1084,24 @@ def _render_manual_prices_view(
 
     st.markdown("##### Manual / TEFAS NAV Pricing & Asset Overrides")
     st.caption(
-        "Use this section for TEFAS mutual funds (e.g. `TLY`) or unquoted private holdings where Yahoo Finance does not return live quotes."
+        "3-letter TEFAS funds automatically pull official daily & historical NAVs from TEFAS JSON API. Any manual price entered here acts as an explicit override until removed."
     )
+
+    tefas_candidates = [
+        t
+        for t in dict.fromkeys(list(tx_map.keys()) + list(manual_prices.keys()))
+        if is_tefas_ticker(t, meta_map.get(t) or resolve_ticker_meta(t, overrides))
+    ]
+    if tefas_candidates:
+        t_status_rows = [
+            {
+                "Fund": t,
+                "Asset": names_map.get(t, t),
+                "Pricing Source": "Manual Override" if t in manual_prices else "Auto TEFAS NAV",
+            }
+            for t in tefas_candidates
+        ]
+        st.dataframe(pd.DataFrame(t_status_rows), use_container_width=True, hide_index=True)
 
     if manual_prices:
         m_rows = []
@@ -976,7 +1124,7 @@ def _render_manual_prices_view(
         st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
     else:
         st.info(
-            "No custom manual prices set yet. Assets without Yahoo Finance quotes automatically value at Average Cost until you enter a NAV below."
+            "No custom manual price overrides set. TEFAS funds use Auto TEFAS NAV automatically, and other unquoted assets fall back to Average Cost unless you enter a price below."
         )
 
     c_m1, c_m2 = st.columns([1.3, 1.0])
@@ -1116,7 +1264,7 @@ def render_simulator_tab(
     """Render Tab 7: Trade Manager, Live Cost Simulator, Historical CRUD & Manual/TEFAS Pricing."""
     st.markdown("#### Trade Manager, Ledger Editor & Cost Simulator")
     st.caption(
-        "Simulate & commit BUY / SELL / DRIP / DIVIDEND trades in USD or TRY, edit/delete historical entries safely, or maintain manual/TEFAS NAV prices."
+        "Simulate & commit BUY / SELL / DRIP / DIVIDEND / SPLIT entries in USD or TRY, edit/delete history safely, or manage TEFAS/manual pricing."
     )
 
     meta_map = asset_metadata or {}
