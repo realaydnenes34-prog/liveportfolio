@@ -12,7 +12,7 @@ import shutil
 import tempfile
 
 from config.settings import ASSET_METADATA, DEFAULT_WATCHLIST
-from core.accounting import sort_raw_transactions
+from core.accounting import sell_qty_tolerance, sort_raw_transactions
 
 logger = logging.getLogger(__name__)
 
@@ -119,18 +119,29 @@ def _normalize_asset_overrides(raw_ov) -> dict[str, dict]:
             ccy = default_ccy
         default_cls = "BIST Equity" if tkr.endswith(".IS") else ("Commodity" if tkr == "GC=F" else "US Equity")
         a_cls = str(v.get("asset_class") or default_cls).strip()
-        cleaned[tkr] = {
+        entry = {
             "name": name,
             "short": short,
             "asset_class": a_cls,
             "native_currency": ccy,
             "is_manual": bool(v.get("is_manual", a_cls == "TEFAS Fund")),
         }
+        if v.get("_auto_from_manual_price"):
+            entry["_auto_from_manual_price"] = True
+        if "_prev_is_manual" in v:
+            entry["_prev_is_manual"] = bool(v["_prev_is_manual"])
+        cleaned[tkr] = entry
     return cleaned
 
 
-def normalize_store_data(raw: dict | None) -> dict:
+def normalize_store_data(raw: dict | None, *, strict: bool = False) -> dict:
     """Normalize a loaded/imported store dict into Schema v2 (compatible with v1)."""
+    if strict:
+        validated, errs = validate_store_data(raw)
+        if errs or validated is None:
+            raise ValueError("; ".join(errs) or "Invalid store data.")
+        return validated
+
     base = _default_store()
     if not isinstance(raw, dict):
         return base
@@ -389,9 +400,11 @@ def validate_transaction_entry(
         if qty <= 0:
             errs.append("SELL requires Quantity > 0.")
         if available_qty is not None and math.isfinite(qty):
-            if qty > float(available_qty) + 1e-6:
+            avail_f = float(available_qty)
+            tol = sell_qty_tolerance(avail_f)
+            if avail_f <= 1e-9 or qty > avail_f + tol:
                 errs.append(
-                    f"SELL quantity ({qty:.6f}) exceeds available holdings ({float(available_qty):.6f})."
+                    f"SELL quantity ({qty:.6f}) exceeds available holdings ({avail_f:.6f})."
                 )
         try:
             gp_val = float(tx.get("Gross_Proceeds", -1.0))
@@ -494,12 +507,13 @@ def validate_ticker_ledger_sequence(ticker: str, raw_txs: list[dict]) -> list[st
             else:
                 running_qty *= float(tx.get("Ratio", 1.0))
         elif action == "SELL":
-            if qty > running_qty + 1e-6:
+            tol = sell_qty_tolerance(running_qty)
+            if running_qty <= 1e-9 or qty > running_qty + tol:
                 errs.append(
                     f"SELL {qty:.6f} on {tx['Date']} exceeds available holdings ({running_qty:.6f})."
                 )
             running_qty -= qty
-            if running_qty < 1e-6:
+            if running_qty <= 1e-9 or abs(running_qty) <= tol:
                 running_qty = 0.0
 
     return errs
@@ -683,23 +697,166 @@ def delete_cash_entry(
     return candidate, []
 
 
-def _parse_date_flexible(raw_val: str, slash_dayfirst: bool = False) -> str | None:
+def validate_store_data(raw: dict | None) -> tuple[dict | None, list[str]]:
+    """Validate portfolio backup JSON structure, transaction ledgers, and cash ledger entries."""
+    if not isinstance(raw, dict):
+        return None, ["Backup JSON must be a top-level object."]
+
+    struct_errs: list[str] = []
+    raw_txs = raw.get("transactions")
+    if "transactions" in raw:
+        if not isinstance(raw_txs, dict):
+            struct_errs.append("'transactions' must be an object keyed by ticker.")
+        else:
+            for tkr, t_list in raw_txs.items():
+                if not isinstance(t_list, list):
+                    struct_errs.append(f"'{tkr}' transactions must be a list.")
+                elif any(not isinstance(item, dict) for item in t_list):
+                    struct_errs.append(f"'{tkr}' contains non-object transaction entries.")
+
+    if "cash_ledger" in raw:
+        raw_cash = raw.get("cash_ledger")
+        if not isinstance(raw_cash, list):
+            struct_errs.append("'cash_ledger' must be a list.")
+        elif any(not isinstance(item, dict) for item in raw_cash):
+            struct_errs.append("'cash_ledger' contains non-object entries.")
+
+    for dict_key in ("target_allocation", "manual_prices", "asset_overrides"):
+        if dict_key in raw and not isinstance(raw.get(dict_key), dict):
+            struct_errs.append(f"'{dict_key}' must be an object.")
+
+    if struct_errs:
+        return None, struct_errs
+
+    restored = normalize_store_data(raw)
+    errs: list[str] = []
+    for tkr, txs in restored.get("transactions", {}).items():
+        for t_err in validate_ticker_ledger_sequence(tkr, txs):
+            errs.append(f"{tkr}: {t_err}")
+    for idx, entry in enumerate(restored.get("cash_ledger", []), start=1):
+        for c_err in validate_cash_entry(entry):
+            errs.append(f"Cash #{idx}: {c_err}")
+
+    if errs:
+        return None, errs
+    return restored, []
+
+
+def set_manual_price_override(
+    store_data: dict,
+    ticker: str,
+    price: float,
+    price_currency: str = "TRY",
+    mark_manual: bool = False,
+    updated_at: str = "",
+) -> dict:
+    """Save manual price in its own currency without overwriting asset_overrides native_currency."""
+    tkr = str(ticker or "").strip().upper()
+    if not tkr:
+        return store_data
+    ccy = str(price_currency or "TRY").strip().upper()
+    if ccy not in VALID_CURRENCIES:
+        ccy = "TRY" if tkr.endswith(".IS") else "USD"
+
+    manual_prices = store_data.setdefault("manual_prices", {})
+    manual_prices[tkr] = {
+        "price": round(float(price), 6),
+        "currency": ccy,
+        "updated_at": str(updated_at or "").strip(),
+    }
+
+    overrides = store_data.setdefault("asset_overrides", {})
+    existing_ov = overrides.get(tkr)
+    if mark_manual:
+        if isinstance(existing_ov, dict):
+            ov_upd = copy.deepcopy(existing_ov)
+            if "_prev_is_manual" not in ov_upd and not ov_upd.get("_auto_from_manual_price"):
+                ov_upd["_prev_is_manual"] = bool(ov_upd.get("is_manual", False))
+            ov_upd["is_manual"] = True
+            overrides[tkr] = ov_upd
+        else:
+            base_meta = resolve_ticker_meta(tkr)
+            overrides[tkr] = {
+                "name": base_meta["name"],
+                "short": base_meta["short"],
+                "asset_class": base_meta["asset_class"],
+                "native_currency": base_meta["native_currency"],
+                "is_manual": True,
+                "_auto_from_manual_price": True,
+            }
+    elif isinstance(existing_ov, dict):
+        if existing_ov.get("_auto_from_manual_price"):
+            overrides.pop(tkr, None)
+        elif "_prev_is_manual" in existing_ov:
+            ov_upd = copy.deepcopy(existing_ov)
+            ov_upd["is_manual"] = bool(ov_upd.pop("_prev_is_manual"))
+            overrides[tkr] = ov_upd
+        else:
+            ov_upd = copy.deepcopy(existing_ov)
+            ov_upd["is_manual"] = False
+            overrides[tkr] = ov_upd
+    return store_data
+
+
+def remove_manual_price_override(store_data: dict, ticker: str) -> dict:
+    """Remove a manual price entry and clean/restore any manual-only asset override."""
+    tkr = str(ticker or "").strip().upper()
+    if not tkr:
+        return store_data
+    manual_prices = store_data.get("manual_prices")
+    if isinstance(manual_prices, dict):
+        manual_prices.pop(tkr, None)
+    overrides = store_data.get("asset_overrides")
+    if isinstance(overrides, dict) and isinstance(overrides.get(tkr), dict):
+        ov = copy.deepcopy(overrides[tkr])
+        if ov.get("_auto_from_manual_price"):
+            overrides.pop(tkr, None)
+        elif "_prev_is_manual" in ov:
+            ov["is_manual"] = bool(ov.pop("_prev_is_manual"))
+            overrides[tkr] = ov
+        elif (
+            tkr in ASSET_METADATA
+            and not ASSET_METADATA[tkr].get("is_manual", False)
+            and ov.get("asset_class") != "TEFAS Fund"
+        ):
+            overrides.pop(tkr, None)
+        elif ov.get("asset_class") != "TEFAS Fund":
+            ov["is_manual"] = False
+            overrides[tkr] = ov
+    return store_data
+
+
+def _parse_date_flexible(
+    raw_val: str, slash_dayfirst: bool | None = None
+) -> str | None:
     s = str(raw_val or "").strip()
     if not s:
         return None
-    if len(s) > 10 and s[10] in ("T", " ") and re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", s):
+    m_iso_ts = re.match(
+        r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$",
+        s,
+    )
+    if m_iso_ts:
+        hh = int(m_iso_ts.group(2))
+        mm = int(m_iso_ts.group(3))
+        ss = int(m_iso_ts.group(4) or 0)
+        if hh > 23 or mm > 59 or ss > 59:
+            return None
         try:
-            return datetime.strptime(s[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+            return datetime.strptime(m_iso_ts.group(1), "%Y-%m-%d").strftime("%Y-%m-%d")
         except ValueError:
             return None
-    formats = (
-        ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d")
-        if slash_dayfirst
-        else ("%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d")
-    )
+
+    s_date = re.sub(r"\s+\d{2}:\d{2}(?::\d{2})?$", "", s)
+    if slash_dayfirst is True:
+        formats = ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%Y/%m/%d")
+    elif slash_dayfirst is False:
+        formats = ("%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%Y/%m/%d")
+    else:
+        formats = ("%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d")
     for fmt in formats:
         try:
-            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+            return datetime.strptime(s_date, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
     return None
@@ -941,25 +1098,40 @@ def parse_csv_transactions(
 
     raw_rows = list(reader)
     slash_dayfirst = False
+    saw_first_gt_12 = False
     saw_second_gt_12 = False
     for raw_row in raw_rows:
         for orig_k, canon_k in col_pairs:
             if canon_k != "date":
                 continue
             d_val = str(raw_row.get(orig_k) or "").strip()
-            m_slash = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", d_val)
+            m_slash = re.match(
+                r"^(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+\d{2}:\d{2}(?::\d{2})?)?$",
+                d_val,
+            )
             if m_slash:
                 p1, p2 = int(m_slash.group(1)), int(m_slash.group(2))
                 if p1 > 12:
-                    slash_dayfirst = True
+                    saw_first_gt_12 = True
                 if p2 > 12:
                     saw_second_gt_12 = True
-    if not slash_dayfirst and not saw_second_gt_12:
-        if norm_headers & {"tarih", "islem_tarihi", "islem", "islem_tipi", "tutar", "tl_tutar"}:
-            slash_dayfirst = True
 
     parsed: dict[str, list[dict]] = {}
     warnings: list[str] = []
+
+    if saw_first_gt_12 and saw_second_gt_12:
+        slash_dayfirst = True
+        warnings.append(
+            "Mixed DD/MM/YYYY and MM/DD/YYYY slash dates detected in Date column; enforcing DD/MM/YYYY."
+        )
+    elif saw_first_gt_12:
+        slash_dayfirst = True
+    elif saw_second_gt_12:
+        slash_dayfirst = False
+    elif delimiter == ";" or (
+        norm_headers & {"tarih", "islem_tarihi", "islem", "islem_tipi", "tutar", "tl_tutar"}
+    ):
+        slash_dayfirst = True
 
     def _parse_opt_num(raw_s: str, label: str) -> tuple[float | None, str | None]:
         txt = str(raw_s or "").strip()

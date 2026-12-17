@@ -2,6 +2,7 @@ import copy
 from datetime import date, datetime
 import json
 import math
+import re
 import threading
 import time
 import urllib.error
@@ -174,6 +175,39 @@ def _post_tefas_json(
     return []
 
 
+def _parse_tefas_date(raw_dt) -> pd.Timestamp | None:
+    """Parse TEFAS API dates (/Date(ms)/, numeric epochs, DD.MM.YYYY, DD/MM/YYYY, ISO) in Europe/Istanbul."""
+    if raw_dt is None or isinstance(raw_dt, bool):
+        return None
+    ts = None
+    if isinstance(raw_dt, (int, float)):
+        if not math.isfinite(float(raw_dt)):
+            return None
+        unit = "ms" if abs(float(raw_dt)) >= 1e11 else "s"
+        ts = pd.to_datetime(float(raw_dt), unit=unit, utc=True, errors="coerce")
+    else:
+        s = str(raw_dt).strip()
+        if not s:
+            return None
+        m_ms = re.match(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$", s)
+        if m_ms:
+            ts = pd.to_datetime(int(m_ms.group(1)), unit="ms", utc=True, errors="coerce")
+        elif re.match(r"^-?\d+$", s):
+            num_v = int(s)
+            unit = "ms" if abs(num_v) >= 1e11 else "s"
+            ts = pd.to_datetime(num_v, unit=unit, utc=True, errors="coerce")
+        elif re.match(r"^\d{4}-\d{2}-\d{2}", s):
+            ts = pd.to_datetime(s, errors="coerce")
+        else:
+            ts = pd.to_datetime(s, dayfirst=True, errors="coerce")
+    if ts is None or pd.isna(ts):
+        return None
+    ts = pd.Timestamp(ts)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Europe/Istanbul").tz_localize(None)
+    return ts.normalize()
+
+
 @st.cache_data(ttl=1800, max_entries=128, show_spinner=False)
 def fetch_tefas_history(
     fund_code: str, period_months: str = "12", cache_nonce: int = 0
@@ -200,10 +234,9 @@ def fetch_tefas_history(
         px = _parse_tefas_num(raw_px)
         if not raw_dt or px is None or px <= 0:
             continue
-        ts = pd.to_datetime(raw_dt, errors="coerce")
-        if pd.isna(ts):
+        norm_ts = _parse_tefas_date(raw_dt)
+        if norm_ts is None:
             continue
-        norm_ts = pd.Timestamp(ts).tz_localize(None).normalize()
         points[norm_ts] = float(px)
 
     if points:

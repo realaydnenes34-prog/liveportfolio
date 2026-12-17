@@ -195,3 +195,21 @@ def is_market_active_for_ticker(
         return True
     return statuses.get("US", {}).get("state") in ("open", "extended")
 
+
+def get_exchange_today(ticker: str, now_utc: datetime | None = None) -> date:
+    """Return the current calendar date on the exchange/venue where ticker trades."""
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+
+    tkr = str(ticker or "").strip().upper()
+    if tkr.endswith(".IS"):
+        return now_utc.astimezone(_get_tz("Europe/Istanbul", 3)).date()
+    if "=X" in tkr or tkr.endswith("-USD"):
+        return now_utc.date()
+    return now_utc.astimezone(_get_tz("America/New_York", -5)).date()
+
+

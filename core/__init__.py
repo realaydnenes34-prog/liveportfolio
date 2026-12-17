@@ -4,6 +4,7 @@ from core.accounting import (
     compute_available_qty,
     run_accounting_engine,
     run_try_accounting_engine,
+    sell_qty_tolerance,
     sort_raw_transactions,
     tx_sort_key,
 )
@@ -34,11 +35,14 @@ from core.indicators import (
     compute_rsi,
     compute_sma,
 )
-from core.market_hours import get_market_statuses
+from core.market_hours import get_exchange_today, get_market_statuses
 from core.rebalance import (
+    build_cash_entry_for_trade,
     compute_cash_balances,
     compute_exposure_breakdown,
     compute_rebalance_plan,
+    remove_linked_cash_for_trade,
+    sync_linked_cash_on_trade_update,
 )
 from core.reports import generate_excel_report, generate_pdf_statement
 
@@ -47,6 +51,7 @@ __all__ = [
     "TX_ACTION_PRIORITY",
     "apply_table_styles",
     "badge_class",
+    "build_cash_entry_for_trade",
     "build_ta_trade_markers",
     "classify_rsi_signal",
     "classify_watchlist_alert",
@@ -69,12 +74,16 @@ __all__ = [
     "fmt_qty",
     "generate_excel_report",
     "generate_pdf_statement",
+    "get_exchange_today",
     "get_market_statuses",
+    "remove_linked_cash_for_trade",
     "run_accounting_engine",
     "run_try_accounting_engine",
+    "sell_qty_tolerance",
     "sort_raw_transactions",
     "style_pnl_cells",
     "style_status_cells",
     "style_tx_type",
+    "sync_linked_cash_on_trade_update",
     "tx_sort_key",
 ]

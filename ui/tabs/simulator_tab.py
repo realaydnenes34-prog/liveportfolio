@@ -1,5 +1,6 @@
 from datetime import date, datetime
 import json
+import uuid
 import pandas as pd
 import streamlit as st
 
@@ -11,11 +12,17 @@ from config.settings import (
 )
 from core.accounting import compute_available_qty, run_accounting_engine
 from core.formatters import PRIVACY_MASK, fmt_currency
-from core.rebalance import build_cash_entry_for_trade
+from core.rebalance import (
+    build_cash_entry_for_trade,
+    remove_linked_cash_for_trade,
+    sync_linked_cash_on_trade_update,
+)
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
     delete_transaction_entry,
+    remove_manual_price_override,
     resolve_ticker_meta,
+    set_manual_price_override,
     update_transaction_entry,
     validate_cash_entry,
     validate_ticker_ledger_sequence,
@@ -37,6 +44,26 @@ def _parse_date_safe(date_str: str) -> date:
 
 def _bump_store_rev(cur_rev: int) -> None:
     st.session_state["store_rev"] = int(st.session_state.get("store_rev", cur_rev)) + 1
+
+
+def _convert_input_to_usd(amount_inp: float, fx_used: float, is_try_input: bool) -> float:
+    """Convert TRY or USD form input to USD using 4-6 decimal places to prevent rounding drift."""
+    amt = float(amount_inp or 0.0)
+    if is_try_input:
+        fx = float(fx_used or DEFAULT_USD_TRY_FALLBACK)
+        return round(amt / fx, 6) if fx > 0 else round(amt, 4)
+    return round(amt, 4)
+
+
+def _resolve_edit_numeric_default(cur_tx: dict, key: str, default: float = 0.0) -> float:
+    """Preserve explicit zero defaults when editing transactions."""
+    raw = (cur_tx or {}).get(key)
+    if raw is None:
+        return float(default)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return float(default)
 
 
 def _render_add_trade_view(
@@ -305,6 +332,7 @@ def _render_add_trade_view(
                 min_value=0.01,
                 value=default_gross_disp,
                 step=10.0,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_buy_gross_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
             sim_fee_inp = c3.number_input(
@@ -314,26 +342,19 @@ def _render_add_trade_view(
                     default_fee_usd * (fx_used if is_try_input else 1.0), 2
                 ),
                 step=0.50,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_buy_fee_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
             cash_gross_inp = float(sim_gross_inp)
             cash_fee_inp = float(sim_fee_inp)
-            sim_gross_usd = (
-                round(float(sim_gross_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_gross_inp), 2)
-            )
-            sim_fee_usd = (
-                round(float(sim_fee_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_fee_inp), 2)
-            )
+            sim_gross_usd = _convert_input_to_usd(sim_gross_inp, fx_used, is_try_input)
+            sim_fee_usd = _convert_input_to_usd(sim_fee_inp, fx_used, is_try_input)
 
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "BUY",
                 "Quantity": round(float(sim_qty), 8),
-                "Gross_Amount": max(sim_gross_usd, 0.01),
+                "Gross_Amount": max(sim_gross_usd, 0.0001),
                 "Fee": max(sim_fee_usd, 0.0),
                 "Note": sim_note.strip() or "Buy Order",
             }
@@ -371,7 +392,8 @@ def _render_add_trade_view(
                 )
 
         elif "SELL" in sim_action:
-            if cur_qty > 0:
+            avail_as_of = compute_available_qty(existing_raw, as_of_date=str(sim_date))
+            if cur_qty > 0 and avail_as_of > 1e-9:
                 if privacy_mode:
                     st.caption(
                         "Privacy Mode active: position size & proceeds defaults are masked."
@@ -390,7 +412,7 @@ def _render_add_trade_view(
                         value=25,
                         key=f"tm_sell_pct_{key_ns}",
                     )
-                    sim_qty = round(cur_qty * (sell_pct / 100.0), 8)
+                    sim_qty = round(avail_as_of * (sell_pct / 100.0), 8)
                     if privacy_mode:
                         mask_preview_qty = True
                 else:
@@ -406,15 +428,15 @@ def _render_add_trade_view(
                         sim_qty = st.number_input(
                             "Shares to Sell",
                             min_value=0.000001,
-                            max_value=float(cur_qty),
-                            value=float(cur_qty),
+                            max_value=float(avail_as_of),
+                            value=float(avail_as_of),
                             format="%.6f",
                             key=f"tm_sell_qty_{key_ns}",
                         )
-                    sell_pct = (sim_qty / cur_qty) * 100.0
+                    sell_pct = (sim_qty / avail_as_of) * 100.0
             else:
                 st.warning(
-                    f"No open position (0 shares) currently held for {active_ticker}. Select a historical date when shares were held, or record a BUY first."
+                    f"No open position (0 shares held as of {sim_date}) for {active_ticker}. Select a date with holdings, or record a BUY first."
                 )
                 sim_qty = st.number_input(
                     "Shares Sold",
@@ -439,9 +461,10 @@ def _render_add_trade_view(
             )
             sim_gross_inp = c1.number_input(
                 f"Gross Proceeds ({ccy_lbl})",
-                min_value=0.01,
-                value=max(default_sell_disp, 0.01),
+                min_value=0.0,
+                value=max(default_sell_disp, 0.0),
                 step=10.0,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_sell_gross_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
             sim_fee_inp = c2.number_input(
@@ -449,26 +472,19 @@ def _render_add_trade_view(
                 min_value=0.0,
                 value=round(default_fee_usd * (fx_used if is_try_input else 1.0), 2),
                 step=0.50,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_sell_fee_{key_ns}_{active_ticker}_{entry_ccy_choice}",
             )
             cash_gross_inp = float(sim_gross_inp)
             cash_fee_inp = float(sim_fee_inp)
-            sim_gross_proc = (
-                round(float(sim_gross_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_gross_inp), 2)
-            )
-            sim_fee = (
-                round(float(sim_fee_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_fee_inp), 2)
-            )
+            sim_gross_proc = _convert_input_to_usd(sim_gross_inp, fx_used, is_try_input)
+            sim_fee = _convert_input_to_usd(sim_fee_inp, fx_used, is_try_input)
 
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "SELL",
                 "Quantity": round(float(sim_qty), 8),
-                "Gross_Proceeds": max(sim_gross_proc, 0.01),
+                "Gross_Proceeds": max(sim_gross_proc, 0.0),
                 "Fee": max(sim_fee, 0.0),
                 "Note": sim_note.strip() or "Sell Order",
             }
@@ -495,24 +511,31 @@ def _render_add_trade_view(
             )
             eff_sell_pct = float(sim_row.get("Sell_Ratio_Pct", sell_pct))
 
-            if privacy_mode:
+            if sim_row.get("Oversell_Warning"):
+                st.error(
+                    sim_row.get(
+                        "Validation_Error",
+                        f"SELL quantity exceeds available holdings for {active_ticker}.",
+                    )
+                )
+            elif privacy_mode:
                 st.info(
                     f"**Sell Simulation Summary ({active_ticker} • AUTO-{cost_method} • {eff_sell_pct:.1f}% Sell):**\n"
                     f"- **Net Proceeds:** `{PRIVACY_MASK}`\n"
-                    f"- **Cost Basis Removed / Realized P/L:** `{PRIVACY_MASK}`\n"
+                    f"- **Removed Cost / Realized P/L:** `{PRIVACY_MASK}`\n"
                     f"- **Remaining Position:** `{PRIVACY_MASK}`"
                 )
             else:
                 st.info(
                     f"**Sell Simulation Summary ({active_ticker} • AUTO-{cost_method} • {eff_sell_pct:.1f}% Sell):**\n"
                     f"- **Shares Sold:** `{sim_qty:.6f}` | **Net Proceeds:** `${net_proc:,.2f}`\n"
-                    f"- **Cost Basis Removed ({cost_method}):** `-${cost_removed:,.2f}`\n"
+                    f"- **Removed Cost ({cost_method}):** `-${cost_removed:,.2f}`\n"
                     f"- **Realized Net P/L:** **`{fmt_currency(realized_pnl, '$')}`**\n"
                     f"- **Remaining:** `{rem_qty:.4f} shares` (`${rem_cost:,.2f}` active cost)"
                 )
 
         elif "DRIP" in sim_action:
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns(3)
             sim_qty = c1.number_input(
                 "Reinvested Shares Added",
                 min_value=0.000001,
@@ -523,27 +546,46 @@ def _render_add_trade_view(
             ccy_lbl = "₺" if is_try_input else "$"
             sim_div_inp = c2.number_input(
                 f"Dividend Reinvested ({ccy_lbl})",
-                min_value=0.01,
+                min_value=0.0,
                 value=round(2.50 * (fx_used if is_try_input else 1.0), 2),
                 step=0.50,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_drip_div_{key_ns}_{entry_ccy_choice}",
             )
-            sim_div_usd = (
-                round(float(sim_div_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_div_inp), 2)
+            sim_fee_inp = c3.number_input(
+                f"Commission / Tax ({ccy_lbl})",
+                min_value=0.0,
+                value=0.0,
+                step=0.10,
+                format="%.4f" if not is_try_input else "%.2f",
+                key=f"tm_drip_fee_{key_ns}_{entry_ccy_choice}",
             )
+            sim_div_usd = _convert_input_to_usd(sim_div_inp, fx_used, is_try_input)
+            sim_fee_usd = _convert_input_to_usd(sim_fee_inp, fx_used, is_try_input)
 
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "DRIP",
                 "Quantity": round(float(sim_qty), 8),
-                "Dividend": max(sim_div_usd, 0.01),
-                "Fee": 0.0,
-                "Note": sim_note.strip() or "Dividend Reinvestment (DRIP - $0 Comm.)",
+                "Dividend": max(sim_div_usd, 0.0),
+                "Fee": max(sim_fee_usd, 0.0),
+                "Note": sim_note.strip()
+                or (
+                    "Dividend Reinvestment (DRIP)"
+                    if sim_fee_usd > 0
+                    else "Dividend Reinvestment (DRIP - $0 Comm.)"
+                ),
             }
             if is_try_input:
                 tx_payload["TRY_Amount"] = round(float(sim_div_inp), 2)
+                if sim_fee_inp > 0:
+                    tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
+            if sim_fee_usd > 0:
+                tx_payload["Fee_Type"] = (
+                    "US Brokerage Commission"
+                    if active_ticker in US_STOCK_TICKERS
+                    else "Commission / Tax"
+                )
 
             sim_rows = run_accounting_engine(
                 {active_ticker: existing_raw + [dict(tx_payload, __sim__=True)]},
@@ -554,18 +596,19 @@ def _render_add_trade_view(
             )
             new_qty = float(sim_row["Running_Qty"])
             new_avg = float(sim_row["Running_Avg_Cost"])
+            fee_lbl = f"${sim_fee_usd:,.2f} Fee" if sim_fee_usd > 0 else "$0 Fee"
 
             if privacy_mode:
                 st.info(
-                    f"**DRIP Simulation Summary ({active_ticker} - $0 Comm.):**\n"
+                    f"**DRIP Simulation Summary ({active_ticker} • {fee_lbl}):**\n"
                     f"- **Shares Added:** `+{sim_qty:.6f}`\n"
                     f"- **Total Shares / New Avg. Cost:** `{PRIVACY_MASK}`"
                 )
             else:
                 st.info(
-                    f"**DRIP Simulation Summary ({active_ticker} - $0 Comm.):**\n"
+                    f"**DRIP Simulation Summary ({active_ticker} • {fee_lbl}):**\n"
                     f"- **Total Shares:** `{cur_qty:.4f}` -> `{new_qty:.6f}`\n"
-                    f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Diluted Avg. Cost:** **`${new_avg:,.2f}`**"
+                    f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Post-DRIP Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
 
         elif is_split_action:
@@ -606,13 +649,13 @@ def _render_add_trade_view(
                 st.info(
                     f"**Split Simulation Summary ({active_ticker} • {split_ratio:g}x):**\n"
                     f"- **Previous / Post-Split Qty:** `{PRIVACY_MASK}`\n"
-                    f"- **Adjusted Avg. Cost:** `{PRIVACY_MASK}` (Cost Basis unchanged)"
+                    f"- **Adjusted Avg. Cost:** `{PRIVACY_MASK}` (Total cost unchanged)"
                 )
             else:
                 st.info(
                     f"**Split Simulation Summary ({active_ticker} • {split_ratio:g}x):**\n"
                     f"- **Shares:** `{cur_qty:.4f}` -> **`{new_qty:.4f}`**\n"
-                    f"- **Adjusted Avg. Cost:** `${cur_avg_usd:,.2f}` -> **`${new_avg:,.2f}`** (Cost Basis unchanged)"
+                    f"- **Adjusted Avg. Cost:** `${cur_avg_usd:,.2f}` -> **`${new_avg:,.2f}`** (Total cost unchanged)"
                 )
 
         else:
@@ -620,9 +663,10 @@ def _render_add_trade_view(
             ccy_lbl = "₺" if is_try_input else "$"
             sim_div_inp = c1.number_input(
                 f"Gross Dividend / Yield ({ccy_lbl})",
-                min_value=0.01,
+                min_value=0.0,
                 value=round(1.00 * (fx_used if is_try_input else 1.0), 2),
                 step=0.25,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_div_amt_{key_ns}_{entry_ccy_choice}",
             )
             sim_fee_inp = c2.number_input(
@@ -630,25 +674,18 @@ def _render_add_trade_view(
                 min_value=0.0,
                 value=0.0,
                 step=0.10,
+                format="%.4f" if not is_try_input else "%.2f",
                 key=f"tm_div_fee_{key_ns}_{entry_ccy_choice}",
             )
             cash_gross_inp = float(sim_div_inp)
             cash_fee_inp = float(sim_fee_inp)
-            sim_div_usd = (
-                round(float(sim_div_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_div_inp), 2)
-            )
-            sim_fee_usd = (
-                round(float(sim_fee_inp) / fx_used, 2)
-                if is_try_input
-                else round(float(sim_fee_inp), 2)
-            )
+            sim_div_usd = _convert_input_to_usd(sim_div_inp, fx_used, is_try_input)
+            sim_fee_usd = _convert_input_to_usd(sim_fee_inp, fx_used, is_try_input)
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "DIVIDEND",
                 "Quantity": 0.0,
-                "Dividend": max(sim_div_usd, 0.01),
+                "Dividend": max(sim_div_usd, 0.0),
                 "Fee": max(sim_fee_usd, 0.0),
                 "Note": sim_note.strip() or "Cash Dividend / Yield",
             }
@@ -708,13 +745,16 @@ def _render_add_trade_view(
                 if errs:
                     st.error("Validation error: " + "; ".join(errs))
                 else:
+                    commit_tx = dict(tx_payload)
+                    new_tx_id = f"tx_{uuid.uuid4().hex[:12]}"
+                    commit_tx["tx_id"] = new_tx_id
                     store_data.setdefault("transactions", {}).setdefault(
                         active_ticker, []
-                    ).append(tx_payload)
+                    ).append(commit_tx)
                     if cand_cash_entry is not None:
-                        store_data.setdefault("cash_ledger", []).append(
-                            cand_cash_entry
-                        )
+                        commit_cash = dict(cand_cash_entry)
+                        commit_cash["linked_tx_id"] = new_tx_id
+                        store_data.setdefault("cash_ledger", []).append(commit_cash)
                     if selected_sim_ticker == "+ ADD NEW ASSET":
                         overrides = store_data.setdefault("asset_overrides", {})
                         overrides[active_ticker] = {
@@ -733,13 +773,13 @@ def _render_add_trade_view(
                     ok, msg = persist_workspace_store(
                         store_data,
                         workspace_mode,
-                        commit_message=f"Add {tx_payload['Action']} {active_ticker} ({tx_payload['Date']})",
+                        commit_message=f"Add {commit_tx['Action']} {active_ticker} ({commit_tx['Date']})",
                     )
                     _bump_store_rev(store_rev)
                     if ok:
-                        st.toast(f"Added {tx_payload['Action']} for {active_ticker} ({msg}).")
+                        st.toast(f"Added {commit_tx['Action']} for {active_ticker} ({msg}).")
                     else:
-                        st.toast(f"Added {tx_payload['Action']} locally; sync failed ({msg}).")
+                        st.toast(f"Added {commit_tx['Action']} locally; sync failed ({msg}).")
                     st.rerun()
 
     with sim_col2:
@@ -882,9 +922,9 @@ def _render_edit_delete_trade_view(
         ed_fee = r2.number_input(
             "Fee / Tax ($)",
             min_value=0.0,
-            value=max(0.0, float(cur_tx.get("Fee", 0.0) or 0.0)),
+            value=_resolve_edit_numeric_default(cur_tx, "Fee", 0.0),
             step=0.1,
-            format="%.2f",
+            format="%.4f",
             key=f"tm_ed_fee_{form_ns}",
         )
         raw_try_val = cur_tx.get("TRY_Amount")
@@ -930,28 +970,28 @@ def _render_edit_delete_trade_view(
                 def_gross = 10.0
             ed_gross = r5.number_input(
                 "Gross Amount ($)",
-                min_value=0.01,
-                value=max(0.01, def_gross),
+                min_value=0.0001,
+                value=max(0.0001, def_gross),
                 step=10.0,
-                format="%.2f",
+                format="%.4f",
                 key=f"tm_ed_gross_{form_ns}",
             )
             ed_div = 0.0
         elif ed_action == "SELL":
-            def_proc = float(
-                cur_tx.get("Gross_Proceeds", 0.0)
-                or (
-                    float(cur_tx.get("Net_Proceeds", 0.0) or 0.0)
-                    + float(cur_tx.get("Fee", 0.0) or 0.0)
+            if cur_tx.get("Gross_Proceeds") is not None:
+                def_proc = float(cur_tx["Gross_Proceeds"])
+            elif cur_tx.get("Net_Proceeds") is not None:
+                def_proc = float(cur_tx["Net_Proceeds"]) + float(
+                    cur_tx.get("Fee", 0.0) or 0.0
                 )
-                or 10.0
-            )
+            else:
+                def_proc = 0.0
             ed_gross = r5.number_input(
                 "Gross Proceeds ($)",
-                min_value=0.01,
-                value=max(0.01, def_proc),
+                min_value=0.0,
+                value=max(0.0, def_proc),
                 step=10.0,
-                format="%.2f",
+                format="%.4f",
                 key=f"tm_ed_proc_{form_ns}",
             )
             ed_div = 0.0
@@ -970,10 +1010,10 @@ def _render_edit_delete_trade_view(
             ed_gross = 0.0
             ed_div = r5.number_input(
                 "Dividend ($)",
-                min_value=0.01,
-                value=max(0.01, float(cur_tx.get("Dividend", 1.0) or 1.0)),
+                min_value=0.0,
+                value=_resolve_edit_numeric_default(cur_tx, "Dividend", 0.0),
                 step=0.5,
-                format="%.2f",
+                format="%.4f",
                 key=f"tm_ed_div_{form_ns}",
             )
 
@@ -1003,18 +1043,18 @@ def _render_edit_delete_trade_view(
                 "Date": ed_date.strftime("%Y-%m-%d"),
                 "Action": ed_action,
                 "Quantity": 0.0 if ed_action == "SPLIT" else round(float(ed_qty), 8),
-                "Fee": 0.0 if ed_action == "SPLIT" else round(float(ed_fee), 2),
+                "Fee": 0.0 if ed_action == "SPLIT" else round(float(ed_fee), 4),
                 "Note": ed_note or f"{ed_action.title()} Order",
             }
             if ed_action == "BUY":
-                updated_tx["Gross_Amount"] = round(float(ed_gross), 2)
+                updated_tx["Gross_Amount"] = round(float(ed_gross), 4)
             elif ed_action == "SELL":
-                updated_tx["Gross_Proceeds"] = round(float(ed_gross), 2)
+                updated_tx["Gross_Proceeds"] = round(float(ed_gross), 4)
             elif ed_action == "SPLIT":
                 updated_tx["Ratio"] = round(float(ed_ratio), 6)
                 updated_tx["Note"] = ed_note or f"Stock Split / Bedelsiz ({float(ed_ratio):g}x)"
             else:
-                updated_tx["Dividend"] = round(float(ed_div), 2)
+                updated_tx["Dividend"] = round(float(ed_div), 4)
 
             if ed_fee_type and ed_action != "SPLIT":
                 updated_tx["Fee_Type"] = ed_fee_type
@@ -1028,6 +1068,8 @@ def _render_edit_delete_trade_view(
                 updated_tx["Fee_TRY"] = round(float(ed_fee_try), 2)
             if "Seq" in cur_tx and cur_tx["Seq"] is not None:
                 updated_tx["Seq"] = cur_tx["Seq"]
+            if cur_tx.get("tx_id"):
+                updated_tx["tx_id"] = cur_tx["tx_id"]
 
             new_tx_map, errs = update_transaction_entry(
                 tx_map, ed_ticker, sel_idx, updated_tx
@@ -1037,6 +1079,12 @@ def _render_edit_delete_trade_view(
                     st.error(er)
             else:
                 store_data["transactions"] = new_tx_map
+                store_data["cash_ledger"] = sync_linked_cash_on_trade_update(
+                    store_data.get("cash_ledger", []),
+                    ed_ticker,
+                    cur_tx,
+                    updated_tx,
+                )
                 ok, msg = persist_workspace_store(
                     store_data,
                     workspace_mode,
@@ -1061,6 +1109,10 @@ def _render_edit_delete_trade_view(
                 st.error(er)
         else:
             store_data["transactions"] = new_tx_map
+            store_data["cash_ledger"] = remove_linked_cash_for_trade(
+                store_data.get("cash_ledger", []),
+                cur_tx,
+            )
             ok, msg = persist_workspace_store(
                 store_data,
                 workspace_mode,
@@ -1197,15 +1249,14 @@ def _render_manual_prices_view(
                 if not m_ticker:
                     st.error("Enter a valid symbol code.")
                 else:
-                    manual_prices[m_ticker] = {
-                        "price": round(float(new_nav), 6),
-                        "currency": new_ccy,
-                        "updated_at": datetime.now(TZ_TR).strftime("%Y-%m-%d"),
-                    }
-                    ov_base = dict(cur_meta)
-                    ov_base["is_manual"] = bool(mark_manual)
-                    ov_base["native_currency"] = new_ccy
-                    overrides[m_ticker] = ov_base
+                    set_manual_price_override(
+                        store_data,
+                        m_ticker,
+                        float(new_nav),
+                        price_currency=new_ccy,
+                        mark_manual=bool(mark_manual),
+                        updated_at=datetime.now(TZ_TR).strftime("%Y-%m-%d"),
+                    )
                     ok, msg = persist_workspace_store(
                         store_data,
                         workspace_mode,
@@ -1237,7 +1288,7 @@ def _render_manual_prices_view(
                 use_container_width=True,
                 key=f"tm_man_del_btn_{key_ns}",
             ):
-                manual_prices.pop(rem_m, None)
+                remove_manual_price_override(store_data, rem_m)
                 ok, msg = persist_workspace_store(
                     store_data,
                     workspace_mode,

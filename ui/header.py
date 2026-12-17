@@ -240,7 +240,7 @@ def render_kpi_strip(
             f'<div class="kpi-card"><div class="kpi-title">Active Cost Basis</div><div class="kpi-value">{cost_str}</div><div class="kpi-sub neu-badge">Auto Cost Accounting</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Open P/L</div><div class="kpi-value">{unreal_str}</div><div class="kpi-sub {unreal_cls}">{total_unrealized_pct:+.2f}% Active Return</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Realized P/L</div><div class="kpi-value">{real_str}</div><div class="kpi-sub {real_cls}">Net After Tax &amp; Fees</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">Dividends &amp; Yield</div><div class="kpi-value">{div_str}</div><div class="kpi-sub pos-badge">Passive Cash &amp; DRIP ($0 Fee)</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Dividends &amp; Yield</div><div class="kpi-value">{div_str}</div><div class="kpi-sub pos-badge">Passive Cash &amp; DRIP (Net)</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">All-Time Net Profit</div><div class="kpi-value">{alltime_str}</div><div class="kpi-sub {alltime_cls}">Cumulative Net Return</div></div>',
             "</div>",
         ]

@@ -17,6 +17,73 @@ from ui.charts import (
 )
 
 
+def build_fee_records(
+    portfolio_transactions: dict,
+    disp_txs: dict | None,
+    is_try_mode: bool,
+    fx_multiplier: float,
+    fallback_fx: float = DEFAULT_USD_TRY_FALLBACK,
+    asset_names: dict | None = None,
+) -> list[dict]:
+    """Collect fee/tax records including small TRY-only fees (Fee==0, Fee_TRY>0) and default Fee_Type."""
+    names_map = asset_names or ASSET_NAMES
+    eff_fx = (
+        float(fallback_fx)
+        if (fallback_fx and float(fallback_fx) > 0)
+        else DEFAULT_USD_TRY_FALLBACK
+    )
+    disp_map = disp_txs or {}
+    records: list[dict] = []
+
+    for ticker, txs in portfolio_transactions.items():
+        asset_label = names_map.get(ticker, ticker)
+        disp_list = disp_map.get(ticker, [])
+        for idx_tx, tx in enumerate(txs):
+            f_usd = float(tx.get("Fee", 0.0) or 0.0)
+            f_try = tx.get("Fee_TRY", None)
+            f_try_val = float(f_try) if f_try is not None else 0.0
+            d_tx = disp_list[idx_tx] if idx_tx < len(disp_list) else None
+            f_type = (
+                tx.get("Fee_Type")
+                or (d_tx.get("Fee_Type") if d_tx is not None else None)
+                or "Commission / Tax"
+            )
+
+            if is_try_mode:
+                if d_tx is not None:
+                    f_disp = float(d_tx.get("Fee", 0.0) or 0.0)
+                elif f_try_val > 0:
+                    f_disp = f_try_val
+                else:
+                    f_disp = f_usd * fx_multiplier
+            else:
+                f_usd_eff = (
+                    f_usd
+                    if f_usd > 0
+                    else (f_try_val / eff_fx if f_try_val > 0 else 0.0)
+                )
+                f_disp = f_usd_eff * fx_multiplier
+
+            if f_usd > 0 or f_try_val > 0 or f_disp > 0:
+                amt_usd_eff = (
+                    f_usd
+                    if f_usd > 0
+                    else (f_try_val / eff_fx if f_try_val > 0 else 0.0)
+                )
+                records.append(
+                    {
+                        "Date": tx["Date"],
+                        "Asset": asset_label,
+                        "Category": f_type,
+                        "Amount_USD": amt_usd_eff,
+                        "Amount_Display": f_disp,
+                        "Original_TRY": f_try_val,
+                        "Details": tx.get("Note", ""),
+                    }
+                )
+    return records
+
+
 def render_tax_passive_tab(
     portfolio_transactions: dict,
     raw_transactions: dict,
@@ -50,46 +117,31 @@ def render_tax_passive_tab(
         else portfolio_transactions
     )
 
-    fee_records = []
+    fee_records = build_fee_records(
+        portfolio_transactions=portfolio_transactions,
+        disp_txs=disp_txs,
+        is_try_mode=is_try_mode,
+        fx_multiplier=fx_multiplier,
+        fallback_fx=fallback_fx,
+        asset_names=names_map,
+    )
     passive_records = []
 
     for ticker, txs in portfolio_transactions.items():
         asset_label = names_map.get(ticker, ticker)
         disp_list = disp_txs.get(ticker, [])
         for idx_tx, tx in enumerate(txs):
-            f_usd = float(tx.get("Fee", 0.0) or 0.0)
-            f_try = tx.get("Fee_TRY", None)
-            f_type = tx.get("Fee_Type") or "Commission / Tax"
             div_usd = float(tx.get("Dividend", 0.0) or 0.0)
             d_tx = disp_list[idx_tx] if idx_tx < len(disp_list) else None
 
             if is_try_mode:
-                f_disp = (
-                    float(d_tx.get("Fee", 0.0) or 0.0)
-                    if d_tx is not None
-                    else f_usd * fx_multiplier
-                )
                 div_disp = (
                     float(d_tx.get("Dividend", 0.0) or 0.0)
                     if d_tx is not None
                     else div_usd * fx_multiplier
                 )
             else:
-                f_disp = f_usd * fx_multiplier
                 div_disp = div_usd * fx_multiplier
-
-            if f_usd > 0 or (f_try is not None and float(f_try) > 0) or f_disp > 0:
-                fee_records.append(
-                    {
-                        "Date": tx["Date"],
-                        "Asset": asset_label,
-                        "Category": f_type,
-                        "Amount_USD": f_usd,
-                        "Amount_Display": f_disp,
-                        "Original_TRY": float(f_try) if f_try is not None else 0.0,
-                        "Details": tx.get("Note", ""),
-                    }
-                )
 
             if div_usd > 0 or div_disp > 0:
                 passive_records.append(
@@ -351,7 +403,9 @@ def render_tax_passive_tab(
             df_fees_disp["Details"] = PRIVACY_MASK
         else:
             df_fees_disp[amt_col_name] = df_fees_disp["Amount_Display"].map(
-                lambda x: f"{curr_symbol}{x:,.2f}"
+                lambda x: f"{curr_symbol}{x:,.4f}"
+                if 0 < abs(x) < 0.01
+                else f"{curr_symbol}{x:,.2f}"
             )
             df_fees_disp["Original TRY (₺)"] = df_fees_disp["Original_TRY"].apply(
                 lambda x: f"₺{x:,.2f}" if x > 0 else "-"

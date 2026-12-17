@@ -500,6 +500,8 @@ def render_cash_rebalance_tab(
                             "Amount": round(float(ed_amt), 2),
                             "Note": ed_note.strip() or f"{ed_type.title()} ({ed_ccy})",
                         }
+                        if cur_e.get("linked_tx_id"):
+                            updated_e["linked_tx_id"] = cur_e["linked_tx_id"]
                         new_ledger, errs = update_cash_entry(
                             cash_ledger, sel_idx, updated_e
                         )

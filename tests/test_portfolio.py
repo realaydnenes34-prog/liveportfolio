@@ -29,6 +29,7 @@ from core.accounting import (
     compute_available_qty,
     run_accounting_engine,
     run_try_accounting_engine,
+    sell_qty_tolerance,
     sort_raw_transactions,
 )
 from core.analytics import (
@@ -57,6 +58,7 @@ from core.indicators import (
 )
 from core.market_hours import (
     get_bist_market_holidays,
+    get_exchange_today,
     get_market_statuses,
     get_us_market_holidays,
     is_market_active_for_ticker,
@@ -64,9 +66,12 @@ from core.market_hours import (
 from core.rebalance import (
     build_cash_entry_for_trade,
     compute_cash_balances,
+    compute_exposure_breakdown,
     compute_rebalance_plan,
+    remove_linked_cash_for_trade,
+    sync_linked_cash_on_trade_update,
 )
-from core.reports import generate_excel_report, generate_pdf_statement
+from core.reports import _extract_fee_rows, generate_excel_report, generate_pdf_statement
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
     _parse_date_flexible,
@@ -82,12 +87,15 @@ from data.store import (
     merge_transactions,
     normalize_store_data,
     parse_csv_transactions,
+    remove_manual_price_override,
     resolve_ticker_meta,
     save_portfolio_store,
+    set_manual_price_override,
     update_cash_entry,
     update_transaction_entry,
     validate_cash_entry,
     validate_merged_transactions,
+    validate_store_data,
     validate_ticker_ledger_sequence,
     validate_transaction_entry,
 )
@@ -99,6 +107,7 @@ import ui.tabs.cash_rebalance_tab as cash_tab_mod
 import ui.tabs.ledger_tab as ledger_tab_mod
 import ui.tabs.performance_tab as performance_tab_mod
 import ui.tabs.simulator_tab as sim_tab_mod
+import ui.tabs.tax_passive_tab as tax_tab_mod
 import ui.tabs.technical_tab as technical_tab_mod
 import ui.tabs.watchlist_tab as watchlist_tab_mod
 
@@ -131,7 +140,7 @@ SAMPLE_LEDGER_TRANSACTIONS = {
 }
 
 SAMPLE_BASELINE_PER_TICKER = {
-    "GRID": {"count": 7, "final_qty": 4.05, "final_avg_cost": 152.311111, "sum_total_cost": 616.86, "sum_realized_profit": 50.86, "sum_dividend": 12.5, "sum_fee": 6.0},
+    "GRID": {"count": 7, "final_qty": 4.05, "final_avg_cost": 153.894395, "sum_total_cost": 623.2723, "sum_realized_profit": 49.2723, "sum_dividend": 12.5, "sum_fee": 6.0},
     "GC=F": {"count": 2, "final_qty": 0.0, "final_avg_cost": 90.0, "sum_total_cost": 0.0, "sum_realized_profit": 150.0, "sum_dividend": 0.0, "sum_fee": 0.0},
     "IOG": {"count": 2, "final_qty": 0.0, "final_avg_cost": 2.0, "sum_total_cost": 0.0, "sum_realized_profit": -42.0, "sum_dividend": 0.0, "sum_fee": 2.0},
     "ASELS.IS": {"count": 2, "final_qty": 20.0, "final_avg_cost": 4.0, "sum_total_cost": 80.0, "sum_realized_profit": 5.0, "sum_dividend": 0.0, "sum_fee": 0.0},
@@ -590,10 +599,16 @@ class Phase4AccuracyAndIntegrityTest(unittest.TestCase):
         self.assertEqual(len(results), 1)
         row = results[0]
         self.assertEqual(row["Status"], "CLOSED")
-        self.assertAlmostEqual(row["Realized P/L"], 10.0, places=2)
+        # Option 1: DRIP $10 adds to cost basis ($100 + $10 = $110), so selling 1.10 at $110 yields $0 realized P/L
+        self.assertAlmostEqual(row["Realized P/L"], 0.0, places=2)
         self.assertAlmostEqual(row["Dividends"], 12.0, places=2)
-        # Must NOT double-count the $10 DRIP (realized $10 + cash div $2 = $12, not $22)
+        # Must NOT double-count the $10 DRIP: Unrealized ($0) + Realized ($0) + Dividends ($12) == Total Net Return ($12)
         self.assertAlmostEqual(row["Total Net Return"], 12.0, places=2)
+        self.assertAlmostEqual(
+            row["Unrealized P/L"] + row["Realized P/L"] + row["Dividends"],
+            row["Total Net Return"],
+            places=2,
+        )
 
     def test_xu100_benchmark_fx_adjusted_to_usd(self):
         raw = {
@@ -2637,6 +2652,690 @@ class Phase8CriticalAuditFixesTest(unittest.TestCase):
         self.assertAlmostEqual(ms["twr_ann_pct"], 5.0, places=4)
         self.assertAlmostEqual(ms["benchmark_ann_pct"], 5.0, places=4)
         self.assertAlmostEqual(ms["alpha_ann_pct"], 0.0, places=4)
+
+
+class Phase9HighSeverityAuditFixesTest(unittest.TestCase):
+    def test_high01_wac_sell_four_decimals_and_zero_reset(self):
+        raw = {
+            "DEC": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 3.0, "Gross_Amount": 10.0, "Fee": 0.0, "TRY_Amount": 100.0},
+                {"Date": "2026-01-05", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 5.0, "Fee": 0.0, "TRY_Amount": -50.0},
+                {"Date": "2026-01-10", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 10.0, "Fee": 0.0, "TRY_Amount": -100.0},
+            ]
+        }
+        usd_rows = run_accounting_engine(raw, method="WAC")["DEC"]
+        self.assertAlmostEqual(usd_rows[1]["Total_Cost"], -3.3333, places=4)
+        self.assertAlmostEqual(usd_rows[1]["Running_Cost"], 6.6667, places=4)
+        self.assertAlmostEqual(usd_rows[1]["Realized_Profit"], 1.6667, places=4)
+        self.assertAlmostEqual(usd_rows[2]["Total_Cost"], -6.6667, places=4)
+        self.assertAlmostEqual(usd_rows[2]["Running_Cost"], 0.0, places=6)
+        self.assertAlmostEqual(usd_rows[2]["Realized_Profit"], 3.3333, places=4)
+
+        try_rows = run_try_accounting_engine(
+            {"DEC": usd_rows},
+            method="WAC",
+            fx_rates={"2026-01-02": 10.0, "2026-01-05": 10.0, "2026-01-10": 10.0},
+        )["DEC"]
+        self.assertAlmostEqual(try_rows[1]["Total_Cost"], -33.3333, places=4)
+        self.assertAlmostEqual(try_rows[1]["Running_Cost"], 66.6667, places=4)
+        self.assertAlmostEqual(try_rows[1]["Realized_Profit"], 16.6667, places=4)
+        self.assertAlmostEqual(try_rows[2]["Total_Cost"], -66.6667, places=4)
+        self.assertAlmostEqual(try_rows[2]["Running_Cost"], 0.0, places=6)
+        self.assertAlmostEqual(try_rows[2]["Realized_Profit"], 33.3333, places=4)
+
+    def test_high02_oversell_and_zero_balance_protection(self):
+        self.assertEqual(sell_qty_tolerance(0.0), 0.0)
+        self.assertEqual(sell_qty_tolerance(1e-10), 0.0)
+        self.assertEqual(sell_qty_tolerance(1e-4), 1e-9)
+        self.assertEqual(sell_qty_tolerance(100.0), 1e-6)
+
+        err_zero = validate_transaction_entry(
+            "OVS",
+            {"Date": "2026-01-05", "Action": "SELL", "Quantity": 1e-7, "Gross_Proceeds": 1.0, "Fee": 0.0},
+            available_qty=0.0,
+        )
+        self.assertTrue(len(err_zero) > 0)
+        err_tiny = validate_transaction_entry(
+            "OVS",
+            {"Date": "2026-01-05", "Action": "SELL", "Quantity": 1e-4 + 1e-7, "Gross_Proceeds": 1.0, "Fee": 0.0},
+            available_qty=1e-4,
+        )
+        self.assertTrue(len(err_tiny) > 0)
+
+        bad_seq_errs = validate_ticker_ledger_sequence(
+            "OVS",
+            [{"Date": "2026-01-05", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 50.0, "Fee": 0.0}],
+        )
+        self.assertTrue(len(bad_seq_errs) > 0)
+
+        # Case A: SELL on zero balance yields zero phantom profit in USD and TRY
+        raw_zero = {
+            "ZERO": [
+                {"Date": "2026-01-05", "Action": "SELL", "Quantity": 5.0, "Gross_Proceeds": 50.0, "Fee": 0.0, "TRY_Amount": -2000.0}
+            ]
+        }
+        usd_zero = run_accounting_engine(raw_zero, method="WAC")["ZERO"][0]
+        self.assertTrue(usd_zero["Oversell_Warning"])
+        self.assertAlmostEqual(usd_zero["Oversell_Qty"], 5.0, places=6)
+        self.assertAlmostEqual(usd_zero["Realized_Profit"], 0.0, places=6)
+        self.assertAlmostEqual(usd_zero["Total_Cost"], 0.0, places=6)
+        self.assertTrue(bool(usd_zero["Validation_Error"]))
+
+        try_zero = run_try_accounting_engine({"ZERO": [usd_zero]}, method="WAC", fx_rates={"2026-01-05": 40.0})["ZERO"][0]
+        self.assertTrue(try_zero["Oversell_Warning"])
+        self.assertAlmostEqual(try_zero["Realized_Profit"], 0.0, places=6)
+
+        # Case B: Excess SELL prorates only held quantity (2/3 of 180 = 120; profit = 120 - 100 = 20 USD / 800 TRY)
+        raw_excess = {
+            "EXC": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 100.0, "Fee": 0.0, "TRY_Amount": 4000.0},
+                {"Date": "2026-01-05", "Action": "SELL", "Quantity": 3.0, "Gross_Proceeds": 180.0, "Fee": 0.0, "TRY_Amount": -7200.0},
+            ]
+        }
+        usd_exc = run_accounting_engine(raw_excess, method="WAC")["EXC"]
+        self.assertTrue(usd_exc[1]["Oversell_Warning"])
+        self.assertAlmostEqual(usd_exc[1]["Oversell_Qty"], 1.0, places=4)
+        self.assertAlmostEqual(usd_exc[1]["Realized_Profit"], 20.0, places=4)
+
+        try_exc = run_try_accounting_engine({"EXC": usd_exc}, method="WAC", fx_rates={"2026-01-02": 40.0, "2026-01-05": 40.0})["EXC"]
+        self.assertTrue(try_exc[1]["Oversell_Warning"])
+        self.assertAlmostEqual(try_exc[1]["Realized_Profit"], 800.0, places=4)
+
+    def test_high03_drip_option1_cost_basis_identity_and_fee(self):
+        raw = {
+            "DRIP1": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 200.0, "Fee": 2.0, "TRY_Amount": 8000.0, "Fee_TRY": 80.0},
+                {"Date": "2026-04-01", "Action": "DRIP", "Quantity": 0.5, "Dividend": 50.0, "Fee": 1.5, "Fee_TRY": 75.0, "Fee_Type": "Commission"},
+                {"Date": "2026-05-01", "Action": "DRIP", "Quantity": 0.0, "Dividend": 0.0},
+                {"Date": "2026-06-01", "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 10.0, "Fee": 0.0},
+                {"Date": "2026-09-01", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 130.0, "Fee": 0.0, "TRY_Amount": -6500.0},
+            ]
+        }
+        wac_rows = run_accounting_engine(raw, method="WAC")["DRIP1"]
+        fifo_rows = run_accounting_engine(raw, method="FIFO")["DRIP1"]
+
+        # DRIP fee preserved; default fee remains 0.0 when omitted
+        self.assertAlmostEqual(wac_rows[1]["Fee"], 1.5, places=4)
+        self.assertAlmostEqual(wac_rows[1]["Fee_TRY"], 75.0, places=4)
+        self.assertEqual(wac_rows[1]["Fee_Type"], "Commission")
+        self.assertAlmostEqual(wac_rows[2]["Fee"], 0.0, places=4)
+
+        # Net DRIP = 50 - 1.5 = 48.5 added to cost basis -> 202 + 48.5 = 250.5 for 2.5 shares ($100.20/sh)
+        self.assertAlmostEqual(wac_rows[1]["Total_Cost"], 48.5, places=4)
+        self.assertAlmostEqual(wac_rows[1]["Running_Cost"], 250.5, places=4)
+        self.assertAlmostEqual(wac_rows[-1]["Realized_Profit"], 29.8, places=4)
+        self.assertAlmostEqual(wac_rows[-1]["Running_Cost"], 150.3, places=4)
+        # FIFO consumes 1.0 from first lot ($101/sh) -> 130 - 101 = 29.0, leaving 1.0 ($101) + 0.5 DRIP ($48.5) = $149.5
+        self.assertAlmostEqual(fifo_rows[-1]["Realized_Profit"], 29.0, places=4)
+        self.assertAlmostEqual(fifo_rows[-1]["Running_Cost"], 149.5, places=4)
+
+        idx = pd.date_range("2026-01-02", "2026-12-01", freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "DRIP1": (idx, [110.0] * len(idx)),
+                "USDTRY=X": (idx, [50.0] * len(idx)),
+                "GC=F": (idx, [3110.35] * len(idx)),
+                "^GSPC": (idx, [6000.0] * len(idx)),
+                "XU100.IS": (idx, [10000.0] * len(idx)),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline test")
+        ):
+            results, errs, _fx, _pulse = market_data_svc.fetch_portfolio_data({"DRIP1": wac_rows}, cache_nonce=803)
+            df_hist = market_data_svc.fetch_historical_chart_data({"DRIP1": wac_rows}, cache_nonce=803)
+        self.assertEqual(errs, [])
+        row = results[0]
+        # Exact Option 1 identity: Unrealized (14.7) + Realized (29.8) + Net Dividends (58.5) == Total Net Return (103.0)
+        self.assertAlmostEqual(row["Unrealized P/L"], 14.7, places=2)
+        self.assertAlmostEqual(row["Realized P/L"], 29.8, places=2)
+        self.assertAlmostEqual(row["Dividends"], 58.5, places=2)
+        self.assertAlmostEqual(
+            row["Unrealized P/L"] + row["Realized P/L"] + row["Dividends"],
+            row["Total Net Return"],
+            places=4,
+        )
+        # Historical chart dividends include DRIP net dividend (58.5 > 10.0)
+        self.assertAlmostEqual(float(df_hist["Cum_Cash_Dividends"].iloc[-1]), 58.5, places=2)
+        self.assertGreater(float(df_hist["Cum_Cash_Dividends_TRY"].iloc[-1]), 2500.0)
+
+        # TRY engine adds net DRIP TRY into cost basis & preserves TRY DRIP fee
+        try_rows = run_try_accounting_engine({"DRIP1": wac_rows}, method="WAC", fallback_fx=50.0)["DRIP1"]
+        self.assertAlmostEqual(try_rows[1]["Fee"], 75.0, places=4)
+        self.assertAlmostEqual(try_rows[1]["Fee_TRY"], 75.0, places=4)
+        self.assertAlmostEqual(try_rows[1]["Total_Cost"], 2425.0, places=2)
+        self.assertAlmostEqual(try_rows[1]["Running_Cost"], 8080.0 + 2425.0, places=2)
+        self.assertAlmostEqual(try_rows[-1]["Running_Cost"], 6303.0, places=2)
+        self.assertAlmostEqual(try_rows[-1]["Realized_Profit"], 2298.0, places=2)
+
+        # Scorecard recognizes DRIP-only start date & computes true DRIP sale ROI
+        drip_only = run_accounting_engine(
+            {
+                "DRIPSALE": [
+                    {"Date": "2026-02-01", "Action": "DRIP", "Quantity": 1.0, "Dividend": 100.0, "Fee": 0.0},
+                    {"Date": "2026-03-01", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 120.0, "Fee": 0.0},
+                ]
+            },
+            method="WAC",
+        )
+        sc = compute_trade_scorecard(drip_only, {"DRIPSALE": "Drip Sale"}, currency="USD")
+        self.assertEqual(sc["total_sells"], 1)
+        self.assertAlmostEqual(sc["win_rate_pct"], 100.0, places=2)
+        self.assertAlmostEqual(sc["gross_win_usd"], 20.0, places=4)
+
+        # TWR treats DRIP as internal growth (+10%), not an external cash inflow
+        idx_twr = pd.date_range("2026-01-02", periods=3, freq="B")
+        df_twr = pd.DataFrame(
+            {
+                "Active_Cost": [100.0, 110.0, 110.0],
+                "Active_Value": [100.0, 110.0, 110.0],
+                "Total_Net_Profit": [0.0, 10.0, 10.0],
+                "Benchmark (%)": [0.0, 0.0, 0.0],
+            },
+            index=idx_twr,
+        )
+        tx_twr = {
+            "D": [
+                {"Date": idx_twr[0].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0},
+                {"Date": idx_twr[1].strftime("%Y-%m-%d"), "Action": "DRIP", "Total_Cost": 10.0, "Net_Dividend": 10.0},
+            ]
+        }
+        twr_res = compute_twr_and_risk(df_twr, tx_twr, risk_free_rate=0.04, currency_mode="USD")
+        self.assertAlmostEqual(twr_res["metrics"]["twr_total_pct"], 10.0, places=2)
+
+    def test_high04_same_day_buy_sell_cap_base(self):
+        idx = pd.date_range("2026-03-02", periods=3, freq="B")
+        # Day 0 BUY $100; Day 1 gain +$50 & SELL $150 + BUY $100 same day (net_inflow = -$50; cap_base must be max(50, 100) = 100 -> +50% return, not +100%!)
+        df_h = pd.DataFrame(
+            {
+                "Active_Cost": [100.0, 100.0, 100.0],
+                "Active_Value": [100.0, 100.0, 100.0],
+                "Total_Net_Profit": [0.0, 50.0, 50.0],
+                "Benchmark (%)": [0.0, 0.0, 0.0],
+            },
+            index=idx,
+        )
+        txs = {
+            "T": [
+                {"Date": idx[0].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0},
+                {"Date": idx[1].strftime("%Y-%m-%d"), "Action": "SELL", "Net_Proceeds": 150.0},
+                {"Date": idx[1].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0},
+            ]
+        }
+        res = compute_twr_and_risk(df_h, txs, risk_free_rate=0.04, currency_mode="USD")
+        self.assertAlmostEqual(res["metrics"]["twr_total_pct"], 50.0, places=2)
+
+    def test_high05_try_reentry_day_no_fx_distortion_and_wide_clip(self):
+        idx = pd.date_range("2026-03-02", periods=5, freq="B")
+        # Exit to cash on Day 1, wait on Day 2, FX jumps +20% on Day 3 re-entry while USD asset gain is 0%
+        df_re = pd.DataFrame(
+            {
+                "Active_Cost": [100.0, 0.0, 0.0, 100.0, 100.0],
+                "Active_Value": [100.0, 0.0, 0.0, 100.0, 100.0],
+                "Total_Net_Profit": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "USD_TRY": [40.0, 40.0, 40.0, 48.0, 48.0],
+                "Benchmark (%)": [0.0] * 5,
+            },
+            index=idx,
+        )
+        tx_re = {
+            "T": [
+                {"Date": idx[0].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0, "Total_Cost_TRY": 4000.0},
+                {"Date": idx[1].strftime("%Y-%m-%d"), "Action": "SELL", "Net_Proceeds": 100.0, "Net_Proceeds_TRY": 4000.0},
+                {"Date": idx[3].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0, "Total_Cost_TRY": 4800.0},
+            ]
+        }
+        res_re = compute_twr_and_risk(df_re, tx_re, risk_free_rate=0.38, currency_mode="TRY")
+        self.assertAlmostEqual(res_re["metrics"]["twr_total_pct"], 0.0, places=2)
+
+        # Wide return clip: genuine +80% single-day move is NOT clamped at +50% or +60%
+        idx_jump = pd.date_range("2026-03-02", periods=2, freq="B")
+        df_jump = pd.DataFrame(
+            {
+                "Active_Cost": [100.0, 100.0],
+                "Active_Value": [100.0, 180.0],
+                "Total_Net_Profit": [0.0, 80.0],
+                "USD_TRY": [40.0, 40.0],
+                "Benchmark (%)": [0.0, 0.0],
+            },
+            index=idx_jump,
+        )
+        tx_jump = {"J": [{"Date": idx_jump[0].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0, "Total_Cost_TRY": 4000.0}]}
+        res_usd_jump = compute_twr_and_risk(df_jump, tx_jump, risk_free_rate=0.04, currency_mode="USD")
+        res_try_jump = compute_twr_and_risk(df_jump, tx_jump, risk_free_rate=0.38, currency_mode="TRY")
+        self.assertAlmostEqual(res_usd_jump["metrics"]["twr_total_pct"], 80.0, places=2)
+        self.assertAlmostEqual(res_try_jump["metrics"]["twr_total_pct"], 80.0, places=2)
+
+    def test_high06_short_term_xirr_log_space(self):
+        # +10% gain in 3 days implies annualized return >> 1000% (well beyond legacy 10.0 bound)
+        tx_fast = {
+            "FAST": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "Total_Cost": 100.0},
+                {"Date": "2026-01-04", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 110.0, "Fee": 0.0, "Net_Proceeds": 110.0},
+            ]
+        }
+        xirr_fast = compute_xirr(tx_fast, active_portfolio_value_usd=0.0, as_of_date=date(2026, 1, 5))
+        self.assertIsNotNone(xirr_fast)
+        self.assertGreater(xirr_fast, 1000.0)
+        self.assertAlmostEqual((1.0 + xirr_fast / 100.0) ** (3.0 / 365.0) - 1.0, 0.10, places=4)
+
+        # Severe short-term loss (-70% in 90 days -> annualized ~ -99.24% < -99.0% lower bound of legacy solver)
+        tx_wipe = {
+            "WIPE": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "Total_Cost": 100.0},
+                {"Date": "2026-04-01", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 30.0, "Fee": 0.0, "Net_Proceeds": 30.0},
+            ]
+        }
+        xirr_wipe = compute_xirr(tx_wipe, active_portfolio_value_usd=0.0, as_of_date=date(2026, 4, 2))
+        self.assertIsNotNone(xirr_wipe)
+        self.assertLess(xirr_wipe, -99.0)
+        self.assertGreater(xirr_wipe, -100.0)
+        self.assertAlmostEqual((1.0 + xirr_wipe / 100.0) ** (90.0 / 365.0), 0.30, places=3)
+
+    def test_high07_rebalance_new_cash_post_cash_action(self):
+        plan_cash = compute_rebalance_plan(
+            {"US Equity": 500.0, "Commodities": 500.0},
+            {"US Equity": 50.0, "Commodities": 50.0},
+            new_cash_amount=1000.0,
+        )
+        for row in plan_cash["rows"]:
+            self.assertEqual(row["Action"], "BUY")
+            self.assertAlmostEqual(row["Trade Delta"], 500.0, places=4)
+
+        plan_no_cash = compute_rebalance_plan(
+            {"US Equity": 500.0, "Commodities": 500.0},
+            {"US Equity": 50.0, "Commodities": 50.0},
+            new_cash_amount=0.0,
+        )
+        for row in plan_no_cash["rows"]:
+            self.assertEqual(row["Action"], "ON TARGET")
+
+    def test_high08_exposure_breakdown_opposite_signed_cash(self):
+        df_assets = pd.DataFrame([{"Ticker": "AAPL", "Current Value": 1000.0, "Status": "OPEN"}])
+        meta = {"AAPL": {"asset_class": "US Equity", "native_currency": "USD"}}
+
+        # Case 1: +20,000 TRY (+$400) vs -300 USD -> net cash +$100
+        cs_pos = compute_cash_balances(
+            [
+                {"Date": "2026-01-02", "Type": "DEPOSIT", "Currency": "TRY", "Amount": 20000.0},
+                {"Date": "2026-01-03", "Type": "WITHDRAWAL", "Currency": "USD", "Amount": 300.0},
+            ],
+            usd_try_rate=50.0,
+        )
+        exp_usd = compute_exposure_breakdown(df_assets, cs_pos, fx_multiplier=1.0, usd_try_rate=50.0, asset_metadata=meta)
+        self.assertAlmostEqual(
+            float(exp_usd["asset_class_df"]["Value"].sum()),
+            float(exp_usd["currency_df"]["Value"].sum()),
+            places=2,
+        )
+        self.assertAlmostEqual(float(exp_usd["currency_df"]["Value"].sum()), 1100.0, places=2)
+
+        exp_try = compute_exposure_breakdown(
+            pd.DataFrame([{"Ticker": "AAPL", "Current Value": 50000.0, "Status": "OPEN"}]),
+            cs_pos,
+            fx_multiplier=50.0,
+            usd_try_rate=50.0,
+            asset_metadata=meta,
+        )
+        self.assertAlmostEqual(
+            float(exp_try["asset_class_df"]["Value"].sum()),
+            float(exp_try["currency_df"]["Value"].sum()),
+            places=2,
+        )
+        self.assertAlmostEqual(float(exp_try["currency_df"]["Value"].sum()), 55000.0, places=2)
+
+        # Case 2: net negative cash (-500 USD, +5000 TRY = +100 USD -> net -$400 USD); no negative Cash slice & offset capped at -$100 USD so totals stay symmetrical
+        cs_neg = {"usd_cash": -500.0, "try_cash": 5000.0, "total_cash_usd": -400.0}
+        exp_neg = compute_exposure_breakdown(df_assets, cs_neg, fx_multiplier=1.0, usd_try_rate=50.0, asset_metadata=meta)
+        self.assertAlmostEqual(
+            float(exp_neg["asset_class_df"]["Value"].sum()),
+            float(exp_neg["currency_df"]["Value"].sum()),
+            places=2,
+        )
+        self.assertAlmostEqual(float(exp_neg["asset_class_df"]["Value"].sum()), 1000.0, places=2)
+        cur_map = dict(zip(exp_neg["currency_df"]["Currency"], exp_neg["currency_df"]["Value"]))
+        self.assertAlmostEqual(float(cur_map["TRY"]), 100.0, places=2)
+        self.assertAlmostEqual(float(cur_map["USD"]), 900.0, places=2)
+
+    def test_high09_daily_pnl_overnight_fx(self):
+        # USD mode: TRY asset flat in TRY (100 -> 100), FX drops 50 -> 40 (+25% USD appreciation)
+        raw_try = {
+            "ASELS.IS": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 20.0, "Fee": 0.0, "TRY_Amount": 1000.0},
+            ]
+        }
+        proc_try = run_accounting_engine(raw_try, method="WAC")
+        idx = pd.date_range("2026-12-16", periods=2, freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "ASELS.IS": (idx, [100.0, 100.0]),
+                "USDTRY=X": (idx, [50.0, 40.0]),
+                "GC=F": (idx, [3110.35, 3110.35]),
+                "^GSPC": (idx, [6000.0, 6000.0]),
+                "XU100.IS": (idx, [10000.0, 10000.0]),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline test")
+        ):
+            results, errs, usd_try_rate, pulse = market_data_svc.fetch_portfolio_data(proc_try, cache_nonce=809)
+        self.assertEqual(errs, [])
+        self.assertAlmostEqual(usd_try_rate, 40.0, places=4)
+        self.assertAlmostEqual(pulse["USDTRY"]["prev_close"], 50.0, places=4)
+        row = results[0]
+        # Yesterday USD = 100/50 = $2.00; today USD = 100/40 = $2.50 (+25%, Daily P/L = +$5.00 for 10 shares)
+        self.assertAlmostEqual(row["Daily Change (%)"], 25.0, places=2)
+        self.assertAlmostEqual(row["Daily P/L"], 5.0, places=2)
+
+        # TRY mode: USD asset flat in USD ($100 -> $100), FX rises 40 -> 50 (+25% TRY value gain)
+        import ast
+        from core.accounting import clean_zero
+
+        src = pathlib.Path("canli.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_build_display_df")
+        ns = {"pd": pd, "EMPTY_PORTFOLIO_COLUMNS": [], "clean_zero": clean_zero}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "canli.py", "exec"), ns)
+        build_display_df = ns["_build_display_df"]
+
+        results_usd_flat = [
+            {
+                "Ticker": "AAPL",
+                "Asset": "Apple Inc.",
+                "Asset Class": "US Equity",
+                "Status": "OPEN",
+                "Weight (%)": 100.0,
+                "Quantity": 10.0,
+                "Avg. Cost": 90.0,
+                "Current Price": 100.0,
+                "_prev_price_usd": 100.0,
+                "Total Cost": 900.0,
+                "Current Value": 1000.0,
+                "Unrealized P/L": 100.0,
+                "Unrealized P/L (%)": 11.11,
+                "Realized P/L": 0.0,
+                "Dividends": 0.0,
+                "Fees & Tax": 0.0,
+                "Total Net Return": 100.0,
+                "Total ROI (%)": 11.11,
+                "Daily Change (%)": 0.0,
+                "Daily P/L": 0.0,
+                "52W Low": 80.0,
+                "52W High": 110.0,
+                "52W Pos (%)": 66.67,
+                "Sparkline": [95.0, 100.0],
+            }
+        ]
+        disp_try = build_display_df(results_usd_flat, fx_mult=50.0, portfolio_transactions_try=None, prev_fx_mult=40.0)
+        self.assertNotIn("_prev_price_usd", disp_try.columns)
+        # Yesterday TRY = 10 * 100 * 40 = 40,000; today TRY = 10 * 100 * 50 = 50,000 -> +10,000 TRY (+25%)
+        self.assertAlmostEqual(float(disp_try.loc[0, "Daily Change (%)"]), 25.0, places=2)
+        self.assertAlmostEqual(float(disp_try.loc[0, "Daily P/L"]), 10000.0, places=2)
+
+    def test_high10_premarket_stale_bar_prev_close(self):
+        self.assertEqual(
+            get_exchange_today("AAPL", now_utc=datetime(2026, 12, 17, 13, 0, tzinfo=timezone.utc)),
+            date(2026, 12, 17),
+        )
+        idx = pd.date_range("2026-12-15", "2026-12-16", freq="D")
+        hist = pd.DataFrame({"Close": [100.0, 105.0]}, index=idx)
+        # During US premarket on Dec 17, last completed daily bar is Dec 16 (105.0); live price 107.1 -> +2.0% (NOT 2-day +7.1%)
+        snap = market_data_svc._snap_from_df(
+            "AAPL",
+            hist,
+            fast_price=107.1,
+            fetch_fast_info=False,
+            exchange_today=date(2026, 12, 17),
+        )
+        self.assertAlmostEqual(snap["prev_close"], 105.0, places=4)
+        self.assertAlmostEqual(snap["last_price"], 107.1, places=4)
+        self.assertAlmostEqual(((snap["last_price"] - snap["prev_close"]) / snap["prev_close"]) * 100.0, 2.0, places=4)
+
+        # Explicit numeric fast_prev_close overrides; MagicMock is safely ignored
+        snap_override = market_data_svc._snap_from_df(
+            "AAPL",
+            hist,
+            fast_price=106.0,
+            fetch_fast_info=False,
+            fast_prev_close=100.0,
+            exchange_today=date(2026, 12, 17),
+        )
+        self.assertAlmostEqual(snap_override["prev_close"], 100.0, places=4)
+        snap_mock = market_data_svc._snap_from_df(
+            "AAPL",
+            hist,
+            fast_price=107.1,
+            fetch_fast_info=False,
+            fast_prev_close=MagicMock(),
+            exchange_today=date(2026, 12, 17),
+        )
+        self.assertAlmostEqual(snap_mock["prev_close"], 105.0, places=4)
+
+    def test_high11_bist_tefas_holiday_ffill_before_fx(self):
+        raw = {
+            "ASELS.IS": [
+                {"Date": "2026-10-27", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 25.0, "Fee": 0.0, "TRY_Amount": 1000.0},
+            ]
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        full_idx = pd.to_datetime(["2026-10-27", "2026-10-28", "2026-10-29"])
+        mock_batch = _mock_yf_multi_df(
+            {
+                "ASELS.IS": (full_idx, [100.0, 100.0, float("nan")]),  # Missing Oct 29 Republic Day BIST holiday
+                "XU100.IS": (full_idx, [10000.0, 10000.0, float("nan")]),
+                "USDTRY=X": (full_idx, [40.0, 40.0, 50.0]),
+                "^GSPC": (full_idx, [6000.0, 6010.0, 6020.0]),
+                "GC=F": (full_idx, [3000.0, 3000.0, 3000.0]),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline test")
+        ):
+            df_hist = market_data_svc.fetch_historical_chart_data(proc, cache_nonce=811)
+        self.assertFalse(df_hist.empty)
+        # On 2026-10-29 BIST holiday: ffill TRY price (100 TRY) first, then divide by Oct 29 FX (50.0) -> 10 * 100 / 50 = $20.0 (not stale $25.0!)
+        oct29_val = float(df_hist.loc[pd.Timestamp("2026-10-29"), "Active_Value"])
+        self.assertAlmostEqual(oct29_val, 20.0, places=4)
+
+    def test_high12_tefas_date_and_istanbul_tz(self):
+        dt_wcf = tefas_svc._parse_tefas_date("/Date(1767225600000)/")
+        self.assertIsNotNone(dt_wcf)
+        self.assertIsNone(dt_wcf.tzinfo)
+        self.assertEqual(dt_wcf.date(), date(2026, 1, 1))
+
+        dt_tr = tefas_svc._parse_tefas_date("15.05.2026")
+        self.assertIsNotNone(dt_tr)
+        self.assertEqual(dt_tr, pd.Timestamp("2026-05-15"))
+
+        # 22:00 UTC on May 14 is 01:00 May 15 in Europe/Istanbul (+03:00), tz-naive
+        dt_tz = tefas_svc._parse_tefas_date("2026-05-14T22:00:00Z")
+        self.assertIsNotNone(dt_tz)
+        self.assertIsNone(dt_tz.tzinfo)
+        self.assertEqual(dt_tz.date(), date(2026, 5, 15))
+
+        payload = {
+            "resultList": [
+                {"tarih": "15.05.2026", "fiyat": 2.5},
+                {"tarih": "/Date(1778630400000)/", "fiyat": 2.4},  # 2026-05-13 UTC+3 Istanbul
+            ]
+        }
+        mock_resp = MagicMock()
+        mock_resp.headers = {"Content-Type": "application/json"}
+        mock_resp.read.return_value = json.dumps(payload).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+        tefas_svc.fetch_tefas_history.clear()
+        with patch.object(tefas_svc.urllib.request, "urlopen", return_value=mock_resp):
+            s = tefas_svc.fetch_tefas_history("ZJB", period_months="1", cache_nonce=999)
+        self.assertEqual(len(s), 2)
+        self.assertTrue(s.index.is_monotonic_increasing)
+        self.assertIsNone(s.index.tz)
+        self.assertAlmostEqual(float(s.iloc[-1]), 2.5, places=4)
+
+    def test_high13_small_try_fees_and_none_fee_type(self):
+        tx_map = {
+            "CGCAM.IS": [
+                {
+                    "Date": "2026-06-15",
+                    "Action": "BUY",
+                    "Quantity": 10.0,
+                    "Gross_Amount": 10.0,
+                    "Fee": 0.0,
+                    "Fee_TRY": 0.03,
+                    "Fee_Type": None,
+                    "Total_Cost": 10.0,
+                }
+            ]
+        }
+        rows_try = _extract_fee_rows(
+            tx_map, fx_multiplier=50.0, privacy_mode=False, asset_names={}, curr_symbol="₺", usd_try_rate=50.0
+        )
+        self.assertEqual(len(rows_try), 1)
+        self.assertEqual(rows_try[0]["Category"], "Commission / Tax")
+        self.assertAlmostEqual(rows_try[0]["Amount_Exact"], 0.03, places=4)
+
+        rows_usd = _extract_fee_rows(
+            tx_map, fx_multiplier=1.0, privacy_mode=False, asset_names={}, curr_symbol="$", usd_try_rate=50.0
+        )
+        self.assertEqual(len(rows_usd), 1)
+        self.assertAlmostEqual(rows_usd[0]["Amount_Exact"], 0.0006, places=6)
+
+        recs_try = tax_tab_mod.build_fee_records(tx_map, None, True, 50.0, 50.0, {})
+        recs_usd = tax_tab_mod.build_fee_records(tx_map, None, False, 1.0, 50.0, {})
+        self.assertEqual(len(recs_try), 1)
+        self.assertEqual(recs_try[0]["Category"], "Commission / Tax")
+        self.assertAlmostEqual(recs_try[0]["Amount_Display"], 0.03, places=4)
+        self.assertAlmostEqual(recs_usd[0]["Amount_USD"], 0.0006, places=6)
+
+        pdf_bytes = generate_pdf_statement(
+            df=pd.DataFrame(),
+            portfolio_transactions=tx_map,
+            cash_summary={"usd_cash": 0.0, "try_cash": 0.0, "total_cash_usd": 0.0},
+            risk_metrics={},
+            xirr_pct=None,
+            scorecard={},
+            curr_symbol="₺",
+            fx_multiplier=50.0,
+            cost_method="WAC",
+            usd_try_rate=50.0,
+            privacy_mode=False,
+        )
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_high14_date_column_consistency_and_iso_timestamps(self):
+        self.assertEqual(_parse_date_flexible("25/04/2026"), "2026-04-25")
+        self.assertIsNone(_parse_date_flexible("25/04/2026", slash_dayfirst=False))
+        self.assertEqual(_parse_date_flexible("2026-04-25T14:30:00Z"), "2026-04-25")
+        self.assertIsNone(_parse_date_flexible("2026-04-25T99:00:00"))
+
+        csv_dayfirst = "\n".join(
+            [
+                "Date,Ticker,Action,Quantity,Gross_Amount,Fee,TRY_Amount,Dividend,Fee_Type",
+                "01/02/2026,AAPL,BUY,1,100,0,,,Commission",
+                "25/02/2026,AAPL,BUY,1,110,0,,,Commission",
+            ]
+        )
+        parsed, errs = parse_csv_transactions(csv_dayfirst)
+        self.assertEqual(errs, [])
+        self.assertEqual(parsed["AAPL"][0]["Date"], "2026-02-01")
+        self.assertEqual(parsed["AAPL"][1]["Date"], "2026-02-25")
+
+        csv_mixed = "\n".join(
+            [
+                "Date,Ticker,Action,Quantity,Gross_Amount,Fee,TRY_Amount,Dividend,Fee_Type",
+                "25/02/2026,AAPL,BUY,1,100,0,,,Commission",
+                "02/25/2026,AAPL,BUY,1,110,0,,,Commission",
+            ]
+        )
+        _parsed_bad, errs_bad = parse_csv_transactions(csv_mixed)
+        self.assertTrue(len(errs_bad) > 0)
+
+    def test_high15_trade_cash_ledger_linking(self):
+        tx = {"tx_id": "tx-100", "Date": "2026-05-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 2.0}
+        linked = build_cash_entry_for_trade("AAPL", tx, input_currency="USD", gross_input=100.0, fee_input=2.0)
+        self.assertIsNotNone(linked)
+        self.assertEqual(linked["linked_tx_id"], "tx-100")
+        self.assertAlmostEqual(linked["Amount"], 102.0, places=4)
+
+        manual_cash = {"Date": "2026-05-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 500.0}
+        ledger = [manual_cash, linked]
+
+        updated_tx = dict(tx, Date="2026-05-03", Gross_Amount=120.0, Fee=1.0)
+        ledger_after_edit = sync_linked_cash_on_trade_update(ledger, "AAPL", tx, updated_tx)
+        self.assertEqual(len(ledger_after_edit), 2)
+        self.assertAlmostEqual(ledger_after_edit[0]["Amount"], 500.0, places=4)
+        self.assertEqual(ledger_after_edit[1]["Date"], "2026-05-03")
+        self.assertAlmostEqual(ledger_after_edit[1]["Amount"], 121.0, places=4)
+
+        ledger_after_delete = remove_linked_cash_for_trade(ledger_after_edit, updated_tx)
+        self.assertEqual(len(ledger_after_delete), 1)
+        self.assertEqual(ledger_after_delete[0]["Type"], "DEPOSIT")
+
+    def test_high16_manual_price_and_asset_overrides_separation(self):
+        store = normalize_store_data(
+            {
+                "transactions": {"AAPL": [{"Date": "2026-01-02", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}]},
+                "asset_overrides": {"AAPL": {"asset_class": "US Equity", "native_currency": "USD", "is_manual": False}},
+            }
+        )
+        set_manual_price_override(store, "AAPL", 5000.0, price_currency="TRY", mark_manual=True, updated_at="2026-12-17")
+        self.assertEqual(store["manual_prices"]["AAPL"]["currency"], "TRY")
+        self.assertEqual(store["asset_overrides"]["AAPL"]["native_currency"], "USD")
+        self.assertTrue(store["asset_overrides"]["AAPL"]["is_manual"])
+
+        remove_manual_price_override(store, "AAPL")
+        self.assertNotIn("AAPL", store["manual_prices"])
+        self.assertFalse(store["asset_overrides"]["AAPL"].get("is_manual", False))
+        self.assertEqual(store["asset_overrides"]["AAPL"]["native_currency"], "USD")
+
+        # Auto-created override for ticker not previously in asset_overrides is cleanly removed
+        set_manual_price_override(store, "MSFT", 400.0, price_currency="USD", mark_manual=True, updated_at="2026-12-17")
+        self.assertTrue(store["asset_overrides"]["MSFT"]["_auto_from_manual_price"])
+        remove_manual_price_override(store, "MSFT")
+        self.assertNotIn("MSFT", store["manual_prices"])
+        self.assertNotIn("MSFT", store["asset_overrides"])
+
+    def test_high17_simulator_precision_and_zero_dividend(self):
+        self.assertAlmostEqual(sim_tab_mod._convert_input_to_usd(0.03, 50.0, True), 0.0006, places=6)
+        self.assertEqual(
+            sim_tab_mod._resolve_edit_numeric_default({"Dividend": 0.0, "Gross_Amount": 100.0}, "Dividend", default=1.0),
+            0.0,
+        )
+        self.assertEqual(
+            sim_tab_mod._resolve_edit_numeric_default({"Dividend": None}, "Dividend", default=1.0),
+            1.0,
+        )
+
+    def test_high18_json_backup_validation(self):
+        valid_raw = {
+            "transactions": {
+                "AAPL": [{"Date": "2026-01-02", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}]
+            },
+            "cash_ledger": [{"Date": "2026-01-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 500.0}],
+        }
+        validated, errs = validate_store_data(valid_raw)
+        self.assertIsNotNone(validated)
+        self.assertEqual(errs, [])
+
+        bad_oversell = {
+            "transactions": {
+                "AAPL": [{"Date": "2026-01-05", "Action": "SELL", "Quantity": 2.0, "Gross_Proceeds": 200.0, "Fee": 0.0}]
+            }
+        }
+        out_bad, errs_bad = validate_store_data(bad_oversell)
+        self.assertIsNone(out_bad)
+        self.assertTrue(len(errs_bad) > 0)
+
+        bad_cash = {
+            "transactions": valid_raw["transactions"],
+            "cash_ledger": [{"Date": "2026-01-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": -50.0}],
+        }
+        out_cash_bad, errs_cash_bad = validate_store_data(bad_cash)
+        self.assertIsNone(out_cash_bad)
+        self.assertTrue(len(errs_cash_bad) > 0)
+
+        with self.assertRaises(ValueError):
+            normalize_store_data(bad_oversell, strict=True)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,13 @@ def clean_zero(val) -> float:
     return 0.0 if abs(float(val)) < 1e-4 else float(val)
 
 
+def sell_qty_tolerance(available_qty: float) -> float:
+    """Return strict relative SELL quantity tolerance (0.0 when holdings <= 1e-9)."""
+    if not math.isfinite(available_qty) or available_qty <= 1e-9:
+        return 0.0
+    return min(1e-6, max(1e-9, available_qty * 1e-6))
+
+
 def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
     """Automatic ledger and realized P&L engine supporting Weighted Average Cost (WAC) and FIFO."""
     cost_method = str(method or "WAC").strip().upper()
@@ -51,16 +58,17 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
         processed_list = []
 
         for tx in sorted_txs:
-            action = tx.get("Action", "BUY").upper()
+            action = str(tx.get("Action", "BUY")).upper()
             date_str = tx["Date"]
-            qty = abs(float(tx.get("Quantity", 0.0)))
+            qty = abs(float(tx.get("Quantity", 0.0) or 0.0))
             try_amt = tx.get("TRY_Amount", None)
             fee_try = tx.get("Fee_TRY", None)
             fee_type = tx.get("Fee_Type", None)
             note = tx.get("Note", "")
             is_sim = bool(tx.get("__sim__", False))
+            tx_id = tx.get("tx_id")
 
-            if "Fee" in tx:
+            if "Fee" in tx and tx["Fee"] is not None:
                 fee = float(tx["Fee"])
             else:
                 if ticker in US_STOCK_TICKERS and action in ("BUY", "SELL"):
@@ -68,7 +76,16 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 else:
                     fee = 0.0
 
-            if fee > 0 and not fee_type:
+            fee_try_num: float | None = None
+            if fee_try is not None and not isinstance(fee_try, bool):
+                try:
+                    ft_cand = float(fee_try)
+                    if math.isfinite(ft_cand):
+                        fee_try_num = ft_cand
+                except (TypeError, ValueError):
+                    fee_try_num = None
+
+            if (fee > 0 or (fee_try_num is not None and fee_try_num > 0)) and not fee_type:
                 fee_type = (
                     "US Brokerage Commission"
                     if ticker in US_STOCK_TICKERS
@@ -105,25 +122,31 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if tx_id:
+                    entry["tx_id"] = tx_id
                 processed_list.append(entry)
 
             elif action == "DRIP":
-                div_amt = float(tx.get("Dividend", 0.0))
+                gross_div = float(tx.get("Dividend", 0.0) or 0.0)
+                net_div = round(max(0.0, gross_div - fee), 4)
+                total_cost_added = net_div
+
                 running_qty += qty
+                running_cost += total_cost_added
                 if cost_method == "FIFO":
-                    lots.append({"qty": qty, "cost": 0.0})
+                    lots.append({"qty": qty, "cost": total_cost_added})
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
 
                 entry = {
                     "Date": date_str,
                     "Action": "DRIP",
                     "Quantity": qty,
-                    "Total_Cost": 0.0,
+                    "Total_Cost": total_cost_added,
                     "Realized_Profit": 0.0,
-                    "Dividend": div_amt,
-                    "Fee": 0.0,
-                    "Fee_TRY": None,
-                    "Fee_Type": None,
+                    "Dividend": net_div,
+                    "Fee": fee,
+                    "Fee_TRY": fee_try,
+                    "Fee_Type": fee_type,
                     "Sell_Ratio_Pct": 0.0,
                     "Running_Qty": running_qty,
                     "Running_Cost": round(running_cost, 4),
@@ -134,6 +157,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if tx_id:
+                    entry["tx_id"] = tx_id
                 processed_list.append(entry)
 
             elif action == "SPLIT":
@@ -174,64 +199,87 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if tx_id:
+                    entry["tx_id"] = tx_id
                 processed_list.append(entry)
 
             elif action == "SELL":
                 avg_cost_before_sale = (
                     running_cost / running_qty if running_qty > 0 else 0.0
                 )
-                sell_ratio = (qty / running_qty) if running_qty > 0 else 1.0
-                sell_ratio = min(sell_ratio, 1.0)
                 prev_running_cost = running_cost
+                gross_proceeds = float(tx.get("Gross_Proceeds", 0.0) or 0.0)
+                tol = sell_qty_tolerance(running_qty)
+                is_oversell = (running_qty <= 1e-9) or (qty > running_qty + tol)
 
-                if abs(running_qty - qty) < 1e-6:
-                    lots.clear()
-                    if cost_method == "FIFO":
-                        new_running_cost = 0.0
-                        cost_removed = round(prev_running_cost, 4)
-                    else:
-                        cost_removed = round(prev_running_cost, 2)
-                        new_running_cost = round(prev_running_cost - cost_removed, 2)
-                elif cost_method == "FIFO":
-                    rem_to_sell = qty
-                    while rem_to_sell > 1e-9 and lots:
-                        head = lots[0]
-                        if head["qty"] <= rem_to_sell + 1e-9:
-                            rem_to_sell -= head["qty"]
-                            lots.popleft()
-                        else:
-                            frac = rem_to_sell / head["qty"]
-                            part_cost = head["cost"] * frac
-                            head["qty"] -= rem_to_sell
-                            head["cost"] -= part_cost
-                            rem_to_sell = 0.0
-                    new_running_cost = round(sum(lot["cost"] for lot in lots), 4)
-                    cost_removed = round(prev_running_cost - new_running_cost, 4)
-                else:
-                    cost_removed = round(prev_running_cost * sell_ratio, 2)
-                    new_running_cost = round(prev_running_cost - cost_removed, 2)
-
-                gross_proceeds = float(tx.get("Gross_Proceeds", 0.0))
-                if cost_method == "FIFO":
+                if is_oversell:
+                    avail_before = max(0.0, running_qty)
+                    oversell_qty = round(max(0.0, qty - avail_before), 8)
+                    validation_err = (
+                        f"SELL quantity ({qty:.6f}) exceeds available holdings ({avail_before:.6f})."
+                    )
                     net_proceeds = round(gross_proceeds - fee, 4)
-                    realized_pnl = round(net_proceeds - cost_removed, 4)
-                else:
-                    net_proceeds = round(gross_proceeds - fee, 2)
-                    realized_pnl = round(net_proceeds - cost_removed, 2)
-
-                running_qty -= qty
-                running_cost = new_running_cost
-
-                if running_qty < 1e-6:
+                    if avail_before <= 1e-9:
+                        sell_ratio = 0.0
+                        cost_removed = 0.0
+                        realized_pnl = 0.0
+                    else:
+                        valid_frac = avail_before / qty if qty > 0 else 0.0
+                        sell_ratio = 1.0
+                        cost_removed = round(prev_running_cost, 4)
+                        valid_net_proceeds = round(
+                            (gross_proceeds - fee) * valid_frac, 4
+                        )
+                        realized_pnl = round(valid_net_proceeds - cost_removed, 4)
                     running_qty = 0.0
                     running_cost = 0.0
                     lots.clear()
+                    avg_cost_after = avg_cost_before_sale
+                else:
+                    sell_ratio = min(qty / running_qty, 1.0)
+                    is_full_close = abs(running_qty - qty) <= tol
 
-                avg_cost_after = (
-                    running_cost / running_qty
-                    if running_qty > 0
-                    else avg_cost_before_sale
-                )
+                    if is_full_close:
+                        lots.clear()
+                        cost_removed = round(prev_running_cost, 4)
+                        new_running_cost = 0.0
+                    elif cost_method == "FIFO":
+                        rem_to_sell = qty
+                        while rem_to_sell > 1e-9 and lots:
+                            head = lots[0]
+                            if head["qty"] <= rem_to_sell + 1e-9:
+                                rem_to_sell -= head["qty"]
+                                lots.popleft()
+                            else:
+                                frac = rem_to_sell / head["qty"]
+                                part_cost = head["cost"] * frac
+                                head["qty"] -= rem_to_sell
+                                head["cost"] -= part_cost
+                                rem_to_sell = 0.0
+                        new_running_cost = round(sum(lot["cost"] for lot in lots), 4)
+                        cost_removed = round(prev_running_cost - new_running_cost, 4)
+                    else:
+                        cost_removed = round(prev_running_cost * sell_ratio, 4)
+                        new_running_cost = round(prev_running_cost - cost_removed, 4)
+                        if abs(new_running_cost) < 1e-9:
+                            new_running_cost = 0.0
+
+                    net_proceeds = round(gross_proceeds - fee, 4)
+                    realized_pnl = round(net_proceeds - cost_removed, 4)
+
+                    running_qty -= qty
+                    running_cost = new_running_cost
+
+                    if is_full_close or running_qty <= 1e-9:
+                        running_qty = 0.0
+                        running_cost = 0.0
+                        lots.clear()
+
+                    avg_cost_after = (
+                        running_cost / running_qty
+                        if running_qty > 0
+                        else avg_cost_before_sale
+                    )
 
                 entry = {
                     "Date": date_str,
@@ -253,8 +301,14 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     "Note": note,
                     "Cost_Method": cost_method,
                 }
+                if is_oversell:
+                    entry["Oversell_Warning"] = True
+                    entry["Oversell_Qty"] = oversell_qty
+                    entry["Validation_Error"] = validation_err
                 if is_sim:
                     entry["__sim__"] = True
+                if tx_id:
+                    entry["tx_id"] = tx_id
                 processed_list.append(entry)
 
             elif action == "DIVIDEND":
@@ -280,6 +334,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if tx_id:
+                    entry["tx_id"] = tx_id
                 processed_list.append(entry)
 
         processed_dict[ticker] = processed_list
@@ -416,6 +472,8 @@ def run_try_accounting_engine(
                 try_tx["Seq"] = tx["Seq"]
             if tx.get("__sim__"):
                 try_tx["__sim__"] = True
+            if tx.get("tx_id"):
+                try_tx["tx_id"] = tx["tx_id"]
 
             if action == "BUY":
                 if abs_try is not None:
@@ -459,13 +517,15 @@ def run_try_accounting_engine(
                 try_tx["Dividend"] = div_try
                 try_tx["TRY_Amount"] = div_try
             elif action == "DRIP":
-                div_try = (
-                    abs_try
-                    if abs_try is not None
-                    else round(float(tx.get("Dividend", 0.0) or 0.0) * fx_dt, 4)
-                )
+                if abs_try is not None:
+                    div_try = abs_try
+                else:
+                    if is_processed:
+                        div_usd = float(tx.get("Dividend", 0.0) or 0.0) + fee_usd
+                    else:
+                        div_usd = float(tx.get("Dividend", 0.0) or 0.0)
+                    div_try = round(div_usd * fx_dt, 4)
                 try_tx["Dividend"] = div_try
-                try_tx["Fee"] = 0.0
                 try_tx["TRY_Amount"] = div_try
             elif action == "SPLIT":
                 try_tx["Ratio"] = tx.get("Ratio", 1.0)

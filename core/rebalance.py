@@ -1,3 +1,4 @@
+import copy
 import pandas as pd
 
 from config.settings import DEFAULT_USD_TRY_FALLBACK
@@ -100,13 +101,108 @@ def build_cash_entry_for_trade(
     if amt <= 0 or not date_str:
         return None
 
-    return {
+    entry = {
         "Date": date_str,
         "Type": c_type,
         "Currency": ccy,
         "Amount": amt,
         "Note": note,
     }
+    tx_id = (tx_payload or {}).get("tx_id")
+    if tx_id:
+        entry["linked_tx_id"] = str(tx_id)
+    return entry
+
+
+def sync_linked_cash_on_trade_update(
+    cash_ledger: list[dict] | None,
+    ticker: str,
+    old_tx: dict | None,
+    updated_tx: dict | None,
+) -> list[dict]:
+    """Update or remove cash ledger entries linked via linked_tx_id when a trade is edited."""
+    out = copy.deepcopy(cash_ledger or [])
+    tx_id = str(
+        (old_tx or {}).get("tx_id") or (updated_tx or {}).get("tx_id") or ""
+    ).strip()
+    if not tx_id:
+        return out
+
+    upd = dict(updated_tx or {})
+    upd["tx_id"] = tx_id
+    act = str(upd.get("Action", "")).strip().upper()
+    new_list: list[dict] = []
+
+    for entry in out:
+        if not isinstance(entry, dict) or str(entry.get("linked_tx_id") or "").strip() != tx_id:
+            new_list.append(entry)
+            continue
+
+        existing_ccy = str(entry.get("Currency", "USD") or "USD").strip().upper()
+        try_amt_raw = upd.get("TRY_Amount")
+        has_try_amt = False
+        try_amt_val = 0.0
+        if try_amt_raw is not None:
+            try:
+                try_amt_val = abs(float(try_amt_raw))
+                has_try_amt = try_amt_val > 0
+            except (TypeError, ValueError):
+                has_try_amt = False
+
+        if existing_ccy == "TRY" and has_try_amt:
+            ccy = "TRY"
+            gross_inp = try_amt_val
+            try:
+                fee_inp = abs(float(upd.get("Fee_TRY", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                fee_inp = 0.0
+        else:
+            ccy = "USD"
+            try:
+                fee_inp = abs(float(upd.get("Fee", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                fee_inp = 0.0
+            if act == "BUY":
+                raw_g = upd.get("Gross_Amount", upd.get("Total_Cost", 0.0))
+            elif act == "SELL":
+                raw_g = upd.get("Gross_Proceeds", 0.0)
+            elif act == "DIVIDEND":
+                raw_g = upd.get("Dividend", 0.0)
+            else:
+                raw_g = 0.0
+            try:
+                gross_inp = abs(float(raw_g or 0.0))
+            except (TypeError, ValueError):
+                gross_inp = 0.0
+
+        rebuilt = build_cash_entry_for_trade(
+            ticker,
+            upd,
+            input_currency=ccy,
+            gross_input=gross_inp,
+            fee_input=fee_inp,
+        )
+        if rebuilt is not None:
+            new_list.append(rebuilt)
+
+    return new_list
+
+
+def remove_linked_cash_for_trade(
+    cash_ledger: list[dict] | None,
+    deleted_tx: dict | None,
+) -> list[dict]:
+    """Remove cash ledger entries linked via linked_tx_id when a trade is deleted."""
+    out = copy.deepcopy(cash_ledger or [])
+    tx_id = str((deleted_tx or {}).get("tx_id") or "").strip()
+    if not tx_id:
+        return out
+    return [
+        entry
+        for entry in out
+        if not isinstance(entry, dict)
+        or str(entry.get("linked_tx_id") or "").strip() != tx_id
+    ]
 
 
 def compute_exposure_breakdown(
@@ -138,8 +234,12 @@ def compute_exposure_breakdown(
             )
             class_totals[a_cls] = class_totals.get(a_cls, 0.0) + val
 
-            native_ccy = asset_metadata.get(tkr, {}).get("native_currency", "USD")
-            curr_totals[native_ccy] = curr_totals.get(native_ccy, 0.0) + val
+            native_ccy = str(
+                asset_metadata.get(tkr, {}).get("native_currency", "USD") or "USD"
+            ).upper()
+            if native_ccy not in curr_totals:
+                curr_totals[native_ccy] = 0.0
+            curr_totals[native_ccy] += val
 
     usd_cash_disp = float(cash_summary.get("usd_cash", 0.0)) * fx_multiplier
     try_cash_disp = (float(cash_summary.get("try_cash", 0.0)) / fx) * fx_multiplier
@@ -147,12 +247,29 @@ def compute_exposure_breakdown(
 
     if total_cash_disp > 1e-4:
         class_totals["Cash"] = class_totals.get("Cash", 0.0) + total_cash_disp
-    if usd_cash_disp > 1e-4:
-        curr_totals["USD"] += usd_cash_disp
-    if try_cash_disp > 1e-4:
-        curr_totals["TRY"] += try_cash_disp
+        eff_usd_cash = usd_cash_disp
+        eff_try_cash = try_cash_disp
+    else:
+        if usd_cash_disp < 0.0 and try_cash_disp > 0.0:
+            eff_try_cash = try_cash_disp
+            eff_usd_cash = -try_cash_disp
+        elif try_cash_disp < 0.0 and usd_cash_disp > 0.0:
+            eff_usd_cash = usd_cash_disp
+            eff_try_cash = -usd_cash_disp
+        else:
+            eff_usd_cash = 0.0
+            eff_try_cash = 0.0
 
-    total_class_val = sum(v for v in class_totals.values() if v > 0)
+    curr_totals["USD"] += eff_usd_cash
+    curr_totals["TRY"] += eff_try_cash
+    if curr_totals["USD"] < 0.0:
+        curr_totals["TRY"] = max(0.0, curr_totals["TRY"] + curr_totals["USD"])
+        curr_totals["USD"] = 0.0
+    elif curr_totals["TRY"] < 0.0:
+        curr_totals["USD"] = max(0.0, curr_totals["USD"] + curr_totals["TRY"])
+        curr_totals["TRY"] = 0.0
+
+    total_class_val = sum(v for v in class_totals.values() if v > 1e-4)
     class_rows = [
         {
             "Asset Class": k,
@@ -165,7 +282,7 @@ def compute_exposure_breakdown(
         if v > 1e-4
     ]
 
-    total_curr_val = sum(v for v in curr_totals.values() if v > 0)
+    total_curr_val = sum(v for v in curr_totals.values() if v > 1e-4)
     curr_rows = [
         {
             "Currency": k,
@@ -238,14 +355,19 @@ def compute_rebalance_plan(
         eff_tgt_pct = (target_pcts[c] * norm_factor) if target_sum_pct > 0 else 0.0
         tgt_v = target_vals[c]
         drift_pct = cur_pct - eff_tgt_pct
+        action_drift_pct = (
+            ((cur_v / target_total * 100.0) - eff_tgt_pct)
+            if (cash_in > 1e-4 and target_total > 0)
+            else drift_pct
+        )
         delta = deltas[c]
 
         if buy_only:
             action = "BUY" if delta > 0.50 else "ON TARGET"
         else:
-            if delta > 0.50 and abs(drift_pct) >= drift_threshold_pct:
+            if delta > 0.50 and abs(action_drift_pct) >= drift_threshold_pct:
                 action = "BUY"
-            elif delta < -0.50 and abs(drift_pct) >= drift_threshold_pct:
+            elif delta < -0.50 and abs(action_drift_pct) >= drift_threshold_pct:
                 action = "SELL"
             else:
                 action = "ON TARGET"

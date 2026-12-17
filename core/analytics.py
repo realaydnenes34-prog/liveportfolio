@@ -90,89 +90,92 @@ def compute_xirr(
         return None
 
     t_flows = [((dt - d0).days / 365.0, amt) for dt, amt in flows]
+    t_max = max(t_yr for t_yr, _ in t_flows)
+    scale = max(1.0, sum(abs(amt) for _, amt in t_flows))
+    u_max = 500.0
 
-    def _npv(rate: float) -> float:
-        base = 1.0 + rate
-        if base <= 1e-9:
-            return float("inf")
-        total = 0.0
-        for t_yr, amt in t_flows:
-            try:
-                total += amt / (base**t_yr)
-            except OverflowError:
-                return float("inf") if amt > 0 else float("-inf")
-        return total
+    def _g(u: float) -> float:
+        t_ref = 0.0 if u >= 0.0 else t_max
+        return sum(amt * math.exp(-u * (t_yr - t_ref)) for t_yr, amt in t_flows)
 
-    def _dnpv(rate: float) -> float:
-        base = 1.0 + rate
-        if base <= 1e-9:
-            return 0.0
-        total = 0.0
-        for t_yr, amt in t_flows:
-            if t_yr == 0.0:
-                continue
-            try:
-                total -= (t_yr * amt) / (base ** (t_yr + 1.0))
-            except OverflowError:
-                continue
-        return total
+    def _dg(u: float) -> float:
+        t_ref = 0.0 if u >= 0.0 else t_max
+        return -sum(
+            (t_yr - t_ref) * amt * math.exp(-u * (t_yr - t_ref))
+            for t_yr, amt in t_flows
+        )
 
-    # Newton-Raphson with safe bounds
-    rate = 0.15
-    for _ in range(50):
-        f_val = _npv(rate)
+    def _u_to_pct(u: float) -> float | None:
+        if not math.isfinite(u) or abs(u) > u_max:
+            return None
+        try:
+            pct = math.expm1(u) * 100.0
+        except OverflowError:
+            return None
+        return pct if math.isfinite(pct) else None
+
+    # Newton-Raphson in overflow-free log-space u = ln(1 + r)
+    u = 0.1
+    for _ in range(60):
+        f_val = _g(u)
         if not math.isfinite(f_val):
             break
-        if abs(f_val) < 1e-7:
-            return rate * 100.0
-        df_val = _dnpv(rate)
-        if abs(df_val) < 1e-12:
+        if abs(f_val) < 1e-9 * scale:
+            res = _u_to_pct(u)
+            if res is not None:
+                return res
             break
-        next_rate = rate - f_val / df_val
-        if next_rate <= -0.99 or next_rate > 10.0 or not math.isfinite(next_rate):
+        df_val = _dg(u)
+        if not math.isfinite(df_val) or abs(df_val) < 1e-14 * scale:
             break
-        if abs(next_rate - rate) < 1e-8:
-            return next_rate * 100.0
-        rate = next_rate
+        step = f_val / df_val
+        if not math.isfinite(step):
+            break
+        step = max(-10.0, min(10.0, step))
+        next_u = u - step
+        if not math.isfinite(next_u) or abs(next_u) > u_max:
+            break
+        if abs(next_u - u) < 1e-10 and abs(_g(next_u)) < 1e-7 * scale:
+            res = _u_to_pct(next_u)
+            if res is not None:
+                return res
+            break
+        u = next_u
 
-    # Bisection fallback across [-0.99, 10.0]
-    lo, hi = -0.99, 10.0
-    f_lo, f_hi = _npv(lo), _npv(hi)
-    if not (math.isfinite(f_lo) and math.isfinite(f_hi)):
-        # Narrow upper/lower away from singularity
-        lo = -0.95
-        f_lo = _npv(lo)
-    if f_lo * f_hi > 0:
-        # Scan sub-grid for sign change
-        grid = [-0.95 + i * 0.05 for i in range(220)]
-        found = False
-        prev_r = grid[0]
-        prev_f = _npv(prev_r)
-        for r_cand in grid[1:]:
-            cur_f = _npv(r_cand)
-            if math.isfinite(prev_f) and math.isfinite(cur_f) and prev_f * cur_f <= 0:
-                lo, hi = prev_r, r_cand
-                f_lo, f_hi = prev_f, cur_f
-                found = True
+    # Symmetrical bracket scan around u = 0.0 followed by bisection in u-space
+    pos_pts = [
+        0.0, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5, 2.0,
+        3.0, 4.0, 5.0, 7.0, 10.0, 15.0, 25.0, 40.0, 65.0,
+        100.0, 160.0, 250.0, 400.0, 500.0,
+    ]
+    lo = hi = f_lo = f_hi = None
+    for i in range(len(pos_pts) - 1):
+        a, b = pos_pts[i], pos_pts[i + 1]
+        for cand_lo, cand_hi in ((a, b), (-b, -a)):
+            fa, fb = _g(cand_lo), _g(cand_hi)
+            if math.isfinite(fa) and math.isfinite(fb) and fa * fb <= 0:
+                lo, hi, f_lo, f_hi = cand_lo, cand_hi, fa, fb
                 break
-            prev_r, prev_f = r_cand, cur_f
-        if not found:
-            return None
+        if lo is not None:
+            break
+
+    if lo is None:
+        return None
 
     for _ in range(100):
         mid = 0.5 * (lo + hi)
-        f_mid = _npv(mid)
+        f_mid = _g(mid)
         if not math.isfinite(f_mid):
             return None
-        if abs(f_mid) < 1e-7 or (hi - lo) < 1e-8:
-            return mid * 100.0
+        if abs(f_mid) < 1e-9 * scale or (hi - lo) < 1e-11:
+            return _u_to_pct(mid)
         if f_lo * f_mid <= 0:
             hi = mid
         else:
             lo = mid
             f_lo = f_mid
 
-    return 0.5 * (lo + hi) * 100.0
+    return _u_to_pct(0.5 * (lo + hi))
 
 
 def compute_twr_and_risk(
@@ -252,6 +255,7 @@ def compute_twr_and_risk(
                 and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
             ):
                 daily_net_cf.iloc[pos] -= float(tx.get("Dividend", 0.0) or 0.0)
+            # DRIP and SPLIT remain internal portfolio movements (not external cash flows)
 
     total_net = df_history["Total_Net_Profit"].astype(float)
     delta_pnl = total_net.diff()
@@ -261,7 +265,7 @@ def compute_twr_and_risk(
     prev_val = df_history["Active_Value"].astype(float).shift(1).fillna(0.0)
     active_cost = df_history["Active_Cost"].astype(float)
     net_inflow = np.maximum(daily_net_cf.to_numpy(), 0.0)
-    flow_base = prev_val.to_numpy() + net_inflow
+    flow_base = np.maximum(prev_val.to_numpy() + net_inflow, daily_buys.to_numpy())
     cap_base = np.where(
         flow_base >= 1.0,
         flow_base,
@@ -278,9 +282,10 @@ def compute_twr_and_risk(
         out=np.zeros(len(idx), dtype=float),
         where=cap_base >= 1.0,
     )
-    r = np.clip(raw_r, -0.50, 0.50)
+    r = np.clip(np.where(np.isfinite(raw_r), raw_r, 0.0), -0.9999, 100.0)
 
     active_mask = cap_base >= 1.0
+    has_prev_exposure = prev_val.to_numpy() >= 1e-6
     use_try = c_mode == "TRY" and "USDTRY" in df_history.columns
     fx_s = None
     if use_try:
@@ -289,11 +294,12 @@ def compute_twr_and_risk(
         if not cand_fx.isna().any() and len(cand_fx) == len(idx):
             fx_s = cand_fx.astype(float)
             fx_r = fx_s.pct_change().fillna(0.0).to_numpy()
-            r = np.where(
-                active_mask,
-                np.clip((1.0 + r) * (1.0 + fx_r) - 1.0, -0.60, 0.60),
-                0.0,
+            r_try = np.where(
+                active_mask & has_prev_exposure,
+                (1.0 + r) * (1.0 + fx_r) - 1.0,
+                np.where(active_mask, r, 0.0),
             )
+            r = np.clip(np.where(np.isfinite(r_try), r_try, 0.0), -0.9999, 100.0)
 
     wealth = pd.Series(1.0 + r, index=idx).cumprod()
     twr_pct = (wealth - 1.0) * 100.0
@@ -476,7 +482,7 @@ def compute_trade_scorecard(
             action = str(tx.get("Action", "")).upper()
             dt = datetime.strptime(tx["Date"], "%Y-%m-%d").date()
 
-            if action == "BUY" and first_buy_dt is None:
+            if action in ("BUY", "DRIP") and first_buy_dt is None:
                 first_buy_dt = dt
             elif action == "SELL":
                 cost_removed = abs(float(tx.get("Total_Cost", 0.0)))

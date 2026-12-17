@@ -252,11 +252,26 @@ def _build_display_df(
     results_list: list[dict],
     fx_mult: float,
     portfolio_transactions_try: dict | None = None,
+    prev_fx_mult: float | None = None,
 ) -> pd.DataFrame:
     if not results_list:
         return pd.DataFrame(columns=EMPTY_PORTFOLIO_COLUMNS)
 
     df_out = pd.DataFrame(results_list)
+    has_prev_px_col = "_prev_price_usd" in df_out.columns
+    prev_vals_usd: dict = {}
+    if prev_fx_mult is not None and prev_fx_mult > 0 and fx_mult != 1.0:
+        for r_idx, r_data in df_out.iterrows():
+            if str(r_data.get("Status", "")) == "OPEN":
+                if has_prev_px_col and pd.notna(r_data.get("_prev_price_usd")):
+                    prev_vals_usd[r_idx] = float(
+                        r_data.get("Quantity", 0.0) or 0.0
+                    ) * float(r_data.get("_prev_price_usd") or 0.0)
+                else:
+                    prev_vals_usd[r_idx] = float(
+                        r_data.get("Current Value", 0.0) or 0.0
+                    ) - float(r_data.get("Daily P/L", 0.0) or 0.0)
+
     money_cols = [
         "Avg. Cost",
         "Current Price",
@@ -271,6 +286,23 @@ def _build_display_df(
     ]
     for col in money_cols:
         df_out[col] = (df_out[col] * fx_mult).apply(clean_zero)
+
+    if prev_vals_usd and prev_fx_mult is not None and prev_fx_mult > 0 and fx_mult != 1.0:
+        p_fx = float(prev_fx_mult)
+        for r_idx, p_usd in prev_vals_usd.items():
+            cur_val_try = float(df_out.at[r_idx, "Current Value"])
+            prev_val_try = p_usd * p_fx
+            daily_pnl_try = clean_zero(cur_val_try - prev_val_try)
+            daily_chg_try = (
+                clean_zero(((cur_val_try - prev_val_try) / prev_val_try) * 100.0)
+                if prev_val_try > 0
+                else 0.0
+            )
+            df_out.at[r_idx, "Daily P/L"] = daily_pnl_try
+            df_out.at[r_idx, "Daily Change (%)"] = daily_chg_try
+
+    if has_prev_px_col:
+        df_out = df_out.drop(columns=["_prev_price_usd"])
 
     for col in ["52W Low", "52W High"]:
         df_out[col] = df_out[col].apply(
@@ -299,10 +331,20 @@ def _build_display_df(
                 total_qty = sum(float(tx.get("Quantity", 0.0) or 0.0) for tx in try_txs)
                 total_cost_try = sum(float(tx.get("Total_Cost", 0.0) or 0.0) for tx in try_txs)
 
-            total_invested_try = sum(
+            total_invested_buy_try = sum(
                 float(tx.get("Total_Cost", 0.0) or 0.0)
                 for tx in try_txs
-                if float(tx.get("Total_Cost", 0.0) or 0.0) > 0
+                if str(tx.get("Action", "")).upper() == "BUY"
+                and float(tx.get("Total_Cost", 0.0) or 0.0) > 0
+            )
+            total_invested_try = (
+                total_invested_buy_try
+                if total_invested_buy_try > 0
+                else sum(
+                    float(tx.get("Total_Cost", 0.0) or 0.0)
+                    for tx in try_txs
+                    if float(tx.get("Total_Cost", 0.0) or 0.0) > 0
+                )
             )
             realized_try = sum(
                 float(tx.get("Realized_Profit", 0.0) or 0.0) for tx in try_txs
@@ -311,11 +353,6 @@ def _build_display_df(
                 float(tx.get("Dividend", 0.0) or 0.0) for tx in try_txs
             )
             fees_try = sum(float(tx.get("Fee", 0.0) or 0.0) for tx in try_txs)
-            cash_div_try = sum(
-                float(tx.get("Dividend", 0.0) or 0.0)
-                for tx in try_txs
-                if abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
-            )
 
             is_open = str(row.get("Status", "")) == "OPEN" and abs(total_qty) >= 1e-6
             if not is_open:
@@ -323,7 +360,7 @@ def _build_display_df(
                 avg_cost_try = 0.0
                 unreal_try = 0.0
                 unreal_pct_try = 0.0
-                net_ret_try = clean_zero(realized_try + cash_div_try)
+                net_ret_try = clean_zero(realized_try + dividends_try)
             else:
                 avg_cost_try = total_cost_try / total_qty if total_qty > 0 else 0.0
                 cur_val_try = float(df_out.at[row_idx, "Current Value"])
@@ -333,7 +370,7 @@ def _build_display_df(
                     if total_cost_try > 0
                     else 0.0
                 )
-                net_ret_try = clean_zero(unreal_try + realized_try + cash_div_try)
+                net_ret_try = clean_zero(unreal_try + realized_try + dividends_try)
 
             roi_pct_try = clean_zero(
                 (net_ret_try / total_invested_try) * 100.0
@@ -586,9 +623,15 @@ else:
     fx_hist_map = None
     portfolio_transactions_try = None
 
+prev_usd_try_rate = float(
+    market_pulse.get("USDTRY", {}).get("prev_close") or usd_try_rate
+)
 total_tx_count = sum(len(v) for v in portfolio_transactions.values())
 df = _build_display_df(
-    results, fx_multiplier, portfolio_transactions_try=portfolio_transactions_try
+    results,
+    fx_multiplier,
+    portfolio_transactions_try=portfolio_transactions_try,
+    prev_fx_mult=prev_usd_try_rate if is_try_mode else 1.0,
 )
 
 if workspace_mode == "PERSONAL" and st.session_state.get("vault_load_warning"):
@@ -660,6 +703,7 @@ def _render_live_header_fragment() -> None:
     )
     f_statuses = get_market_statuses()
     f_fx_mult = 1.0 if "USD" in settings["base_currency"] else f_fx_rate
+    f_prev_fx = float(f_pulse.get("USDTRY", {}).get("prev_close") or f_fx_rate)
     f_sync_str = datetime.now(TZ_TR).strftime("%H:%M:%S")
     f_txs_try = (
         run_try_accounting_engine(
@@ -672,7 +716,10 @@ def _render_live_header_fragment() -> None:
         else None
     )
     f_df = _build_display_df(
-        f_results, f_fx_mult, portfolio_transactions_try=f_txs_try
+        f_results,
+        f_fx_mult,
+        portfolio_transactions_try=f_txs_try,
+        prev_fx_mult=f_prev_fx if is_try_mode else 1.0,
     )
 
     render_ticker_bar(

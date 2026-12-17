@@ -21,6 +21,7 @@ from data.store import (
     normalize_store_data,
     parse_csv_transactions,
     validate_merged_transactions,
+    validate_store_data,
 )
 from services.workspace import persist_workspace_store
 
@@ -359,40 +360,58 @@ def render_ledger_tab(
                         st.error("No valid transactions could be parsed from this CSV.")
 
                 elif fname.endswith(".json"):
+                    parsed_json = None
                     try:
                         parsed_json = json.loads(raw_bytes.decode("utf-8-sig"))
-                        restored = normalize_store_data(parsed_json)
-                        n_tx = sum(len(v) for v in restored["transactions"].values())
-                        st.success(
-                            f"Valid JSON backup detected ({len(restored['transactions'])} tickers, {n_tx} transactions)."
-                        )
-                        if st.button(
-                            "Restore Portfolio from JSON",
-                            type="primary",
-                            use_container_width=True,
-                            key=f"ledger_restore_btn_{key_ns}",
-                        ):
-                            st.session_state["portfolio_store"] = restored
-                            if str(workspace_mode).upper() == "PERSONAL":
-                                st.session_state["personal_store"] = restored
-                            else:
-                                st.session_state["demo_store"] = restored
-                            ok, msg = persist_workspace_store(
-                                restored,
-                                workspace_mode,
-                                commit_message="Restore portfolio store from JSON backup",
-                            )
-                            st.session_state["store_rev"] = (
-                                int(st.session_state.get("store_rev", store_rev)) + 1
-                            )
-                            st.toast(
-                                f"Portfolio restored ({msg})."
-                                if ok
-                                else f"Restored locally; sync failed ({msg})."
-                            )
-                            st.rerun()
                     except Exception as exc:
                         st.error(f"Invalid JSON backup file: {exc}")
+
+                    if parsed_json is not None:
+                        restored, backup_errs = validate_store_data(parsed_json)
+                        if backup_errs or restored is None:
+                            st.error(
+                                "Invalid JSON backup — restore blocked due to validation errors:"
+                            )
+                            for be in backup_errs[:8]:
+                                st.error(be)
+                        else:
+                            n_tx = sum(len(v) for v in restored["transactions"].values())
+                            st.success(
+                                f"Valid JSON backup detected ({len(restored['transactions'])} tickers, {n_tx} transactions)."
+                            )
+                            if st.button(
+                                "Restore Portfolio from JSON",
+                                type="primary",
+                                use_container_width=True,
+                                key=f"ledger_restore_btn_{key_ns}",
+                            ):
+                                recheck_restored, recheck_errs = validate_store_data(
+                                    parsed_json
+                                )
+                                if recheck_errs or recheck_restored is None:
+                                    st.error(
+                                        "Restore blocked due to backup validation errors."
+                                    )
+                                else:
+                                    st.session_state["portfolio_store"] = recheck_restored
+                                    if str(workspace_mode).upper() == "PERSONAL":
+                                        st.session_state["personal_store"] = recheck_restored
+                                    else:
+                                        st.session_state["demo_store"] = recheck_restored
+                                    ok, msg = persist_workspace_store(
+                                        recheck_restored,
+                                        workspace_mode,
+                                        commit_message="Restore portfolio store from JSON backup",
+                                    )
+                                    st.session_state["store_rev"] = (
+                                        int(st.session_state.get("store_rev", store_rev)) + 1
+                                    )
+                                    st.toast(
+                                        f"Portfolio restored ({msg})."
+                                        if ok
+                                        else f"Restored locally; sync failed ({msg})."
+                                    )
+                                    st.rerun()
 
     st.markdown("---")
     st.markdown(
