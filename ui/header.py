@@ -1,7 +1,7 @@
 import pandas as pd
 import streamlit as st
 
-from config.settings import BENCHMARK_OPTIONS
+from config.settings import BENCHMARK_OPTIONS, RISK_FREE_RATE, RISK_FREE_RATE_TRY
 from core.formatters import PRIVACY_MASK, badge_class, fmt_currency, fmt_money
 
 
@@ -55,6 +55,21 @@ def render_sidebar(
             options=list(BENCHMARK_OPTIONS.keys()),
             key="sb_benchmark_choice",
         )
+
+        if curr_symbol == "₺":
+            rf_try_pct = st.number_input(
+                "TRY Risk-Free Rate (%/yr)",
+                min_value=0.0,
+                max_value=200.0,
+                value=float(RISK_FREE_RATE_TRY * 100.0),
+                step=0.5,
+                format="%.1f",
+                help="Annual TRY risk-free rate (default: 36.0% TCMB 2026 policy rate) used for Sharpe, Sortino, and Alpha in TRY mode.",
+                key="sb_rf_try_pct",
+            )
+            risk_free_rate = float(rf_try_pct) / 100.0
+        else:
+            risk_free_rate = RISK_FREE_RATE
 
         st.markdown("---")
         auto_refresh = st.toggle("Live Market Feed (60s)", value=True, key="sb_auto_refresh")
@@ -117,6 +132,7 @@ def render_sidebar(
         "cost_method": cost_method,
         "privacy_mode": privacy_mode,
         "benchmark_choice": benchmark_choice,
+        "risk_free_rate": risk_free_rate,
         "auto_refresh": auto_refresh,
     }
 

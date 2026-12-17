@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import math
 import threading
 import _strptime  # noqa: F401
 import zoneinfo  # noqa: F401
@@ -23,7 +24,7 @@ from config.settings import (
     NON_YF_TICKERS,
     TROY_OUNCE_TO_GRAM,
 )
-from core.accounting import clean_zero
+from core.accounting import clean_zero, run_try_accounting_engine
 from core.indicators import compute_rsi
 from core.market_hours import get_market_statuses, is_market_active_for_ticker
 from data.store import resolve_ticker_meta
@@ -619,6 +620,44 @@ def _clean_close_series(sub_df: pd.DataFrame) -> pd.Series | None:
     return s
 
 
+@st.cache_data(ttl=3600, max_entries=32, show_spinner=False)
+def fetch_usdtry_history_map(
+    start_date_str: str,
+    cache_nonce: int = 0,
+) -> dict[str, float]:
+    """Fetch cached YYYY-MM-DD -> USD/TRY rate dictionary from start_date_str onward."""
+    _ = cache_nonce
+    start_clean = str(start_date_str or "").strip()[:10]
+    if not start_clean:
+        return {}
+    s_fx = None
+    try:
+        dl = yf.download(
+            "USDTRY=X",
+            start=start_clean,
+            group_by="ticker",
+            threads=False,
+            progress=False,
+        )
+        s_fx = _clean_close_series(_extract_symbol_df(dl, "USDTRY=X"))
+    except Exception:
+        s_fx = None
+    if s_fx is None or s_fx.empty:
+        try:
+            s_fx = _clean_close_series(yf.Ticker("USDTRY=X").history(start=start_clean))
+        except Exception:
+            s_fx = None
+    if s_fx is None or s_fx.empty:
+        return {}
+    out: dict[str, float] = {}
+    for dt, val in s_fx.items():
+        if pd.notna(val):
+            fv = float(val)
+            if math.isfinite(fv) and fv > 0:
+                out[pd.Timestamp(dt).strftime("%Y-%m-%d")] = fv
+    return out
+
+
 @st.cache_data(ttl=3600, max_entries=64, show_spinner=False)
 def fetch_historical_chart_data(
     transactions_dict,
@@ -937,6 +976,84 @@ def fetch_historical_chart_data(
         0.0,
     )
 
+    fx_map_hist: dict[str, float] = {
+        dt.strftime("%Y-%m-%d"): float(val)
+        for dt, val in aligned_usd_fx.items()
+        if pd.notna(val) and float(val) > 0
+    }
+    if usd_hist is not None and not usd_hist.empty:
+        for dt, val in usd_hist.items():
+            if pd.notna(val) and float(val) > 0:
+                fx_map_hist[pd.Timestamp(dt).strftime("%Y-%m-%d")] = float(val)
+
+    hist_method = "WAC"
+    for _tx_lst in transactions_dict.values():
+        if _tx_lst and _tx_lst[0].get("Cost_Method"):
+            hist_method = str(_tx_lst[0]["Cost_Method"])
+            break
+
+    txs_try_hist = run_try_accounting_engine(
+        transactions_dict,
+        method=hist_method,
+        fx_rates=fx_map_hist,
+        fallback_fx=float(aligned_usd_fx.iloc[-1])
+        if not aligned_usd_fx.empty
+        else DEFAULT_USD_TRY_FALLBACK,
+    )
+
+    df_history["Active_Value_TRY"] = df_history["Active_Value"] * df_history["USDTRY"]
+    df_history["Active_Cost_TRY"] = 0.0
+    df_history["Cum_Realized_PnL_TRY"] = 0.0
+    df_history["Cum_Cash_Dividends_TRY"] = 0.0
+
+    for ticker in transactions_dict.keys():
+        if ticker not in df_prices.columns:
+            continue
+        t_try_txs = txs_try_hist.get(ticker, [])
+        if not t_try_txs:
+            continue
+        eod_cost_try: dict[pd.Timestamp, float] = {}
+        for tx in t_try_txs:
+            tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+            rq = float(tx.get("Running_Qty", 0.0) or 0.0)
+            rc = 0.0 if abs(rq) < 1e-6 else float(tx.get("Running_Cost", 0.0) or 0.0)
+            if abs(rc) < 1e-6:
+                rc = 0.0
+            eod_cost_try[tx_dt] = rc
+        s_cost_try = pd.Series(eod_cost_try, dtype=float).sort_index()
+        union_idx_try = df_prices.index.union(s_cost_try.index).sort_values()
+        daily_cost_try = (
+            s_cost_try.reindex(union_idx_try)
+            .ffill()
+            .fillna(0.0)
+            .reindex(df_prices.index)
+        )
+        df_history["Active_Cost_TRY"] += daily_cost_try
+
+    for _tkr, t_try_txs in txs_try_hist.items():
+        for tx in t_try_txs:
+            tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+            mask = df_history.index >= tx_dt
+            rp_try = float(tx.get("Realized_Profit", 0.0) or 0.0)
+            if rp_try != 0.0:
+                df_history.loc[mask, "Cum_Realized_PnL_TRY"] += rp_try
+            if (
+                str(tx.get("Action", "")).upper() == "DIVIDEND"
+                and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
+            ):
+                div_try = float(tx.get("Dividend", 0.0) or 0.0)
+                if div_try != 0.0:
+                    df_history.loc[mask, "Cum_Cash_Dividends_TRY"] += div_try
+
+    df_history["Unrealized_PnL_TRY"] = (
+        df_history["Active_Value_TRY"] - df_history["Active_Cost_TRY"]
+    )
+    df_history["Total_Net_Profit_TRY"] = (
+        df_history["Unrealized_PnL_TRY"]
+        + df_history["Cum_Realized_PnL_TRY"]
+        + df_history["Cum_Cash_Dividends_TRY"]
+    )
+
     if benchmark_ticker and b_hist is not None and not b_hist.empty:
         aligned_b = b_hist.reindex(df_history.index).ffill().bfill()
         if str(benchmark_ticker).upper().endswith(".IS"):
@@ -1153,16 +1270,19 @@ def clear_market_caches(scope: str = "portfolio") -> None:
     if s == "portfolio":
         fetch_portfolio_data.clear()
         fetch_historical_chart_data.clear()
+        fetch_usdtry_history_map.clear()
         clear_tefas_caches()
     elif s == "live":
         fetch_portfolio_data.clear()
         fetch_historical_chart_data.clear()
+        fetch_usdtry_history_map.clear()
         fetch_watchlist_data.clear()
         fetch_ta_history.clear()
         clear_tefas_caches()
     elif s == "all":
         fetch_portfolio_data.clear()
         fetch_historical_chart_data.clear()
+        fetch_usdtry_history_map.clear()
         fetch_watchlist_data.clear()
         fetch_ta_history.clear()
         fetch_instrument_fundamentals.clear()
@@ -1170,4 +1290,5 @@ def clear_market_caches(scope: str = "portfolio") -> None:
     else:
         fetch_portfolio_data.clear()
         fetch_historical_chart_data.clear()
+        fetch_usdtry_history_map.clear()
         clear_tefas_caches()

@@ -11,7 +11,9 @@ from config.settings import (
     BENCHMARK_OPTIONS,
     PLOTLY_CONFIG,
     RISK_FREE_RATE,
+    RISK_FREE_RATE_TRY,
 )
+from core.accounting import run_try_accounting_engine
 from core.analytics import (
     compute_trade_scorecard,
     compute_twr_and_risk,
@@ -45,11 +47,18 @@ def render_performance_tab(
     analytics_bundle: dict | None = None,
     asset_metadata: dict | None = None,
     asset_names: dict | None = None,
+    risk_free_rate: float | None = None,
 ) -> None:
     """Render Tab 2: Institutional TWR/XIRR, Risk/Drawdown, Benchmark Alpha/Beta, Scorecard & Heatmap."""
     meta_map = asset_metadata or ASSET_METADATA
     names_map = asset_names or ASSET_NAMES
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
+    c_mode = "TRY" if curr_symbol == "₺" else "USD"
+    eff_rf = (
+        float(risk_free_rate)
+        if risk_free_rate is not None
+        else (RISK_FREE_RATE_TRY if c_mode == "TRY" else RISK_FREE_RATE)
+    )
 
     if analytics_bundle is not None:
         df_history = analytics_bundle.get("df_history")
@@ -66,33 +75,62 @@ def render_performance_tab(
         st.info("No historical performance data available.")
         return
 
-    active_value_usd = (
-        float(df["Current Value"].sum()) / fx_multiplier
-        if (df is not None and not df.empty and fx_multiplier > 0)
-        else 0.0
-    )
-
     if twr_res is None:
-        c_mode = "TRY" if curr_symbol == "₺" else "USD"
         twr_res = compute_twr_and_risk(
             df_history,
             portfolio_transactions,
-            risk_free_rate=RISK_FREE_RATE,
+            risk_free_rate=eff_rf,
             currency_mode=c_mode,
         )
     series_df = twr_res["series"]
     m = twr_res["metrics"]
     if analytics_bundle is None:
-        fx_hist_arg = (
-            df_history["USDTRY"]
-            if (curr_symbol == "₺" and "USDTRY" in df_history.columns)
-            else None
-        )
-        xirr_pct = compute_xirr(
-            portfolio_transactions, active_value_usd, fx_series=fx_hist_arg
-        )
+        if c_mode == "TRY":
+            fx_map = (
+                {
+                    dt.strftime("%Y-%m-%d"): float(v)
+                    for dt, v in df_history["USDTRY"].items()
+                    if pd.notna(v) and float(v) > 0
+                }
+                if "USDTRY" in df_history.columns
+                else {}
+            )
+            hist_method = "WAC"
+            for _tx_lst in portfolio_transactions.values():
+                if _tx_lst and _tx_lst[0].get("Cost_Method"):
+                    hist_method = str(_tx_lst[0]["Cost_Method"])
+                    break
+            try_txs_fb = run_try_accounting_engine(
+                portfolio_transactions,
+                method=hist_method,
+                fx_rates=fx_map,
+                fallback_fx=fx_multiplier,
+            )
+            active_value_try = (
+                float(df["Current Value"].sum()) if (df is not None and not df.empty) else 0.0
+            )
+            xirr_pct = compute_xirr(try_txs_fb, active_value_try, fx_series=None)
+            if scorecard is None:
+                scorecard = compute_trade_scorecard(
+                    try_txs_fb, names_map, currency="TRY"
+                )
+        else:
+            active_value_usd = (
+                float(df["Current Value"].sum()) / fx_multiplier
+                if (df is not None and not df.empty and fx_multiplier > 0)
+                else 0.0
+            )
+            xirr_pct = compute_xirr(
+                portfolio_transactions, active_value_usd, fx_series=None
+            )
+            if scorecard is None:
+                scorecard = compute_trade_scorecard(
+                    portfolio_transactions, names_map, currency="USD"
+                )
     if scorecard is None:
-        scorecard = compute_trade_scorecard(portfolio_transactions, names_map)
+        scorecard = compute_trade_scorecard(
+            portfolio_transactions, names_map, currency="USD"
+        )
 
     # 1. Institutional Performance & Risk KPI Strip
     twr_cls = badge_class(m["twr_total_pct"])
@@ -117,6 +155,7 @@ def render_performance_tab(
         if m["recovery_days"] is not None
         else f"Current DD: {m['current_drawdown_pct']:.2f}%"
     )
+    rf_disp_pct = m.get("risk_free_rate_pct", eff_rf * 100.0)
 
     risk_kpi_html = "".join(
         [
@@ -124,7 +163,7 @@ def render_performance_tab(
             f'<div class="kpi-card"><div class="kpi-title">Time-Weighted Return (TWR)</div><div class="kpi-value">{m["twr_total_pct"]:+.2f}%</div><div class="kpi-sub {twr_cls}">Annualized: {m["twr_ann_pct"]:+.2f}%</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Money-Weighted (XIRR)</div><div class="kpi-value">{xirr_val_str}</div><div class="kpi-sub {xirr_cls}">Cash-Flow Adjusted IRR</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Max Drawdown</div><div class="kpi-value">{m["max_drawdown_pct"]:.2f}%</div><div class="kpi-sub {dd_cls}">{peak_lbl} &rarr; {trough_lbl}</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">Sharpe / Sortino</div><div class="kpi-value">{m["sharpe_ratio"]:.2f} / {m["sortino_ratio"]:.2f}</div><div class="kpi-sub {sharpe_cls}">Ann. Vol: {m["ann_vol_pct"]:.1f}% &bull; Rf 4.0%</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Sharpe / Sortino</div><div class="kpi-value">{m["sharpe_ratio"]:.2f} / {m["sortino_ratio"]:.2f}</div><div class="kpi-sub {sharpe_cls}">Ann. Vol: {m["ann_vol_pct"]:.1f}% &bull; Rf {rf_disp_pct:.1f}%</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Realized Win Rate</div><div class="kpi-value">{scorecard["win_rate_pct"]:.1f}%</div><div class="kpi-sub {wr_cls}">{scorecard["wins"]}W / {scorecard["losses"]}L &bull; Avg {scorecard["avg_holding_days"]:.0f}d</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Profit Factor</div><div class="kpi-value">{pf_str}</div><div class="kpi-sub {pf_cls}">Payoff Ratio: {scorecard["payoff_ratio"]:.2f}x</div></div>',
             "</div>",
@@ -145,7 +184,7 @@ def render_performance_tab(
     if curr_symbol == "₺":
         if has_hist_fx:
             notes.append(
-                "TRY mode uses daily historical USD/TRY rates across Portfolio Value, Cost Basis, TWR, XIRR, Benchmark, and Monthly Net Return Heatmap."
+                "TRY mode uses recorded historical TRY amounts and daily historical USD/TRY rates across Cost Basis, Profit, TWR, XIRR, Benchmark, and Monthly Net Return Heatmap."
             )
         else:
             notes.append(
@@ -171,6 +210,10 @@ def render_performance_tab(
             ]
             spread = m["relative_spread_pct"] or 0.0
             bench_tot = m["benchmark_total_pct"] or 0.0
+            bench_ann = m.get("benchmark_ann_pct")
+            bench_sub_txt = (
+                f"Ann: {bench_ann:+.2f}%" if bench_ann is not None else "Same Timeline"
+            )
             beta_val = m["beta"] if m["beta"] is not None else 0.0
             alpha_val = m["alpha_ann_pct"] if m["alpha_ann_pct"] is not None else 0.0
 
@@ -181,7 +224,7 @@ def render_performance_tab(
                 [
                     '<div class="benchmark-strip">',
                     f'<div class="bench-item"><span class="bench-lbl">Portfolio TWR</span><span class="bench-val">{m["twr_total_pct"]:+.2f}%</span><span class="bench-sub">Ann: {m["twr_ann_pct"]:+.2f}%</span></div>',
-                    f'<div class="bench-item"><span class="bench-lbl">{html.escape(benchmark_choice)}</span><span class="bench-val">{bench_tot:+.2f}%</span><span class="bench-sub">Same Timeline</span></div>',
+                    f'<div class="bench-item"><span class="bench-lbl">{html.escape(benchmark_choice)}</span><span class="bench-val">{bench_tot:+.2f}%</span><span class="bench-sub">{bench_sub_txt}</span></div>',
                     f'<div class="bench-item"><span class="bench-lbl">Excess Return (Spread)</span><span class="bench-val {spread_cls}">{spread:+.2f}%</span><span class="bench-sub">{"Outperformance" if spread >= 0 else "Underperformance"}</span></div>',
                     f'<div class="bench-item"><span class="bench-lbl">Beta / Ann. Alpha</span><span class="bench-val {alpha_cls}">{beta_val:.2f} / {alpha_val:+.2f}%</span><span class="bench-sub">Calmar: {m["calmar_ratio"]:.2f}</span></div>',
                     "</div>",
@@ -273,22 +316,25 @@ def render_performance_tab(
             best_name = html.escape(_short_name(best["ticker"], best["asset"]))
             worst_name = html.escape(_short_name(worst["ticker"], worst["asset"]))
 
+            sc_ccy = str(scorecard.get("currency", "USD")).upper()
+            sc_mult = 1.0 if sc_ccy == c_mode else fx_multiplier
+
             best_val_str = (
-                f"{fmt_currency(best['pnl_usd'] * fx_multiplier, curr_symbol, privacy_mode)} "
+                f"{fmt_currency(best['pnl_usd'] * sc_mult, curr_symbol, privacy_mode)} "
                 f"({best['roi_pct']:+.1f}%)"
             )
             worst_val_str = (
-                f"{fmt_currency(worst['pnl_usd'] * fx_multiplier, curr_symbol, privacy_mode)} "
+                f"{fmt_currency(worst['pnl_usd'] * sc_mult, curr_symbol, privacy_mode)} "
                 f"({worst['roi_pct']:+.1f}%)"
             )
             avg_win_str = (
-                f"{fmt_currency(scorecard['avg_win_usd'] * fx_multiplier, curr_symbol, privacy_mode)} "
+                f"{fmt_currency(scorecard['avg_win_usd'] * sc_mult, curr_symbol, privacy_mode)} "
                 f"({scorecard['avg_win_pct']:+.1f}%)"
             )
             avg_loss_amt = (
                 PRIVACY_MASK
                 if privacy_mode
-                else f"-{curr_symbol}{scorecard['avg_loss_usd'] * fx_multiplier:,.2f}"
+                else f"-{curr_symbol}{scorecard['avg_loss_usd'] * sc_mult:,.2f}"
             )
             avg_loss_str = f"{avg_loss_amt} ({scorecard['avg_loss_pct']:+.1f}%)"
 
@@ -348,7 +394,7 @@ def render_performance_tab(
                 trades_df["PnL_Str"] = [
                     PRIVACY_MASK
                     if privacy_mode
-                    else fmt_currency(p * fx_multiplier, curr_symbol)
+                    else fmt_currency(p * sc_mult, curr_symbol)
                     for p in trades_df["pnl_usd"]
                 ]
                 bar_colors = [
@@ -397,8 +443,17 @@ def render_performance_tab(
                 st.plotly_chart(fig_sc, use_container_width=True, config=PLOTLY_CONFIG)
 
     # 5. Cumulative Net Profit
-    has_hist_fx = curr_symbol == "₺" and "USDTRY" in df_history.columns
-    if has_hist_fx:
+    has_try_cols = (
+        curr_symbol == "₺"
+        and "Total_Net_Profit_TRY" in df_history.columns
+        and "Active_Value_TRY" in df_history.columns
+        and "Active_Cost_TRY" in df_history.columns
+    )
+    if has_try_cols:
+        profit_series = df_history["Total_Net_Profit_TRY"].astype(float).dropna()
+        val_series = df_history["Active_Value_TRY"].astype(float).dropna()
+        cost_series = df_history["Active_Cost_TRY"].astype(float).dropna()
+    elif curr_symbol == "₺" and "USDTRY" in df_history.columns:
         hist_fx = (
             pd.to_numeric(df_history["USDTRY"], errors="coerce")
             .where(lambda s: s > 0, np.nan)
@@ -411,7 +466,6 @@ def render_performance_tab(
         val_series = (df_history["Active_Value"] * hist_fx).dropna()
         cost_series = (df_history["Active_Cost"] * hist_fx).dropna()
     else:
-        hist_fx = None
         profit_series = (df_history["Total_Net_Profit"] * fx_multiplier).dropna()
         val_series = (df_history["Active_Value"] * fx_multiplier).dropna()
         cost_series = (df_history["Active_Cost"] * fx_multiplier).dropna()
@@ -469,15 +523,13 @@ def render_performance_tab(
     )
 
     # 7. Monthly Net Return Heatmap
-    if hist_fx is not None:
-        usd_net = df_history["Total_Net_Profit"].astype(float)
-        daily_delta_usd = usd_net.diff()
-        daily_delta_usd.iloc[0] = usd_net.iloc[0]
-        monthly_delta = (daily_delta_usd.fillna(0.0) * hist_fx).resample("ME").sum()
-    else:
-        monthly_cum = (df_history["Total_Net_Profit"] * fx_multiplier).resample("ME").last()
+    if not profit_series.empty:
+        monthly_cum = profit_series.resample("ME").last().dropna()
         monthly_delta = monthly_cum.diff()
-        monthly_delta.iloc[0] = monthly_cum.iloc[0]
+        if not monthly_delta.empty:
+            monthly_delta.iloc[0] = monthly_cum.iloc[0]
+    else:
+        monthly_delta = pd.Series(dtype=float)
 
     df_hm = pd.DataFrame(
         {

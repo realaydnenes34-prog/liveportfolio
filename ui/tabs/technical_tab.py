@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_METADATA, ASSET_NAMES, NON_YF_TICKERS, TA_SUPPORTED_TICKERS
-from core.accounting import clean_zero
+from core.accounting import clean_zero, run_try_accounting_engine
 from core.analytics import build_ta_trade_markers
 from core.formatters import PRIVACY_MASK, apply_table_styles, style_pnl_cells, style_tx_type
 from core.indicators import (
@@ -50,6 +50,7 @@ def render_technical_tab(
     manual_tickers: set[str] | None = None,
     workspace_mode: str = "DEMO",
     cache_nonce: int = 0,
+    portfolio_transactions_try: dict | None = None,
 ) -> None:
     """Render Tab 3: Pro Technical Analysis Terminal with Distinct BUY / DRIP / SELL Markers."""
     st.markdown("#### Live Market & Technical Analysis Terminal")
@@ -301,8 +302,46 @@ def render_technical_tab(
         ta_avg_cost = None
         if not open_match.empty:
             pos_row = open_match.iloc[0]
-            avg_usd = float(pos_row["Avg. Cost"]) / fx_multiplier if fx_multiplier > 0 else 0.0
-            ta_avg_cost = avg_usd * usd_try_rate if ta_curr_symbol == "₺" else avg_usd
+            tkr_txs = portfolio_transactions.get(selected_ta_ticker, [])
+            if ta_curr_symbol == "₺":
+                if (
+                    portfolio_transactions_try is not None
+                    and portfolio_transactions_try.get(selected_ta_ticker)
+                ):
+                    ta_avg_cost = float(
+                        portfolio_transactions_try[selected_ta_ticker][-1].get(
+                            "Running_Avg_Cost", 0.0
+                        )
+                        or 0.0
+                    )
+                elif tkr_txs:
+                    ta_method = str(tkr_txs[0].get("Cost_Method", "WAC"))
+                    ta_try_fb = run_try_accounting_engine(
+                        {selected_ta_ticker: tkr_txs},
+                        method=ta_method,
+                        fallback_fx=usd_try_rate,
+                    ).get(selected_ta_ticker, [])
+                    ta_avg_cost = (
+                        float(ta_try_fb[-1].get("Running_Avg_Cost", 0.0) or 0.0)
+                        if ta_try_fb
+                        else 0.0
+                    )
+                else:
+                    avg_usd = (
+                        float(pos_row["Avg. Cost"]) / fx_multiplier
+                        if fx_multiplier > 0
+                        else 0.0
+                    )
+                    ta_avg_cost = avg_usd * usd_try_rate
+            else:
+                if tkr_txs and "Running_Avg_Cost" in tkr_txs[-1]:
+                    ta_avg_cost = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
+                else:
+                    ta_avg_cost = (
+                        float(pos_row["Avg. Cost"]) / fx_multiplier
+                        if fx_multiplier > 0
+                        else 0.0
+                    )
             unreal_pct = float(pos_row["Unrealized P/L (%)"])
             pos_cls = "pos" if unreal_pct > 1e-4 else ("neg" if unreal_pct < -1e-4 else "")
             if privacy_mode:
@@ -542,6 +581,17 @@ def render_technical_tab(
         # Collapsible per-instrument Execution & DRIP Log
         if selected_ta_ticker in portfolio_transactions:
             txs = portfolio_transactions[selected_ta_ticker]
+            use_try_log = (
+                curr_symbol == "₺"
+                and portfolio_transactions_try is not None
+                and selected_ta_ticker in portfolio_transactions_try
+            )
+            log_txs = (
+                portfolio_transactions_try[selected_ta_ticker]
+                if use_try_log and portfolio_transactions_try is not None
+                else txs
+            )
+            log_mult = 1.0 if use_try_log else fx_multiplier
             with st.expander(
                 f"Instrument Execution & DRIP History ({len(txs)} entries)",
                 expanded=False,
@@ -550,7 +600,7 @@ def render_technical_tab(
                 pnl_col = f"Realized P/L ({curr_symbol})"
                 div_col = f"Dividend / DRIP ({curr_symbol})"
                 log_rows = []
-                for tx in reversed(txs):
+                for tx in reversed(log_txs):
                     act = str(tx.get("Action", "BUY")).upper()
                     if act == "DRIP":
                         act_lbl = "DRIP (DIV REINVEST)"
@@ -564,12 +614,12 @@ def render_technical_tab(
 
                     qty_v = clean_zero(float(tx.get("Quantity", 0.0)))
                     avg_v = clean_zero(
-                        float(tx.get("Running_Avg_Cost", 0.0)) * fx_multiplier
+                        float(tx.get("Running_Avg_Cost", 0.0)) * log_mult
                     )
                     pnl_v = clean_zero(
-                        float(tx.get("Realized_Profit", 0.0)) * fx_multiplier
+                        float(tx.get("Realized_Profit", 0.0)) * log_mult
                     )
-                    div_v = clean_zero(float(tx.get("Dividend", 0.0)) * fx_multiplier)
+                    div_v = clean_zero(float(tx.get("Dividend", 0.0)) * log_mult)
 
                     log_rows.append(
                         {

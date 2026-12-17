@@ -4,6 +4,7 @@ from services.market_data import (
     fetch_instrument_fundamentals,
     fetch_portfolio_data,
     fetch_ta_history,
+    fetch_usdtry_history_map,
     fetch_watchlist_data,
 )
 from services.workspace import (
@@ -26,6 +27,7 @@ __all__ = [
     "fetch_instrument_fundamentals",
     "fetch_portfolio_data",
     "fetch_ta_history",
+    "fetch_usdtry_history_map",
     "fetch_watchlist_data",
     "get_configured_passcode",
     "get_configured_passcode_hash",

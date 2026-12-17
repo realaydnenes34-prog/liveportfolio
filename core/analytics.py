@@ -3,7 +3,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from config.settings import RISK_FREE_RATE
+from config.settings import RISK_FREE_RATE, RISK_FREE_RATE_TRY
 
 
 def compute_xirr(
@@ -178,10 +178,19 @@ def compute_xirr(
 def compute_twr_and_risk(
     df_history: pd.DataFrame,
     portfolio_transactions: dict,
-    risk_free_rate: float = RISK_FREE_RATE,
+    risk_free_rate: float | None = None,
     currency_mode: str = "USD",
 ) -> dict:
     """Compute cash-flow-adjusted daily TWR series, drawdown, Sharpe, Sortino, and Benchmark Alpha/Beta."""
+    c_mode = str(currency_mode or "USD").strip().upper()
+    eff_rf = (
+        float(risk_free_rate)
+        if risk_free_rate is not None
+        else (RISK_FREE_RATE_TRY if c_mode == "TRY" else RISK_FREE_RATE)
+    )
+    if not math.isfinite(eff_rf):
+        eff_rf = RISK_FREE_RATE_TRY if c_mode == "TRY" else RISK_FREE_RATE
+
     empty_metrics = {
         "twr_total_pct": 0.0,
         "twr_ann_pct": 0.0,
@@ -198,8 +207,10 @@ def compute_twr_and_risk(
         "beta": None,
         "alpha_ann_pct": None,
         "benchmark_total_pct": None,
+        "benchmark_ann_pct": None,
         "relative_spread_pct": None,
         "active_days": 0,
+        "risk_free_rate_pct": round(eff_rf * 100.0, 4),
     }
     if df_history is None or df_history.empty:
         return {"series": pd.DataFrame(), "metrics": empty_metrics}
@@ -261,14 +272,16 @@ def compute_twr_and_risk(
         ),
     )
 
-    raw_r = np.where(cap_base >= 1.0, delta_pnl.to_numpy() / cap_base, 0.0)
+    raw_r = np.divide(
+        delta_pnl.to_numpy(),
+        cap_base,
+        out=np.zeros(len(idx), dtype=float),
+        where=cap_base >= 1.0,
+    )
     r = np.clip(raw_r, -0.50, 0.50)
 
     active_mask = cap_base >= 1.0
-    use_try = (
-        str(currency_mode or "USD").strip().upper() == "TRY"
-        and "USDTRY" in df_history.columns
-    )
+    use_try = c_mode == "TRY" and "USDTRY" in df_history.columns
     fx_s = None
     if use_try:
         cand_fx = pd.to_numeric(df_history["USDTRY"], errors="coerce")
@@ -288,19 +301,22 @@ def compute_twr_and_risk(
     drawdown_pct = ((wealth / running_peak) - 1.0) * 100.0
 
     return_mask = active_mask.copy()
+    full_mask = np.ones(len(idx), dtype=bool)
     if len(idx) > 1 and prev_val.iloc[0] == 0.0 and abs(r[0]) < 1e-12:
         return_mask[0] = False
+        full_mask[0] = False
 
-    r_active = r[return_mask]
-    n_active = int(len(r_active))
+    n_active = int(return_mask.sum())
+    r_full = r[full_mask]
+    n_full = int(len(r_full))
+    total_span_days = int((idx[-1] - idx[0]).days) if len(idx) >= 2 else 0
+    is_annualized = total_span_days >= 30
+    years = (total_span_days / 365.25) if total_span_days > 0 else 0.0
 
     obs_per_year = 252.0
-    if n_active >= 20:
-        active_dates = idx[return_mask]
-        span_days = int((active_dates[-1] - active_dates[0]).days)
-        if span_days >= 30:
-            density = float(n_active) / (span_days / 365.25)
-            obs_per_year = min(261.0, max(252.0, density))
+    if is_annualized and n_full >= 20 and years > 0:
+        density = float(n_full) / years
+        obs_per_year = min(261.0, max(252.0, density))
 
     max_dd_pct = float(drawdown_pct.min())
     current_dd_pct = float(drawdown_pct.iloc[-1])
@@ -320,20 +336,27 @@ def compute_twr_and_risk(
 
     twr_total_pct = float(twr_pct.iloc[-1])
     final_wealth = float(wealth.iloc[-1])
-    if n_active >= 20 and final_wealth > 0:
-        twr_ann_pct = ((final_wealth ** (obs_per_year / n_active)) - 1.0) * 100.0
+    if is_annualized and years > 0:
+        if final_wealth > 0:
+            twr_ann_pct = ((final_wealth ** (1.0 / years)) - 1.0) * 100.0
+        else:
+            twr_ann_pct = -100.0
     else:
         twr_ann_pct = twr_total_pct
 
     ann_vol_pct = (
-        float(np.std(r_active, ddof=1) * np.sqrt(obs_per_year) * 100.0)
-        if n_active >= 2
+        float(np.std(r_full, ddof=1) * np.sqrt(obs_per_year) * 100.0)
+        if n_full >= 2
         else 0.0
     )
 
-    rf_daily = risk_free_rate / obs_per_year
-    excess_daily = r_active - rf_daily
-    if n_active >= 2:
+    rf_daily = (
+        ((1.0 + eff_rf) ** (1.0 / obs_per_year) - 1.0)
+        if eff_rf > -1.0
+        else (eff_rf / obs_per_year)
+    )
+    excess_daily = r_full - rf_daily
+    if n_full >= 2:
         ex_std = float(np.std(excess_daily, ddof=1))
         sharpe = (
             float((np.mean(excess_daily) / ex_std) * np.sqrt(obs_per_year))
@@ -364,6 +387,7 @@ def compute_twr_and_risk(
     beta = None
     alpha_ann_pct = None
     benchmark_total_pct = None
+    benchmark_ann_pct = None
     relative_spread_pct = None
 
     if "Benchmark (%)" in df_history.columns and not df_history["Benchmark (%)"].dropna().empty:
@@ -376,28 +400,41 @@ def compute_twr_and_risk(
         series_df["Benchmark_Pct"] = bench_pct
         b_r = bench_wealth.pct_change().fillna(0.0).to_numpy()
 
-        b_active = b_r[return_mask]
-        if len(b_active) >= 2:
-            var_b = float(np.var(b_active, ddof=1))
+        final_b_wealth = float(bench_wealth.iloc[-1])
+        if is_annualized and years > 0:
+            if final_b_wealth > 0:
+                bench_ann_pct = ((final_b_wealth ** (1.0 / years)) - 1.0) * 100.0
+            else:
+                bench_ann_pct = -100.0
+        else:
+            bench_ann_pct = float(bench_pct.iloc[-1])
+
+        b_full = b_r[full_mask]
+        if len(b_full) >= 2:
+            var_b = float(np.var(b_full, ddof=1))
             beta = (
-                float(np.cov(r_active, b_active, ddof=1)[0, 1] / var_b)
+                float(np.cov(r_full, b_full, ddof=1)[0, 1] / var_b)
                 if var_b > 1e-12
                 else 0.0
             )
-            final_b_wealth = float(bench_wealth.iloc[-1])
-            if n_active >= 20 and final_b_wealth > 0:
-                bench_ann_pct = (
-                    (final_b_wealth ** (obs_per_year / n_active)) - 1.0
-                ) * 100.0
+            if is_annualized:
+                rf_for_alpha_pct = eff_rf * 100.0
             else:
-                bench_ann_pct = float(bench_pct.iloc[-1])
-            rf_pct = risk_free_rate * 100.0
-            alpha_ann_pct = twr_ann_pct - (rf_pct + beta * (bench_ann_pct - rf_pct))
+                period_years = max(total_span_days, 1) / 365.25
+                rf_for_alpha_pct = (
+                    (((1.0 + eff_rf) ** period_years) - 1.0) * 100.0
+                    if eff_rf > -1.0
+                    else (eff_rf * period_years * 100.0)
+                )
+            alpha_ann_pct = twr_ann_pct - (
+                rf_for_alpha_pct + beta * (bench_ann_pct - rf_for_alpha_pct)
+            )
         else:
             beta = 0.0
             alpha_ann_pct = 0.0
 
         benchmark_total_pct = float(bench_pct.iloc[-1])
+        benchmark_ann_pct = bench_ann_pct
         relative_spread_pct = twr_total_pct - benchmark_total_pct
 
     metrics = {
@@ -416,14 +453,21 @@ def compute_twr_and_risk(
         "beta": beta,
         "alpha_ann_pct": alpha_ann_pct,
         "benchmark_total_pct": benchmark_total_pct,
+        "benchmark_ann_pct": benchmark_ann_pct,
         "relative_spread_pct": relative_spread_pct,
         "active_days": n_active,
+        "risk_free_rate_pct": round(eff_rf * 100.0, 4),
     }
     return {"series": series_df, "metrics": metrics}
 
 
-def compute_trade_scorecard(portfolio_transactions: dict, asset_names: dict) -> dict:
+def compute_trade_scorecard(
+    portfolio_transactions: dict,
+    asset_names: dict,
+    currency: str = "USD",
+) -> dict:
     """Compute realized win rate, profit factor, payoff ratio, holding period, and best/worst trades."""
+    ccy_norm = str(currency or "USD").strip().upper()
     trades = []
 
     for ticker, txs in portfolio_transactions.items():
@@ -457,6 +501,7 @@ def compute_trade_scorecard(portfolio_transactions: dict, asset_names: dict) -> 
     total_sells = len(trades)
     if total_sells == 0:
         return {
+            "currency": ccy_norm,
             "total_sells": 0,
             "wins": 0,
             "losses": 0,
@@ -505,6 +550,7 @@ def compute_trade_scorecard(portfolio_transactions: dict, asset_names: dict) -> 
 
     trades_sorted = sorted(trades, key=lambda t: t["date"])
     return {
+        "currency": ccy_norm,
         "total_sells": total_sells,
         "wins": len(wins),
         "losses": len(losses),

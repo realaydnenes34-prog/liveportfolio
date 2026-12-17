@@ -105,9 +105,14 @@ with _get_reload_lock():
                 DEFAULT_WATCHLIST,
                 NON_YF_TICKERS,
                 RISK_FREE_RATE,
+                RISK_FREE_RATE_TRY,
                 TZ_TR,
             )
-            from core.accounting import clean_zero, run_accounting_engine
+            from core.accounting import (
+                clean_zero,
+                run_accounting_engine,
+                run_try_accounting_engine,
+            )
             from core.analytics import compute_trade_scorecard, compute_twr_and_risk, compute_xirr
             from core.market_hours import get_market_statuses
             from core.rebalance import compute_cash_balances
@@ -116,6 +121,7 @@ with _get_reload_lock():
             from services.market_data import (
                 fetch_historical_chart_data,
                 fetch_portfolio_data,
+                fetch_usdtry_history_map,
             )
             from services.workspace import (
                 authenticate_passcode,
@@ -242,7 +248,11 @@ def _render_nav_pills(
     )
 
 
-def _build_display_df(results_list: list[dict], fx_mult: float) -> pd.DataFrame:
+def _build_display_df(
+    results_list: list[dict],
+    fx_mult: float,
+    portfolio_transactions_try: dict | None = None,
+) -> pd.DataFrame:
     if not results_list:
         return pd.DataFrame(columns=EMPTY_PORTFOLIO_COLUMNS)
 
@@ -275,6 +285,72 @@ def _build_display_df(results_list: list[dict], fx_mult: float) -> pd.DataFrame:
             if isinstance(arr, list)
             else None
         )
+
+    if portfolio_transactions_try is not None:
+        for row_idx, row in df_out.iterrows():
+            tkr = str(row["Ticker"])
+            try_txs = portfolio_transactions_try.get(tkr)
+            if not try_txs:
+                continue
+            if "Running_Qty" in try_txs[-1] and "Running_Cost" in try_txs[-1]:
+                total_qty = float(try_txs[-1]["Running_Qty"])
+                total_cost_try = float(try_txs[-1]["Running_Cost"])
+            else:
+                total_qty = sum(float(tx.get("Quantity", 0.0) or 0.0) for tx in try_txs)
+                total_cost_try = sum(float(tx.get("Total_Cost", 0.0) or 0.0) for tx in try_txs)
+
+            total_invested_try = sum(
+                float(tx.get("Total_Cost", 0.0) or 0.0)
+                for tx in try_txs
+                if float(tx.get("Total_Cost", 0.0) or 0.0) > 0
+            )
+            realized_try = sum(
+                float(tx.get("Realized_Profit", 0.0) or 0.0) for tx in try_txs
+            )
+            dividends_try = sum(
+                float(tx.get("Dividend", 0.0) or 0.0) for tx in try_txs
+            )
+            fees_try = sum(float(tx.get("Fee", 0.0) or 0.0) for tx in try_txs)
+            cash_div_try = sum(
+                float(tx.get("Dividend", 0.0) or 0.0)
+                for tx in try_txs
+                if abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
+            )
+
+            is_open = str(row.get("Status", "")) == "OPEN" and abs(total_qty) >= 1e-6
+            if not is_open:
+                total_cost_try = 0.0
+                avg_cost_try = 0.0
+                unreal_try = 0.0
+                unreal_pct_try = 0.0
+                net_ret_try = clean_zero(realized_try + cash_div_try)
+            else:
+                avg_cost_try = total_cost_try / total_qty if total_qty > 0 else 0.0
+                cur_val_try = float(df_out.at[row_idx, "Current Value"])
+                unreal_try = clean_zero(cur_val_try - total_cost_try)
+                unreal_pct_try = clean_zero(
+                    (unreal_try / total_cost_try) * 100.0
+                    if total_cost_try > 0
+                    else 0.0
+                )
+                net_ret_try = clean_zero(unreal_try + realized_try + cash_div_try)
+
+            roi_pct_try = clean_zero(
+                (net_ret_try / total_invested_try) * 100.0
+                if total_invested_try > 0
+                else 0.0
+            )
+
+            df_out.at[row_idx, "Avg. Cost"] = clean_zero(avg_cost_try)
+            df_out.at[row_idx, "Total Cost"] = clean_zero(total_cost_try)
+            df_out.at[row_idx, "Unrealized P/L"] = unreal_try
+            df_out.at[row_idx, "Unrealized P/L (%)"] = unreal_pct_try
+            df_out.at[row_idx, "Realized P/L"] = clean_zero(realized_try)
+            df_out.at[row_idx, "Dividends"] = clean_zero(dividends_try)
+            df_out.at[row_idx, "Fees & Tax"] = clean_zero(fees_try)
+            df_out.at[row_idx, "Total Net Return"] = net_ret_try
+            df_out.at[row_idx, "Total ROI (%)"] = roi_pct_try
+
     return df_out
 
 
@@ -288,6 +364,8 @@ def _build_analytics_bundle(
     asset_names: dict | None = None,
     cache_nonce: int = 0,
     curr_symbol: str = "$",
+    risk_free_rate: float | None = None,
+    portfolio_transactions_try: dict | None = None,
 ) -> dict:
     """Compute historical series, TWR/risk metrics, XIRR, and scorecard on demand."""
     selected_b_ticker = BENCHMARK_OPTIONS.get(benchmark_choice)
@@ -299,33 +377,58 @@ def _build_analytics_bundle(
         cache_nonce=cache_nonce,
     )
     c_mode = "TRY" if curr_symbol == "₺" else "USD"
-    fx_hist_series = (
-        df_history["USDTRY"]
-        if (
-            c_mode == "TRY"
-            and df_history is not None
-            and not df_history.empty
-            and "USDTRY" in df_history.columns
-        )
-        else None
+    eff_rf = (
+        float(risk_free_rate)
+        if risk_free_rate is not None
+        else (RISK_FREE_RATE_TRY if c_mode == "TRY" else RISK_FREE_RATE)
     )
     twr_res = compute_twr_and_risk(
         df_history,
         portfolio_transactions,
-        risk_free_rate=RISK_FREE_RATE,
+        risk_free_rate=eff_rf,
         currency_mode=c_mode,
     )
-    active_value_usd = (
-        float(df["Current Value"].sum()) / fx_multiplier
-        if (df is not None and not df.empty and fx_multiplier > 0)
-        else 0.0
-    )
-    xirr_pct = compute_xirr(
-        portfolio_transactions, active_value_usd, fx_series=fx_hist_series
-    )
-    scorecard = compute_trade_scorecard(
-        portfolio_transactions, asset_names or ASSET_NAMES
-    )
+    if c_mode == "TRY":
+        if portfolio_transactions_try is not None:
+            try_txs_eff = portfolio_transactions_try
+        else:
+            fx_map = {}
+            if df_history is not None and not df_history.empty and "USDTRY" in df_history.columns:
+                fx_map = {
+                    dt.strftime("%Y-%m-%d"): float(v)
+                    for dt, v in df_history["USDTRY"].items()
+                    if pd.notna(v) and float(v) > 0
+                }
+            hist_method = "WAC"
+            for _tx_lst in portfolio_transactions.values():
+                if _tx_lst and _tx_lst[0].get("Cost_Method"):
+                    hist_method = str(_tx_lst[0]["Cost_Method"])
+                    break
+            try_txs_eff = run_try_accounting_engine(
+                portfolio_transactions,
+                method=hist_method,
+                fx_rates=fx_map,
+                fallback_fx=fx_multiplier,
+            )
+        active_value_try = (
+            float(df["Current Value"].sum()) if (df is not None and not df.empty) else 0.0
+        )
+        xirr_pct = compute_xirr(try_txs_eff, active_value_try, fx_series=None)
+        scorecard = compute_trade_scorecard(
+            try_txs_eff, asset_names or ASSET_NAMES, currency="TRY"
+        )
+    else:
+        active_value_usd = (
+            float(df["Current Value"].sum()) / fx_multiplier
+            if (df is not None and not df.empty and fx_multiplier > 0)
+            else 0.0
+        )
+        xirr_pct = compute_xirr(
+            portfolio_transactions, active_value_usd, fx_series=None
+        )
+        scorecard = compute_trade_scorecard(
+            portfolio_transactions, asset_names or ASSET_NAMES, currency="USD"
+        )
     return {
         "df_history": df_history,
         "twr_res": twr_res,
@@ -457,8 +560,36 @@ results, errors, usd_try_rate, market_pulse = fetch_portfolio_data(
     cache_nonce=market_cache_nonce,
 )
 fx_multiplier = 1.0 if "USD" in settings["base_currency"] else usd_try_rate
+is_try_mode = curr_symbol == "₺"
+if is_try_mode:
+    earliest_tx_date = min(
+        (
+            str(tx.get("Date", "")).strip()
+            for txs in raw_transactions.values()
+            for tx in txs
+            if tx.get("Date")
+        ),
+        default="",
+    )
+    fx_hist_map = (
+        fetch_usdtry_history_map(earliest_tx_date, cache_nonce=market_cache_nonce)
+        if earliest_tx_date
+        else {}
+    )
+    portfolio_transactions_try = run_try_accounting_engine(
+        raw_transactions,
+        method=cost_method,
+        fx_rates=fx_hist_map,
+        fallback_fx=usd_try_rate,
+    )
+else:
+    fx_hist_map = None
+    portfolio_transactions_try = None
+
 total_tx_count = sum(len(v) for v in portfolio_transactions.values())
-df = _build_display_df(results, fx_multiplier)
+df = _build_display_df(
+    results, fx_multiplier, portfolio_transactions_try=portfolio_transactions_try
+)
 
 if workspace_mode == "PERSONAL" and st.session_state.get("vault_load_warning"):
     st.warning(st.session_state["vault_load_warning"])
@@ -530,7 +661,19 @@ def _render_live_header_fragment() -> None:
     f_statuses = get_market_statuses()
     f_fx_mult = 1.0 if "USD" in settings["base_currency"] else f_fx_rate
     f_sync_str = datetime.now(TZ_TR).strftime("%H:%M:%S")
-    f_df = _build_display_df(f_results, f_fx_mult)
+    f_txs_try = (
+        run_try_accounting_engine(
+            raw_transactions,
+            method=cost_method,
+            fx_rates=fx_hist_map,
+            fallback_fx=f_fx_rate,
+        )
+        if is_try_mode
+        else None
+    )
+    f_df = _build_display_df(
+        f_results, f_fx_mult, portfolio_transactions_try=f_txs_try
+    )
 
     render_ticker_bar(
         usd_try_rate=f_fx_rate,
@@ -616,6 +759,8 @@ elif active_section == "PERFORMANCE":
         asset_names=merged_asset_names,
         cache_nonce=market_cache_nonce,
         curr_symbol=curr_symbol,
+        risk_free_rate=settings["risk_free_rate"],
+        portfolio_transactions_try=portfolio_transactions_try,
     )
     render_performance_tab(
         portfolio_transactions=portfolio_transactions,
@@ -627,6 +772,7 @@ elif active_section == "PERFORMANCE":
         analytics_bundle=analytics_bundle,
         asset_metadata=merged_asset_metadata,
         asset_names=merged_asset_names,
+        risk_free_rate=settings["risk_free_rate"],
     )
 
 elif active_section == "MARKETS & TA":
@@ -649,6 +795,7 @@ elif active_section == "MARKETS & TA":
             manual_tickers=manual_tickers,
             workspace_mode=workspace_mode,
             cache_nonce=market_cache_nonce,
+            portfolio_transactions_try=portfolio_transactions_try,
         )
     else:
         open_tickers = (
@@ -692,6 +839,9 @@ elif active_section == "TAX & INCOME":
         curr_symbol=curr_symbol,
         privacy_mode=privacy_mode,
         asset_names=merged_asset_names,
+        portfolio_transactions_try=portfolio_transactions_try,
+        fx_rates=fx_hist_map,
+        fallback_fx=usd_try_rate,
     )
 
 elif active_section == "TRADES & REPORTS":
@@ -725,10 +875,13 @@ elif active_section == "TRADES & REPORTS":
                 asset_names=merged_asset_names,
                 cache_nonce=market_cache_nonce,
                 curr_symbol=curr_symbol,
+                risk_free_rate=settings["risk_free_rate"],
+                portfolio_transactions_try=portfolio_transactions_try,
             ),
             workspace_mode=workspace_mode,
             store_rev=store_rev,
             asset_names=merged_asset_names,
+            portfolio_transactions_try=portfolio_transactions_try,
         )
     else:
         render_simulator_tab(

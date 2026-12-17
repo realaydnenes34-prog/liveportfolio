@@ -17,11 +17,18 @@ from openpyxl import load_workbook
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-from config.settings import ASSET_NAMES, RISK_FREE_RATE, TROY_OUNCE_TO_GRAM
+from config.settings import (
+    ASSET_NAMES,
+    RISK_FREE_RATE,
+    RISK_FREE_RATE_TRY,
+    TROY_OUNCE_TO_GRAM,
+    get_default_risk_free_rate,
+)
 from core.accounting import (
     TX_ACTION_PRIORITY,
     compute_available_qty,
     run_accounting_engine,
+    run_try_accounting_engine,
     sort_raw_transactions,
 )
 from core.analytics import (
@@ -62,6 +69,8 @@ from core.rebalance import (
 from core.reports import generate_excel_report, generate_pdf_statement
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
+    _parse_date_flexible,
+    _parse_float_flexible,
     backup_corrupt_file,
     build_merged_asset_names,
     build_sample_csv_template,
@@ -2425,6 +2434,209 @@ class Phase8AccuracyAndUxTest(unittest.TestCase):
                 any("daily historical USD/TRY" in c.value for c in at.caption),
                 msg=f"Captions={[c.value for c in at.caption]}",
             )
+
+
+class Phase8CriticalAuditFixesTest(unittest.TestCase):
+    def setUp(self):
+        market_data_svc.clear_market_caches(scope="all")
+
+    def test_bug1_try_historical_accounting_and_charts(self):
+        demo = build_demo_portfolio_store()
+        asels_raw = {"ASELS.IS": demo["transactions"]["ASELS.IS"]}
+        try_proc = run_try_accounting_engine(asels_raw, method="WAC", fallback_fx=50.0)["ASELS.IS"]
+        # True TRY cost: 4620 + 3510 = 8130.0 (NOT $188 * 50 = 9400)
+        self.assertAlmostEqual(try_proc[-1]["Running_Cost"], 8130.0, places=2)
+        self.assertAlmostEqual(try_proc[-1]["Running_Avg_Cost"], 8130.0 / 65.0, places=4)
+
+        # Closed TRY asset with TRY_Amount + Fee_TRY keeps exact TRY realized profit independent of spot FX
+        hsl_raw = {
+            "HSL": [
+                {"Date": "2025-04-18", "Action": "BUY", "Quantity": 73.0, "Gross_Amount": 466.33, "Fee": 0.0, "TRY_Amount": 18004.38},
+                {"Date": "2025-09-17", "Action": "SELL", "Quantity": 73.0, "Gross_Proceeds": 543.45, "Fee": 11.59, "Fee_TRY": 478.55, "TRY_Amount": 21188.02},
+            ]
+        }
+        hsl_try_a = run_try_accounting_engine(hsl_raw, method="WAC", fallback_fx=46.85)["HSL"]
+        hsl_try_b = run_try_accounting_engine(hsl_raw, method="WAC", fallback_fx=60.00)["HSL"]
+        self.assertAlmostEqual(hsl_try_a[-1]["Realized_Profit"], 2705.09, places=2)
+        self.assertAlmostEqual(hsl_try_b[-1]["Realized_Profit"], 2705.09, places=2)
+
+        # USD asset flat at $1,000 while USD/TRY climbs 35 -> 45 yields +10,000 TRY profit in TRY history
+        idx = pd.date_range("2025-11-03", max(pd.Timestamp("2026-11-03"), pd.Timestamp.now().normalize()), freq="B")
+        n = len(idx)
+        usd_vals = [35.0 + (10.0 * i / max(n - 1, 1)) for i in range(n)]
+        raw_usd = {
+            "QQQ": [
+                {"Date": "2025-11-03", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 1000.0, "Fee": 0.0},
+            ]
+        }
+        proc_usd = run_accounting_engine(raw_usd, method="WAC")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "USDTRY=X": (idx, usd_vals),
+                "QQQ": (idx, [100.0] * n),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch):
+            df_h = market_data_svc.fetch_historical_chart_data(proc_usd)
+
+        # USD mode untouched
+        self.assertAlmostEqual(float(df_h["Active_Cost"].iloc[-1]), 1000.0, places=2)
+        self.assertAlmostEqual(float(df_h["Total_Net_Profit"].iloc[-1]), 0.0, places=2)
+        # TRY historical columns reflect true FX profit and match monthly heatmap sum
+        self.assertAlmostEqual(float(df_h["Active_Cost_TRY"].iloc[-1]), 35000.0, places=2)
+        self.assertAlmostEqual(float(df_h["Active_Value_TRY"].iloc[-1]), 45000.0, places=2)
+        self.assertAlmostEqual(float(df_h["Total_Net_Profit_TRY"].iloc[-1]), 10000.0, places=2)
+        monthly_cum = df_h["Total_Net_Profit_TRY"].resample("ME").last().dropna()
+        monthly_delta = monthly_cum.diff()
+        monthly_delta.iloc[0] = monthly_cum.iloc[0]
+        self.assertAlmostEqual(float(monthly_delta.sum()), float(df_h["Total_Net_Profit_TRY"].iloc[-1]), places=2)
+
+    def test_bug2_standardized_float_date_and_csv_parser(self):
+        self.assertEqual(_parse_float_flexible("1.234,56"), 1234.56)
+        self.assertEqual(_parse_float_flexible("1.234.567"), 1234567.0)
+        self.assertEqual(_parse_float_flexible("1.234,56 TL"), 1234.56)
+        self.assertEqual(_parse_float_flexible("1,234.56"), 1234.56)
+        self.assertEqual(_parse_float_flexible("1,234"), 1234.0)
+        self.assertEqual(_parse_float_flexible("0,125"), 0.125)
+        self.assertEqual(_parse_float_flexible("2,5"), 2.5)
+        self.assertIsNone(_parse_float_flexible("1.23,45"))
+        self.assertIsNone(_parse_float_flexible("N/A"))
+        self.assertIsNone(_parse_float_flexible(True))
+        self.assertEqual(_parse_date_flexible("2026-11-10T14:30:00Z"), "2026-11-10")
+
+        # Currency=TRY + FX_Rate conversion, duplicate Komisyon+Stopaj summing, dd/mm/yyyy order
+        csv_tr = (
+            "Tarih;Sembol;Islem;Adet;Para_Birimi;Kur;Tutar;Komisyon;Stopaj\n"
+            "05/11/2026;ASELS.IS;ALIS;10;TRY;45,00;1.350,00;10,00;5,00\n"
+            "15/11/2026;ASELS.IS;SATIS;5;TRY;45,00;720,00;2,00;0\n"
+        )
+        parsed_tr, warns_tr = parse_csv_transactions(csv_tr)
+        self.assertEqual(warns_tr, [])
+        self.assertEqual(parsed_tr["ASELS.IS"][0]["Date"], "2026-11-05")
+        self.assertEqual(parsed_tr["ASELS.IS"][1]["Date"], "2026-11-15")
+        self.assertAlmostEqual(parsed_tr["ASELS.IS"][0]["Gross_Amount"], 30.0, places=4)
+        self.assertAlmostEqual(parsed_tr["ASELS.IS"][0]["TRY_Amount"], 1350.0, places=2)
+        self.assertAlmostEqual(parsed_tr["ASELS.IS"][0]["Fee"], round(15.0 / 45.0, 4), places=4)
+        self.assertAlmostEqual(parsed_tr["ASELS.IS"][0]["Fee_TRY"], 15.0, places=2)
+
+        # Missing FX_Rate on TRY row, invalid fee string, and negative BUY inputs must warn & skip
+        csv_bad = (
+            "Date,Ticker,Action,Quantity,Currency,FX_Rate,Gross_Amount,Fee\n"
+            "2026-11-10,ASELS.IS,BUY,10,TRY,,1350.00,1.50\n"
+            "2026-11-10,ASELS.IS,BUY,10,,,1350.00 TL,0\n"
+            "2026-11-10,AAPL,BUY,2,USD,,400.00,N/A\n"
+            "2026-11-10,AAPL,BUY,-2,USD,,400.00,0\n"
+            "2026-11-10,AAPL,BUY,2,USD,,-400.00,0\n"
+            "2026-11-10,AAPL,BUY,2,USD,,400.00,-1.50\n"
+        )
+        parsed_bad, warns_bad = parse_csv_transactions(csv_bad)
+        self.assertEqual(parsed_bad, {})
+        self.assertEqual(len(warns_bad), 6)
+
+        tpl_parsed, tpl_warns = parse_csv_transactions(build_sample_csv_template())
+        self.assertEqual(tpl_warns, [])
+        self.assertIn("ASELS.IS", tpl_parsed)
+        self.assertAlmostEqual(tpl_parsed["ASELS.IS"][0]["Gross_Amount"], 30.0, places=4)
+
+    def test_bug3_try_risk_free_rate_default_and_override(self):
+        self.assertAlmostEqual(get_default_risk_free_rate("USD"), 0.04, places=4)
+        self.assertAlmostEqual(get_default_risk_free_rate("TRY"), RISK_FREE_RATE_TRY, places=4)
+        self.assertAlmostEqual(RISK_FREE_RATE_TRY, 0.36, places=4)
+
+        idx = pd.date_range("2025-11-03", periods=253, freq="B")
+        daily_rf_try = (1.36) ** (1.0 / 252.0) - 1.0
+        # Flat USD value with USD/TRY rising exactly 36%/yr simulates a risk-free TRY asset
+        fx_vals = [40.0 * ((1.0 + daily_rf_try) ** i) for i in range(len(idx))]
+        df_h = pd.DataFrame(
+            {
+                "USDTRY": fx_vals,
+                "Active_Cost": [100.0] * len(idx),
+                "Active_Value": [100.0] * len(idx),
+                "Total_Net_Profit": [0.0] * len(idx),
+            },
+            index=idx,
+        )
+        tx = {"TEST": [{"Date": "2025-11-03", "Action": "BUY", "Total_Cost": 100.0}]}
+        res_usd = compute_twr_and_risk(df_h, tx, currency_mode="USD")
+        res_try = compute_twr_and_risk(df_h, tx, currency_mode="TRY")
+        res_custom = compute_twr_and_risk(df_h, tx, risk_free_rate=0.25, currency_mode="TRY")
+
+        self.assertAlmostEqual(res_usd["metrics"]["risk_free_rate_pct"], 4.0, places=2)
+        self.assertAlmostEqual(res_try["metrics"]["risk_free_rate_pct"], 36.0, places=2)
+        self.assertAlmostEqual(res_custom["metrics"]["risk_free_rate_pct"], 25.0, places=2)
+        self.assertLess(abs(res_try["metrics"]["sharpe_ratio"]), 0.05)
+
+    def test_bug4_full_timeline_annualization_portfolio_and_benchmark(self):
+        # 1-year timeline where portfolio is active ~42 trading days (+4.04%) and cash otherwise, while S&P rises +15%
+        idx = pd.date_range("2025-11-03", "2026-11-03", freq="B")
+        n = len(idx)
+        active_cost = [0.0] * n
+        active_val = [0.0] * n
+        total_net = [0.0] * n
+        txs = {"TEST": []}
+
+        # First active window: days 0..20 (+2.0%)
+        active_cost[0] = 100.0
+        active_val[0] = 100.0
+        txs["TEST"].append({"Date": idx[0].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0})
+        for i in range(1, 21):
+            active_cost[i] = 100.0
+            active_val[i] = 100.0 + (2.0 * i / 20.0)
+            total_net[i] = active_val[i] - 100.0
+        # Exit on day 20 at $102, stay in cash until day n-22
+        txs["TEST"].append({"Date": idx[20].strftime("%Y-%m-%d"), "Action": "SELL", "Net_Proceeds": 102.0})
+        for i in range(21, n - 21):
+            active_cost[i] = 0.0
+            active_val[i] = 0.0
+            total_net[i] = 2.0
+
+        # Second active window: last 21 days (+2.0% -> total wealth 1.0404)
+        re_idx = n - 21
+        active_cost[re_idx] = 100.0
+        active_val[re_idx] = 100.0
+        total_net[re_idx] = 2.0
+        txs["TEST"].append({"Date": idx[re_idx].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 100.0})
+        for i in range(re_idx + 1, n):
+            frac = (i - re_idx) / max(n - 1 - re_idx, 1)
+            active_cost[i] = 100.0
+            active_val[i] = 100.0 + (2.0 * frac)
+            total_net[i] = 2.0 + (2.0 * frac)
+
+        bench_pct = [15.0 * i / max(n - 1, 1) for i in range(n)]
+        df_h = pd.DataFrame(
+            {
+                "Active_Cost": active_cost,
+                "Active_Value": active_val,
+                "Total_Net_Profit": total_net,
+                "Benchmark (%)": bench_pct,
+            },
+            index=idx,
+        )
+        res = compute_twr_and_risk(df_h, txs, risk_free_rate=0.04, currency_mode="USD")
+        m = res["metrics"]
+        self.assertAlmostEqual(m["twr_total_pct"], 4.04, places=1)
+        # Full-year annualization (~1.00 yr): portfolio ~+4.04% and benchmark ~+15.00% (NOT +26.8% vs +131.3%!)
+        self.assertAlmostEqual(m["twr_ann_pct"], 4.04, delta=0.25)
+        self.assertAlmostEqual(m["benchmark_ann_pct"], 15.00, delta=0.25)
+        self.assertGreater(m["alpha_ann_pct"], -20.0)
+
+        # Short horizon (<30 days): no annualization and period-matched Rf in Alpha
+        idx_s = pd.date_range("2026-11-02", periods=6, freq="B")
+        df_s = pd.DataFrame(
+            {
+                "Active_Cost": [100.0] * 6,
+                "Active_Value": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
+                "Total_Net_Profit": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+                "Benchmark (%)": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            },
+            index=idx_s,
+        )
+        tx_s = {"TEST": [{"Date": "2026-11-02", "Action": "BUY", "Total_Cost": 100.0}]}
+        res_s = compute_twr_and_risk(df_s, tx_s, risk_free_rate=0.36, currency_mode="USD")
+        ms = res_s["metrics"]
+        self.assertAlmostEqual(ms["twr_ann_pct"], 5.0, places=4)
+        self.assertAlmostEqual(ms["benchmark_ann_pct"], 5.0, places=4)
+        self.assertAlmostEqual(ms["alpha_ann_pct"], 0.0, places=4)
 
 
 if __name__ == "__main__":

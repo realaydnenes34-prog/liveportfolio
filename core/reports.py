@@ -50,24 +50,36 @@ def _extract_fee_rows(
     fx_multiplier: float,
     privacy_mode: bool,
     asset_names: dict | None = None,
+    portfolio_transactions_try: dict | None = None,
+    curr_symbol: str = "$",
 ) -> list[dict]:
     names_map = asset_names or ASSET_NAMES
+    use_try_txs = curr_symbol == "₺" and portfolio_transactions_try is not None
     rows = []
     for ticker, txs in portfolio_transactions.items():
         asset = names_map.get(ticker, ticker)
-        for tx in txs:
-            f_usd = float(tx.get("Fee", 0.0))
+        try_list = (
+            portfolio_transactions_try.get(ticker, [])
+            if use_try_txs and portfolio_transactions_try is not None
+            else []
+        )
+        for idx_tx, tx in enumerate(txs):
+            src_tx = try_list[idx_tx] if idx_tx < len(try_list) else None
+            f_usd = float(tx.get("Fee", 0.0) or 0.0)
             f_try = tx.get("Fee_TRY", None)
-            if f_usd > 0 or (f_try is not None and float(f_try) > 0):
+            f_disp = (
+                float(src_tx.get("Fee", 0.0) or 0.0)
+                if src_tx is not None
+                else f_usd * fx_multiplier
+            )
+            if f_usd > 0 or (f_try is not None and float(f_try) > 0) or f_disp > 0:
                 rows.append(
                     {
                         "Date": tx["Date"],
                         "Ticker": ticker,
                         "Asset": asset,
-                        "Category": tx.get("Fee_Type", "Commission / Tax"),
-                        "Amount": PRIVACY_MASK
-                        if privacy_mode
-                        else round(f_usd * fx_multiplier, 2),
+                        "Category": tx.get("Fee_Type") or "Commission / Tax",
+                        "Amount": PRIVACY_MASK if privacy_mode else round(f_disp, 2),
                         "Original_TRY": PRIVACY_MASK
                         if privacy_mode
                         else (round(float(f_try), 2) if f_try else 0.0),
@@ -115,6 +127,7 @@ def generate_excel_report(
     usd_try_rate: float,
     privacy_mode: bool = False,
     asset_names: dict | None = None,
+    portfolio_transactions_try: dict | None = None,
 ) -> bytes:
     """Generate a formatted 5-sheet Excel (.xlsx) portfolio & tax workbook."""
     wb = Workbook()
@@ -210,7 +223,12 @@ def generate_excel_report(
     ws_tax = wb.create_sheet("Tax & Fees")
     ws_tax.append(["Date", "Ticker", "Asset", "Category", f"Amount ({curr_symbol})", "Original TRY", "Details"])
     for fr in _extract_fee_rows(
-        portfolio_transactions, fx_multiplier, privacy_mode, asset_names=asset_names
+        portfolio_transactions,
+        fx_multiplier,
+        privacy_mode,
+        asset_names=asset_names,
+        portfolio_transactions_try=portfolio_transactions_try,
+        curr_symbol=curr_symbol,
     ):
         ws_tax.append(
             [
@@ -245,12 +263,21 @@ def generate_excel_report(
     )
     tx_items = []
     names_map = asset_names or ASSET_NAMES
+    use_try_txs = curr_symbol == "₺" and portfolio_transactions_try is not None
     for tkr, txs in portfolio_transactions.items():
         asset = names_map.get(tkr, tkr)
-        for tx in txs:
-            tx_items.append((tkr, asset, tx))
+        try_list = (
+            portfolio_transactions_try.get(tkr, [])
+            if use_try_txs and portfolio_transactions_try is not None
+            else []
+        )
+        for idx_tx, tx in enumerate(txs):
+            src_tx = try_list[idx_tx] if idx_tx < len(try_list) else None
+            tx_items.append((tkr, asset, tx, src_tx))
     tx_items.sort(key=lambda x: x[2]["Date"], reverse=True)
-    for tkr, asset, tx in tx_items:
+    for tkr, asset, tx, src_tx in tx_items:
+        src = src_tx if src_tx is not None else tx
+        disp_mult = 1.0 if src_tx is not None else fx_multiplier
         try_amt = tx.get("TRY_Amount")
         raw_act = str(tx.get("Action", "")).upper()
         act_disp = (
@@ -265,11 +292,11 @@ def generate_excel_report(
                 asset,
                 act_disp,
                 PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Quantity", 0.0)),
-                PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Total_Cost", 0.0) * fx_multiplier),
-                PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Running_Avg_Cost", 0.0) * fx_multiplier),
-                PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Fee", 0.0) * fx_multiplier),
-                PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Realized_Profit", 0.0) * fx_multiplier),
-                PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Dividend", 0.0) * fx_multiplier),
+                PRIVACY_MASK if privacy_mode else clean_zero(float(src.get("Total_Cost", 0.0) or 0.0) * disp_mult),
+                PRIVACY_MASK if privacy_mode else clean_zero(float(src.get("Running_Avg_Cost", 0.0) or 0.0) * disp_mult),
+                PRIVACY_MASK if privacy_mode else clean_zero(float(src.get("Fee", 0.0) or 0.0) * disp_mult),
+                PRIVACY_MASK if privacy_mode else clean_zero(float(src.get("Realized_Profit", 0.0) or 0.0) * disp_mult),
+                PRIVACY_MASK if privacy_mode else clean_zero(float(src.get("Dividend", 0.0) or 0.0) * disp_mult),
                 PRIVACY_MASK if privacy_mode else (abs(float(try_amt)) if try_amt is not None else "-"),
                 PRIVACY_MASK if privacy_mode else tx.get("Note", ""),
             ]
@@ -309,6 +336,7 @@ def generate_pdf_statement(
     usd_try_rate: float,
     privacy_mode: bool = False,
     asset_names: dict | None = None,
+    portfolio_transactions_try: dict | None = None,
 ) -> bytes:
     """Generate an executive A4 PDF Portfolio & Tax Statement."""
     pdf = FPDF(orientation="P", unit="mm", format="A4")
@@ -419,15 +447,30 @@ def generate_pdf_statement(
     pdf.ln(5)
     _section_title("3. TAX & COMMISSION SUMMARY")
     fee_rows = _extract_fee_rows(
-        portfolio_transactions, fx_multiplier, privacy_mode, asset_names=asset_names
+        portfolio_transactions,
+        fx_multiplier,
+        privacy_mode,
+        asset_names=asset_names,
+        portfolio_transactions_try=portfolio_transactions_try,
+        curr_symbol=curr_symbol,
     )
+    use_try_txs = curr_symbol == "₺" and portfolio_transactions_try is not None
     by_cat: dict[str, float] = {}
     for tkr, txs in portfolio_transactions.items():
-        for tx in txs:
-            f_usd = float(tx.get("Fee", 0.0))
-            if f_usd > 0:
-                cat = tx.get("Fee_Type", "Commission / Tax")
-                by_cat[cat] = by_cat.get(cat, 0.0) + f_usd * fx_multiplier
+        try_list = (
+            portfolio_transactions_try.get(tkr, [])
+            if use_try_txs and portfolio_transactions_try is not None
+            else []
+        )
+        for idx_tx, tx in enumerate(txs):
+            src_tx = try_list[idx_tx] if idx_tx < len(try_list) else None
+            if src_tx is not None:
+                f_disp = float(src_tx.get("Fee", 0.0) or 0.0)
+            else:
+                f_disp = float(tx.get("Fee", 0.0) or 0.0) * fx_multiplier
+            if f_disp > 0:
+                cat = tx.get("Fee_Type") or "Commission / Tax"
+                by_cat[cat] = by_cat.get(cat, 0.0) + f_disp
 
     total_fees_disp = sum(by_cat.values())
     gross_before_fees = total_net + total_fees_disp

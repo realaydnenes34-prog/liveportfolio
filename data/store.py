@@ -7,6 +7,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -682,11 +683,21 @@ def delete_cash_entry(
     return candidate, []
 
 
-def _parse_date_flexible(raw_val: str) -> str | None:
+def _parse_date_flexible(raw_val: str, slash_dayfirst: bool = False) -> str | None:
     s = str(raw_val or "").strip()
     if not s:
         return None
-    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d"):
+    if len(s) > 10 and s[10] in ("T", " ") and re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", s):
+        try:
+            return datetime.strptime(s[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    formats = (
+        ("%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d")
+        if slash_dayfirst
+        else ("%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d")
+    )
+    for fmt in formats:
         try:
             return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
         except ValueError:
@@ -694,23 +705,83 @@ def _parse_date_flexible(raw_val: str) -> str | None:
     return None
 
 
+def _has_try_currency_marker(raw_val: str) -> bool:
+    s = str(raw_val or "").strip()
+    if not s:
+        return False
+    if "₺" in s:
+        return True
+    return bool(re.search(r"(?i)(?:^|[\d\s.,+-])(?:TRY|TL)(?:$|\s)", s))
+
+
+def _has_usd_currency_marker(raw_val: str) -> bool:
+    s = str(raw_val or "").strip()
+    if not s:
+        return False
+    if "$" in s:
+        return True
+    return bool(re.search(r"(?i)(?:^|[\d\s.,+-])USD(?:$|\s)", s))
+
+
 def _parse_float_flexible(raw_val) -> float | None:
-    if raw_val is None:
+    if raw_val is None or isinstance(raw_val, bool):
         return None
+    if isinstance(raw_val, (int, float)):
+        fval = float(raw_val)
+        return fval if math.isfinite(fval) else None
+
     s = str(raw_val).strip()
     if not s or s == "-":
         return None
-    s = s.replace("$", "").replace("₺", "").replace("TRY", "").replace("USD", "").strip()
-    s = s.replace(" ", "")
-    # Handle comma-decimal only when no dot is present (e.g. "125,50")
-    if "," in s and "." not in s:
-        parts = s.split(",")
-        if len(parts) == 2 and len(parts[1]) <= 6:
-            s = f"{parts[0]}.{parts[1]}"
+    s = s.replace("\u00a0", "").replace("\u202f", "").replace(" ", "")
+    for sym in ("$", "₺", "€", "£", "%"):
+        s = s.replace(sym, "")
+    s = re.sub(r"(?i)^([+-]?)(?:TRY|USD|TL)+", r"\1", s)
+    s = re.sub(r"(?i)(?<=[\d.,])(?:TRY|USD|TL)+$", "", s)
+    if not s or s in ("+", "-", ".", ","):
+        return None
+
+    if re.match(r"^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$", s):
+        try:
+            val = float(s)
+            return val if math.isfinite(val) else None
+        except ValueError:
+            return None
+
+    if not re.match(r"^[+-]?[\d.,]+$", s) or not re.search(r"\d", s):
+        return None
+
+    has_dot = "." in s
+    has_comma = "," in s
+
+    if has_dot and has_comma:
+        if s.rfind(",") > s.rfind("."):
+            if not re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", s):
+                return None
+            s = s.replace(".", "").replace(",", ".")
         else:
+            if not re.match(r"^[+-]?\d{1,3}(?:,\d{3})+\.\d+$", s):
+                return None
             s = s.replace(",", "")
-    else:
-        s = s.replace(",", "")
+    elif has_comma:
+        if s.count(",") > 1:
+            if not re.match(r"^[+-]?\d{1,3}(?:,\d{3})+$", s):
+                return None
+            s = s.replace(",", "")
+        elif re.match(r"^[+-]?[1-9]\d{0,2},\d{3}$", s):
+            s = s.replace(",", "")
+        elif re.match(r"^[+-]?\d+,\d+$", s):
+            s = s.replace(",", ".")
+        else:
+            return None
+    elif has_dot:
+        if s.count(".") > 1:
+            if not re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+$", s):
+                return None
+            s = s.replace(".", "")
+        elif not re.match(r"^[+-]?(?:\d+\.\d*|\.\d+)$", s):
+            return None
+
     try:
         val = float(s)
         return val if math.isfinite(val) else None
@@ -739,6 +810,16 @@ _HEADER_ALIASES = {
     "adet": "quantity",
     "miktar": "quantity",
     "pay": "quantity",
+    "currency": "currency",
+    "para_birimi": "currency",
+    "doviz": "currency",
+    "ccy": "currency",
+    "fx_rate": "fx_rate",
+    "kur": "fx_rate",
+    "usdtry": "fx_rate",
+    "usd_try": "fx_rate",
+    "doviz_kuru": "fx_rate",
+    "exchange_rate": "fx_rate",
     "gross_amount": "gross_amount",
     "amount": "gross_amount",
     "total_cost": "gross_amount",
@@ -822,6 +903,7 @@ def _norm_tr_text(val: str) -> str:
 
 def parse_csv_transactions(
     raw_csv: str | bytes,
+    default_fx_rate: float | None = None,
 ) -> tuple[dict[str, list[dict]], list[str]]:
     """Parse brokerage CSV into per-ticker transaction dicts and row warnings."""
     if isinstance(raw_csv, bytes):
@@ -843,93 +925,295 @@ def parse_csv_transactions(
     if not reader.fieldnames:
         return {}, ["CSV header row could not be parsed."]
 
-    col_map: dict[str, str] = {}
+    col_pairs: list[tuple[str, str]] = []
+    norm_headers: set[str] = set()
     for raw_col in reader.fieldnames:
         norm = _norm_tr_text(raw_col).replace(" ", "_")
+        norm_headers.add(norm)
         if norm in _HEADER_ALIASES:
-            col_map[raw_col] = _HEADER_ALIASES[norm]
+            col_pairs.append((raw_col, _HEADER_ALIASES[norm]))
 
-    mapped_cols = set(col_map.values())
+    mapped_cols = {canon for _, canon in col_pairs}
     if "date" not in mapped_cols or "ticker" not in mapped_cols:
         return {}, [
             f"CSV is missing required Date/Ticker columns. Detected headers: {', '.join(reader.fieldnames)}"
         ]
 
+    raw_rows = list(reader)
+    slash_dayfirst = False
+    saw_second_gt_12 = False
+    for raw_row in raw_rows:
+        for orig_k, canon_k in col_pairs:
+            if canon_k != "date":
+                continue
+            d_val = str(raw_row.get(orig_k) or "").strip()
+            m_slash = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", d_val)
+            if m_slash:
+                p1, p2 = int(m_slash.group(1)), int(m_slash.group(2))
+                if p1 > 12:
+                    slash_dayfirst = True
+                if p2 > 12:
+                    saw_second_gt_12 = True
+    if not slash_dayfirst and not saw_second_gt_12:
+        if norm_headers & {"tarih", "islem_tarihi", "islem", "islem_tipi", "tutar", "tl_tutar"}:
+            slash_dayfirst = True
+
     parsed: dict[str, list[dict]] = {}
     warnings: list[str] = []
 
-    for row_num, raw_row in enumerate(reader, start=2):
+    def _parse_opt_num(raw_s: str, label: str) -> tuple[float | None, str | None]:
+        txt = str(raw_s or "").strip()
+        if not txt or txt == "-":
+            return None, None
+        val = _parse_float_flexible(txt)
+        if val is None:
+            return None, f"Invalid numeric value for {label}: '{txt}'"
+        return val, None
+
+    for row_num, raw_row in enumerate(raw_rows, start=2):
         if not any(str(v or "").strip() for v in raw_row.values()):
             continue
 
         norm_row: dict[str, str] = {}
-        for orig_k, v in raw_row.items():
-            canon_k = col_map.get(orig_k)
-            if canon_k:
-                norm_row[canon_k] = str(v or "").strip()
+        fee_raws: list[str] = []
+        fee_try_raws: list[str] = []
+        for orig_k, canon_k in col_pairs:
+            cell_s = str(raw_row.get(orig_k) or "").strip()
+            if canon_k == "fee":
+                if cell_s and cell_s != "-":
+                    fee_raws.append(cell_s)
+            elif canon_k == "fee_try":
+                if cell_s and cell_s != "-":
+                    fee_try_raws.append(cell_s)
+            elif cell_s or canon_k not in norm_row:
+                norm_row[canon_k] = cell_s
 
         ticker = str(norm_row.get("ticker", "")).strip().upper()
-        date_str = _parse_date_flexible(norm_row.get("date", ""))
+        date_str = _parse_date_flexible(norm_row.get("date", ""), slash_dayfirst=slash_dayfirst)
         raw_action = _norm_tr_text(norm_row.get("action", "")).upper()
         action = _ACTION_ALIASES.get(raw_action, raw_action)
-
-        qty = _parse_float_flexible(norm_row.get("quantity")) or 0.0
-        fee = _parse_float_flexible(norm_row.get("fee")) or 0.0
-        gross_amt = _parse_float_flexible(norm_row.get("gross_amount"))
-        gross_proc = _parse_float_flexible(norm_row.get("gross_proceeds"))
-        dividend = _parse_float_flexible(norm_row.get("dividend"))
-        ratio_val = _parse_float_flexible(norm_row.get("ratio"))
-        try_amt = _parse_float_flexible(norm_row.get("try_amount"))
-        raw_seq = norm_row.get("seq", "")
-        raw_fee_try = norm_row.get("fee_try", "")
-        seq_val = _parse_float_flexible(raw_seq) if raw_seq else None
-        fee_try_val = _parse_float_flexible(raw_fee_try) if raw_fee_try else None
-        fee_type = norm_row.get("fee_type") or None
-        note = norm_row.get("note") or f"CSV Import ({action})"
 
         if not ticker or not date_str:
             warnings.append(f"Row {row_num}: Missing or invalid ticker/date — skipped.")
             continue
 
+        parse_errors: list[str] = []
+        qty_val, err = _parse_opt_num(norm_row.get("quantity", ""), "Quantity")
+        if err:
+            parse_errors.append(err)
+        gross_amt, err = _parse_opt_num(norm_row.get("gross_amount", ""), "Gross_Amount")
+        if err:
+            parse_errors.append(err)
+        gross_proc, err = _parse_opt_num(norm_row.get("gross_proceeds", ""), "Gross_Proceeds")
+        if err:
+            parse_errors.append(err)
+        dividend, err = _parse_opt_num(norm_row.get("dividend", ""), "Dividend")
+        if err:
+            parse_errors.append(err)
+        ratio_val, err = _parse_opt_num(norm_row.get("ratio", ""), "Ratio")
+        if err:
+            parse_errors.append(err)
+        try_amt, err = _parse_opt_num(norm_row.get("try_amount", ""), "TRY_Amount")
+        if err:
+            parse_errors.append(err)
+        seq_val, err = _parse_opt_num(norm_row.get("seq", ""), "Seq")
+        if err:
+            parse_errors.append(err)
+        fx_rate_col, err = _parse_opt_num(norm_row.get("fx_rate", ""), "FX_Rate")
+        if err:
+            parse_errors.append(err)
+
+        fee_vals: list[float] = []
+        for fs in fee_raws:
+            fv, ferr = _parse_opt_num(fs, "Fee")
+            if ferr:
+                parse_errors.append(ferr)
+            elif fv is not None:
+                fee_vals.append(fv)
+
+        fee_try_vals: list[float] = []
+        for fts in fee_try_raws:
+            ftv, fterr = _parse_opt_num(fts, "Fee_TRY")
+            if fterr:
+                parse_errors.append(fterr)
+            elif ftv is not None:
+                fee_try_vals.append(ftv)
+
+        if parse_errors:
+            warnings.append(f"Row {row_num} ({ticker}): {'; '.join(parse_errors)} — skipped.")
+            continue
+
+        raw_ccy = str(norm_row.get("currency", "")).strip().upper()
+        if raw_ccy in ("TRY", "TL", "₺"):
+            row_currency = "TRY"
+            explicit_ccy = True
+        elif raw_ccy in ("USD", "$"):
+            row_currency = "USD"
+            explicit_ccy = True
+        elif raw_ccy:
+            warnings.append(
+                f"Row {row_num} ({ticker}): Unsupported Currency '{raw_ccy}' (expected USD or TRY) — skipped."
+            )
+            continue
+        else:
+            explicit_ccy = False
+            row_currency = "USD"
+
+        monetary_raws = [
+            norm_row.get("gross_amount", ""),
+            norm_row.get("gross_proceeds", ""),
+            norm_row.get("dividend", ""),
+            *fee_raws,
+        ]
+        has_try_suffix = any(_has_try_currency_marker(cell) for cell in monetary_raws)
+        has_usd_suffix = any(_has_usd_currency_marker(cell) for cell in monetary_raws)
+
+        if explicit_ccy:
+            if row_currency == "USD" and has_try_suffix:
+                warnings.append(
+                    f"Row {row_num} ({ticker}): TRY currency marker found inside a Currency=USD row — skipped."
+                )
+                continue
+            if row_currency == "TRY" and has_usd_suffix:
+                warnings.append(
+                    f"Row {row_num} ({ticker}): USD currency marker found inside a Currency=TRY row — skipped."
+                )
+                continue
+        else:
+            if has_try_suffix:
+                row_currency = "TRY"
+            elif (
+                gross_amt is None
+                and gross_proc is None
+                and dividend is None
+                and try_amt is not None
+                and action in ("BUY", "SELL", "DRIP", "DIVIDEND")
+            ):
+                row_currency = "TRY"
+
+        eff_fx_rate = fx_rate_col if fx_rate_col is not None else default_fx_rate
+        if norm_row.get("fx_rate", "") and (fx_rate_col is None or fx_rate_col <= 0):
+            warnings.append(f"Row {row_num} ({ticker}): FX_Rate must be > 0 — skipped.")
+            continue
+
+        fee_type = norm_row.get("fee_type") or None
+        note = norm_row.get("note") or f"CSV Import ({action})"
+        qty = float(qty_val) if qty_val is not None else 0.0
+
+        if any(fv < 0 for fv in fee_vals):
+            fee_raw_sum = min(fv for fv in fee_vals if fv < 0)
+        else:
+            fee_raw_sum = sum(fee_vals) if fee_vals else 0.0
+
+        if any(ftv < 0 for ftv in fee_try_vals):
+            fee_try_raw_sum = min(ftv for ftv in fee_try_vals if ftv < 0)
+        else:
+            fee_try_raw_sum = sum(fee_try_vals) if fee_try_vals else None
+
         tx: dict = {
             "Date": date_str,
             "Action": action,
-            "Quantity": abs(qty),
-            "Fee": abs(fee),
+            "Quantity": qty,
             "Note": note,
         }
         if fee_type:
             tx["Fee_Type"] = fee_type
-        if try_amt is not None:
-            tx["TRY_Amount"] = abs(try_amt)
-        if raw_seq:
-            if seq_val is not None and math.isfinite(seq_val):
-                tx["Seq"] = int(seq_val) if float(seq_val).is_integer() else seq_val
-            else:
-                tx["Seq"] = raw_seq
-        if raw_fee_try:
-            if fee_try_val is not None and math.isfinite(fee_try_val) and fee_try_val >= 0:
-                tx["Fee_TRY"] = abs(fee_try_val)
-            else:
-                tx["Fee_TRY"] = fee_try_val if fee_try_val is not None else raw_fee_try
+        if seq_val is not None:
+            tx["Seq"] = int(seq_val) if float(seq_val).is_integer() else seq_val
 
-        if action == "BUY":
-            tx["Gross_Amount"] = (
-                abs(gross_amt) if gross_amt is not None else 0.0
-            )
-        elif action == "SELL":
-            proc = gross_proc if gross_proc is not None else gross_amt
-            tx["Gross_Proceeds"] = abs(proc) if proc is not None else 0.0
-        elif action in ("DRIP", "DIVIDEND"):
-            div_val = dividend if dividend is not None else gross_amt
-            tx["Dividend"] = abs(div_val) if div_val is not None else 0.0
-            if action == "DIVIDEND":
+        if row_currency == "TRY" and action in ("BUY", "SELL", "DRIP", "DIVIDEND"):
+            if eff_fx_rate is None or eff_fx_rate <= 0 or not math.isfinite(float(eff_fx_rate)):
+                warnings.append(
+                    f"Row {row_num} ({ticker}): TRY row requires a positive FX_Rate (Kur) to convert to USD — skipped."
+                )
+                continue
+            fx_u = float(eff_fx_rate)
+
+            if action == "BUY":
+                prim_try = gross_amt if gross_amt is not None else try_amt
+                if prim_try is None:
+                    tx["Gross_Amount"] = 0.0
+                elif prim_try < 0:
+                    tx["Gross_Amount"] = prim_try
+                else:
+                    tx["Gross_Amount"] = round(prim_try / fx_u, 4)
+                    tx["TRY_Amount"] = round(prim_try, 2)
+            elif action == "SELL":
+                prim_try = (
+                    gross_proc
+                    if gross_proc is not None
+                    else (gross_amt if gross_amt is not None else try_amt)
+                )
+                if prim_try is None:
+                    tx["Gross_Proceeds"] = 0.0
+                elif prim_try < 0:
+                    tx["Gross_Proceeds"] = prim_try
+                else:
+                    tx["Gross_Proceeds"] = round(prim_try / fx_u, 4)
+                    tx["TRY_Amount"] = round(prim_try, 2)
+            else:
+                prim_try = (
+                    dividend
+                    if dividend is not None
+                    else (gross_amt if gross_amt is not None else try_amt)
+                )
+                if prim_try is None:
+                    tx["Dividend"] = 0.0
+                elif prim_try < 0:
+                    tx["Dividend"] = prim_try
+                else:
+                    tx["Dividend"] = round(prim_try / fx_u, 4)
+                    tx["TRY_Amount"] = round(prim_try, 2)
+                if action == "DIVIDEND":
+                    tx["Quantity"] = 0.0
+
+            if fee_vals and fee_try_raw_sum is not None:
+                eff_fee_try = (
+                    min(fee_raw_sum, fee_try_raw_sum)
+                    if (fee_raw_sum < 0 or fee_try_raw_sum < 0)
+                    else (fee_raw_sum + fee_try_raw_sum)
+                )
+            elif fee_vals:
+                eff_fee_try = fee_raw_sum
+            elif fee_try_raw_sum is not None:
+                eff_fee_try = fee_try_raw_sum
+            else:
+                eff_fee_try = 0.0
+
+            if eff_fee_try < 0:
+                tx["Fee"] = eff_fee_try
+                tx["Fee_TRY"] = eff_fee_try
+            else:
+                tx["Fee"] = round(eff_fee_try / fx_u, 4) if eff_fee_try > 0 else 0.0
+                if eff_fee_try > 0:
+                    tx["Fee_TRY"] = round(eff_fee_try, 2)
+        else:
+            tx["Fee"] = fee_raw_sum
+            if fee_try_raw_sum is not None:
+                tx["Fee_TRY"] = fee_try_raw_sum
+            if try_amt is not None:
+                if try_amt < 0 and action != "SELL":
+                    warnings.append(
+                        f"Row {row_num} ({ticker}): TRY_Amount must be non-negative — skipped."
+                    )
+                    continue
+                tx["TRY_Amount"] = abs(try_amt) if action == "SELL" else try_amt
+
+            if action == "BUY":
+                tx["Gross_Amount"] = gross_amt if gross_amt is not None else 0.0
+            elif action == "SELL":
+                proc = gross_proc if gross_proc is not None else gross_amt
+                tx["Gross_Proceeds"] = proc if proc is not None else 0.0
+            elif action in ("DRIP", "DIVIDEND"):
+                div_val = dividend if dividend is not None else gross_amt
+                tx["Dividend"] = div_val if div_val is not None else 0.0
+                if action == "DIVIDEND":
+                    tx["Quantity"] = 0.0
+            elif action == "SPLIT":
+                eff_ratio = ratio_val if ratio_val is not None else qty
+                tx["Ratio"] = eff_ratio
                 tx["Quantity"] = 0.0
-        elif action == "SPLIT":
-            eff_ratio = abs(ratio_val) if ratio_val is not None else (abs(qty) if qty > 0 else 0.0)
-            tx["Ratio"] = eff_ratio
-            tx["Quantity"] = 0.0
-            tx["Fee"] = 0.0
+                tx["Fee"] = 0.0
 
         row_errs = validate_transaction_entry(ticker, tx)
         if row_errs:
@@ -957,14 +1241,15 @@ def merge_transactions(existing: dict, incoming: dict) -> tuple[dict, int]:
 
 
 def build_sample_csv_template() -> bytes:
-    """Build a downloadable CSV template illustrating BUY, SELL, DRIP, DIVIDEND, and SPLIT rows."""
+    """Build a standardized CSV template illustrating USD/TRY Currency, FX_Rate, and all actions."""
     lines = [
-        "Date,Ticker,Action,Quantity,Gross_Amount,Gross_Proceeds,Dividend,Fee,Fee_Type,TRY_Amount,Ratio,Note",
-        "2026-11-10,GRID,BUY,1.5,230.00,,,1.50,US Brokerage Commission,,,Sample US ETF Buy",
-        "2026-11-15,GRID,DRIP,0.0120,,,1.85,0.00,,,,Sample Dividend Reinvestment",
-        "2026-11-20,GRID,DIVIDEND,0.0,,,0.45,0.00,,,,Sample Cash Dividend",
-        "2026-12-01,GRID,SELL,0.5,,82.50,,1.50,US Brokerage Commission,,,Sample Partial Sell",
-        "2026-12-05,GRID,SPLIT,0,,,,0.00,,,2.0,Sample 2:1 Stock Split",
+        "Date,Ticker,Action,Quantity,Currency,FX_Rate,Gross_Amount,Gross_Proceeds,Dividend,Fee,Fee_Type,TRY_Amount,Fee_TRY,Ratio,Note",
+        "2026-11-10,GRID,BUY,1.5,USD,,230.00,,,1.50,US Brokerage Commission,,,,Sample US ETF Buy",
+        "2026-11-12,ASELS.IS,BUY,10,TRY,45.00,1350.00,,,1.50,BIST Commission & Tax,,,,Sample BIST TRY Buy",
+        "2026-11-15,GRID,DRIP,0.0120,USD,,,,1.85,0.00,,,,,Sample Dividend Reinvestment",
+        "2026-11-20,GRID,DIVIDEND,0.0,USD,,,,0.45,0.00,,,,,Sample Cash Dividend",
+        "2026-12-01,GRID,SELL,0.5,USD,,,82.50,,1.50,US Brokerage Commission,,,,Sample Partial Sell",
+        "2026-12-05,GRID,SPLIT,0,USD,,,,,0.00,,,,2.0,Sample 2:1 Stock Split",
     ]
     return ("\n".join(lines) + "\n").encode("utf-8")
 

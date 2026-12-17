@@ -187,16 +187,21 @@ def _render_add_trade_view(
             if not row_match.empty:
                 r_data = row_match.iloc[0]
                 cur_qty = float(r_data["Quantity"])
-                cur_cost_usd = (
-                    float(r_data["Total Cost"]) / fx_multiplier
-                    if fx_multiplier > 0
-                    else 0.0
-                )
-                cur_avg_usd = (
-                    float(r_data["Avg. Cost"]) / fx_multiplier
-                    if fx_multiplier > 0
-                    else 0.0
-                )
+                tkr_txs = portfolio_transactions.get(active_ticker, [])
+                if tkr_txs and "Running_Cost" in tkr_txs[-1]:
+                    cur_cost_usd = float(tkr_txs[-1]["Running_Cost"] or 0.0)
+                    cur_avg_usd = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
+                else:
+                    cur_cost_usd = (
+                        float(r_data["Total Cost"]) / fx_multiplier
+                        if fx_multiplier > 0
+                        else 0.0
+                    )
+                    cur_avg_usd = (
+                        float(r_data["Avg. Cost"]) / fx_multiplier
+                        if fx_multiplier > 0
+                        else 0.0
+                    )
                 cur_price_usd = (
                     float(r_data["Current Price"]) / fx_multiplier
                     if fx_multiplier > 0

@@ -2,8 +2,13 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from config.settings import ASSET_NAMES, PLOTLY_CONFIG, TAX_COLORS
-from core.accounting import run_accounting_engine
+from config.settings import (
+    ASSET_NAMES,
+    DEFAULT_USD_TRY_FALLBACK,
+    PLOTLY_CONFIG,
+    TAX_COLORS,
+)
+from core.accounting import run_accounting_engine, run_try_accounting_engine
 from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money
 from ui.charts import (
     apply_dark_plotly_theme,
@@ -21,35 +26,72 @@ def render_tax_passive_tab(
     curr_symbol: str,
     privacy_mode: bool,
     asset_names: dict | None = None,
+    portfolio_transactions_try: dict | None = None,
+    fx_rates: dict[str, float] | None = None,
+    fallback_fx: float = DEFAULT_USD_TRY_FALLBACK,
 ) -> None:
     """Render Tab 6: Withholding tax, commissions, WAC vs FIFO comparison & passive income."""
     st.markdown("#### Tax (Withholding), Commissions & Passive Income Analytics")
 
     names_map = asset_names or ASSET_NAMES
+    is_try_mode = curr_symbol == "₺"
+    disp_txs = (
+        (
+            portfolio_transactions_try
+            if portfolio_transactions_try is not None
+            else run_try_accounting_engine(
+                raw_transactions or portfolio_transactions,
+                method=cost_method,
+                fx_rates=fx_rates,
+                fallback_fx=fallback_fx,
+            )
+        )
+        if is_try_mode
+        else portfolio_transactions
+    )
+
     fee_records = []
     passive_records = []
 
     for ticker, txs in portfolio_transactions.items():
         asset_label = names_map.get(ticker, ticker)
-        for tx in txs:
-            f_usd = tx.get("Fee", 0.0)
+        disp_list = disp_txs.get(ticker, [])
+        for idx_tx, tx in enumerate(txs):
+            f_usd = float(tx.get("Fee", 0.0) or 0.0)
             f_try = tx.get("Fee_TRY", None)
-            f_type = tx.get("Fee_Type", "Commission / Tax")
-            div_usd = tx.get("Dividend", 0.0)
+            f_type = tx.get("Fee_Type") or "Commission / Tax"
+            div_usd = float(tx.get("Dividend", 0.0) or 0.0)
+            d_tx = disp_list[idx_tx] if idx_tx < len(disp_list) else None
 
-            if f_usd > 0 or (f_try is not None and f_try > 0):
+            if is_try_mode:
+                f_disp = (
+                    float(d_tx.get("Fee", 0.0) or 0.0)
+                    if d_tx is not None
+                    else f_usd * fx_multiplier
+                )
+                div_disp = (
+                    float(d_tx.get("Dividend", 0.0) or 0.0)
+                    if d_tx is not None
+                    else div_usd * fx_multiplier
+                )
+            else:
+                f_disp = f_usd * fx_multiplier
+                div_disp = div_usd * fx_multiplier
+
+            if f_usd > 0 or (f_try is not None and float(f_try) > 0) or f_disp > 0:
                 fee_records.append(
                     {
                         "Date": tx["Date"],
                         "Asset": asset_label,
                         "Category": f_type,
                         "Amount_USD": f_usd,
-                        "Original_TRY": f_try if f_try is not None else 0.0,
+                        "Amount_Display": f_disp,
+                        "Original_TRY": float(f_try) if f_try is not None else 0.0,
                         "Details": tx.get("Note", ""),
                     }
                 )
 
-            if div_usd > 0:
+            if div_usd > 0 or div_disp > 0:
                 passive_records.append(
                     {
                         "Date": pd.to_datetime(tx["Date"]),
@@ -59,6 +101,7 @@ def render_tax_passive_tab(
                         if tx.get("Action") == "DRIP"
                         else "Cash Dividends / Yield",
                         "Amount_USD": div_usd,
+                        "Amount_Display": div_disp,
                         "Note": tx.get("Note", ""),
                     }
                 )
@@ -67,7 +110,7 @@ def render_tax_passive_tab(
     df_passive = pd.DataFrame(passive_records)
 
     total_fees_val = (
-        (df_fees["Amount_USD"].sum() * fx_multiplier) if not df_fees.empty else 0.0
+        float(df_fees["Amount_Display"].sum()) if not df_fees.empty else 0.0
     )
     if not df_fees.empty:
         cat_lower = df_fees["Category"].astype(str).str.lower()
@@ -128,30 +171,54 @@ def render_tax_passive_tab(
         ]
     )
     st.markdown(kpi_html, unsafe_allow_html=True)
-    if curr_symbol == "₺":
+    if is_try_mode:
         st.caption(
-            "Monetary totals in TRY mode convert USD-recorded fees at spot USD/TRY; the Original TRY (₺) column preserves exact historical lira amounts."
+            "TRY mode uses historical TRY amounts (TRY_Amount / Fee_TRY) and trade-date historical USD/TRY rates across realized P/L, tax, and passive income."
         )
 
     # Cost Basis Tax Comparison Strip (WAC vs FIFO)
-    wac_txs = run_accounting_engine(raw_transactions, method="WAC")
-    fifo_txs = run_accounting_engine(raw_transactions, method="FIFO")
-    wac_realized = (
-        sum(
-            float(tx.get("Realized_Profit", 0.0))
+    if is_try_mode:
+        wac_txs = run_try_accounting_engine(
+            raw_transactions,
+            method="WAC",
+            fx_rates=fx_rates,
+            fallback_fx=fallback_fx,
+        )
+        fifo_txs = run_try_accounting_engine(
+            raw_transactions,
+            method="FIFO",
+            fx_rates=fx_rates,
+            fallback_fx=fallback_fx,
+        )
+        wac_realized = sum(
+            float(tx.get("Realized_Profit", 0.0) or 0.0)
             for lst in wac_txs.values()
             for tx in lst
         )
-        * fx_multiplier
-    )
-    fifo_realized = (
-        sum(
-            float(tx.get("Realized_Profit", 0.0))
+        fifo_realized = sum(
+            float(tx.get("Realized_Profit", 0.0) or 0.0)
             for lst in fifo_txs.values()
             for tx in lst
         )
-        * fx_multiplier
-    )
+    else:
+        wac_txs = run_accounting_engine(raw_transactions, method="WAC")
+        fifo_txs = run_accounting_engine(raw_transactions, method="FIFO")
+        wac_realized = (
+            sum(
+                float(tx.get("Realized_Profit", 0.0))
+                for lst in wac_txs.values()
+                for tx in lst
+            )
+            * fx_multiplier
+        )
+        fifo_realized = (
+            sum(
+                float(tx.get("Realized_Profit", 0.0))
+                for lst in fifo_txs.values()
+                for tx in lst
+            )
+            * fx_multiplier
+        )
     tax_delta = fifo_realized - wac_realized
     delta_cls = "pos" if tax_delta > 1e-4 else ("neg" if tax_delta < -1e-4 else "")
     delta_note = (
@@ -182,11 +249,9 @@ def render_tax_passive_tab(
             )
             if not df_fees.empty:
                 df_fee_grp = df_fees.groupby("Category", as_index=False)[
-                    "Amount_USD"
+                    "Amount_Display"
                 ].sum()
-                df_fee_grp["Display_Amount"] = (
-                    df_fee_grp["Amount_USD"] * fx_multiplier
-                )
+                df_fee_grp["Display_Amount"] = df_fee_grp["Amount_Display"]
                 hover_tax = (
                     "<b>%{label}</b><br>Share: %{percent}<extra></extra>"
                     if privacy_mode
@@ -220,9 +285,7 @@ def render_tax_passive_tab(
             )
             if not df_passive.empty:
                 df_passive_plot = df_passive.copy()
-                df_passive_plot["Display_Amount"] = (
-                    df_passive_plot["Amount_USD"] * fx_multiplier
-                )
+                df_passive_plot["Display_Amount"] = df_passive_plot["Amount_Display"]
                 fig_pas = px.bar(
                     df_passive_plot,
                     x="Month",
@@ -287,9 +350,9 @@ def render_tax_passive_tab(
             df_fees_disp["Original TRY (₺)"] = PRIVACY_MASK
             df_fees_disp["Details"] = PRIVACY_MASK
         else:
-            df_fees_disp[amt_col_name] = (
-                df_fees_disp["Amount_USD"] * fx_multiplier
-            ).map(lambda x: f"{curr_symbol}{x:,.2f}")
+            df_fees_disp[amt_col_name] = df_fees_disp["Amount_Display"].map(
+                lambda x: f"{curr_symbol}{x:,.2f}"
+            )
             df_fees_disp["Original TRY (₺)"] = df_fees_disp["Original_TRY"].apply(
                 lambda x: f"₺{x:,.2f}" if x > 0 else "-"
             )

@@ -72,6 +72,7 @@ def render_ledger_tab(
     workspace_mode: str = "DEMO",
     store_rev: int = 0,
     asset_names: dict | None = None,
+    portfolio_transactions_try: dict | None = None,
 ) -> None:
     """Render Executive Export Hub (on-demand PDF/Excel/CSV/JSON), Data Import & Audit Ledger."""
     st.markdown("#### Executive Export Hub & Data Management")
@@ -79,20 +80,32 @@ def render_ledger_tab(
     key_ns = f"{workspace_mode}_{store_rev}"
     names_map = asset_names or ASSET_NAMES
     today_tag = datetime.now(TZ_TR).strftime("%Y%m%d")
+    use_try_txs = curr_symbol == "₺" and portfolio_transactions_try is not None
 
     # Full transaction rows (fast in-memory transform used by audit log table and on-demand CSV)
     all_tx_rows = []
     for ticker, txs in portfolio_transactions.items():
         asset_label = names_map.get(ticker, ticker)
-        for tx in txs:
+        try_list = (
+            portfolio_transactions_try.get(ticker, [])
+            if use_try_txs and portfolio_transactions_try is not None
+            else []
+        )
+        for idx_tx, tx in enumerate(txs):
+            src_tx = try_list[idx_tx] if idx_tx < len(try_list) else None
+            src = src_tx if src_tx is not None else tx
+            disp_mult = 1.0 if src_tx is not None else fx_multiplier
+
             action = tx.get("Action", "BUY")
             q = clean_zero(tx.get("Quantity", 0.0))
-            c = clean_zero(tx.get("Total_Cost", 0.0) * fx_multiplier)
-            r = clean_zero(tx.get("Realized_Profit", 0.0) * fx_multiplier)
-            d = clean_zero(tx.get("Dividend", 0.0) * fx_multiplier)
-            fee = clean_zero(tx.get("Fee", 0.0) * fx_multiplier)
+            c = clean_zero(float(src.get("Total_Cost", 0.0) or 0.0) * disp_mult)
+            r = clean_zero(float(src.get("Realized_Profit", 0.0) or 0.0) * disp_mult)
+            d = clean_zero(float(src.get("Dividend", 0.0) or 0.0) * disp_mult)
+            fee = clean_zero(float(src.get("Fee", 0.0) or 0.0) * disp_mult)
             sell_ratio = tx.get("Sell_Ratio_Pct", 0.0)
-            running_avg = clean_zero(tx.get("Running_Avg_Cost", 0.0) * fx_multiplier)
+            running_avg = clean_zero(
+                float(src.get("Running_Avg_Cost", 0.0) or 0.0) * disp_mult
+            )
             try_amt = tx.get("TRY_Amount", None)
             note = tx.get("Note", "")
 
@@ -179,6 +192,7 @@ def render_ledger_tab(
             usd_try_rate=usd_try_rate,
             privacy_mode=privacy_mode,
             asset_names=names_map,
+            portfolio_transactions_try=portfolio_transactions_try,
         )
 
     def _build_excel() -> bytes:
@@ -197,6 +211,7 @@ def render_ledger_tab(
             usd_try_rate=usd_try_rate,
             privacy_mode=privacy_mode,
             asset_names=names_map,
+            portfolio_transactions_try=portfolio_transactions_try,
         )
 
     def _build_csv() -> bytes:
@@ -248,7 +263,7 @@ def render_ledger_tab(
         with imp1:
             st.markdown("##### 1. CSV Template")
             st.caption(
-                "Supports comma or semicolon CSV files with English or Turkish brokerage headers (e.g., Date, Ticker, Action, Quantity, Gross_Amount, Fee)."
+                "Standard CSV columns: Date, Ticker, Action, Quantity, Currency (USD/TRY), FX_Rate (Kur — required for TRY rows), Gross_Amount, Fee. Supports TR (1.234,56) and US (1,234.56) numbers; invalid or negative entries are rejected."
             )
             st.download_button(
                 "Download Sample CSV Template",

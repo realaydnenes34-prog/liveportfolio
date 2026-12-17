@@ -1,7 +1,8 @@
+from bisect import bisect_right
 from collections import deque
 from datetime import datetime
 import math
-from config.settings import US_DEFAULT_FEE, US_STOCK_TICKERS
+from config.settings import DEFAULT_USD_TRY_FALLBACK, US_DEFAULT_FEE, US_STOCK_TICKERS
 
 TX_ACTION_PRIORITY = {"SPLIT": 0, "BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
 
@@ -306,3 +307,172 @@ def compute_available_qty(
     if not processed:
         return 0.0
     return float(processed[-1].get("Running_Qty", 0.0))
+
+
+def _lookup_fx_asof(
+    date_str: str,
+    sorted_fx_dates: list[str],
+    fx_rates: dict[str, float],
+    fallback_fx: float,
+) -> float:
+    if not sorted_fx_dates:
+        return fallback_fx
+    pos = bisect_right(sorted_fx_dates, date_str) - 1
+    if pos < 0:
+        pos = 0
+    rate = fx_rates.get(sorted_fx_dates[pos])
+    if rate is not None and math.isfinite(rate) and rate > 0:
+        return float(rate)
+    return fallback_fx
+
+
+def run_try_accounting_engine(
+    tx_dict: dict,
+    method: str = "WAC",
+    fx_rates: dict[str, float] | None = None,
+    fallback_fx: float = DEFAULT_USD_TRY_FALLBACK,
+) -> dict:
+    """Run accounting in historical TRY using recorded TRY_Amount/Fee_TRY or as-of historical USD/TRY."""
+    try:
+        eff_fallback = float(fallback_fx)
+        if not math.isfinite(eff_fallback) or eff_fallback <= 0:
+            eff_fallback = DEFAULT_USD_TRY_FALLBACK
+    except (TypeError, ValueError):
+        eff_fallback = DEFAULT_USD_TRY_FALLBACK
+
+    clean_fx: dict[str, float] = {}
+    for k, v in (fx_rates or {}).items():
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0:
+            clean_fx[str(k).strip()[:10]] = fv
+    sorted_fx_dates = sorted(clean_fx.keys())
+
+    try_raw_dict: dict[str, list[dict]] = {}
+    for ticker, raw_list in (tx_dict or {}).items():
+        sorted_txs = sort_raw_transactions(raw_list)
+        try_list: list[dict] = []
+
+        for tx in sorted_txs:
+            action = str(tx.get("Action", "BUY")).upper()
+            date_str = str(tx["Date"])
+            qty = abs(float(tx.get("Quantity", 0.0) or 0.0))
+            is_processed = "Running_Qty" in tx and "Cost_Method" in tx
+            fx_dt = _lookup_fx_asof(date_str, sorted_fx_dates, clean_fx, eff_fallback)
+
+            if "Fee" in tx and tx["Fee"] is not None:
+                fee_usd = float(tx["Fee"])
+            elif ticker in US_STOCK_TICKERS and action in ("BUY", "SELL"):
+                fee_usd = US_DEFAULT_FEE
+            else:
+                fee_usd = 0.0
+
+            raw_fee_try = tx.get("Fee_TRY")
+            fee_try_parsed: float | None = None
+            if raw_fee_try is not None and not isinstance(raw_fee_try, bool):
+                try:
+                    ft_val = float(raw_fee_try)
+                    if math.isfinite(ft_val):
+                        fee_try_parsed = abs(ft_val)
+                except (TypeError, ValueError):
+                    fee_try_parsed = None
+
+            fee_try_val = (
+                fee_try_parsed if fee_try_parsed is not None else round(fee_usd * fx_dt, 4)
+            )
+
+            raw_try_amt = tx.get("TRY_Amount")
+            abs_try: float | None = None
+            if raw_try_amt is not None and not isinstance(raw_try_amt, bool):
+                try:
+                    ta_val = float(raw_try_amt)
+                    if math.isfinite(ta_val):
+                        abs_try = abs(ta_val)
+                except (TypeError, ValueError):
+                    abs_try = None
+
+            fee_type = tx.get("Fee_Type", None)
+            if not fee_type and fee_try_val > 0:
+                fee_type = (
+                    "US Brokerage Commission"
+                    if ticker in US_STOCK_TICKERS
+                    else "Commission / Tax"
+                )
+
+            try_tx: dict = {
+                "Date": date_str,
+                "Action": action,
+                "Quantity": qty,
+                "Fee": fee_try_val,
+                "Fee_TRY": fee_try_val if fee_try_val > 0 else raw_fee_try,
+                "Fee_Type": fee_type,
+                "Note": tx.get("Note", ""),
+            }
+            if "Seq" in tx and tx["Seq"] is not None:
+                try_tx["Seq"] = tx["Seq"]
+            if tx.get("__sim__"):
+                try_tx["__sim__"] = True
+
+            if action == "BUY":
+                if abs_try is not None:
+                    gross_try = abs_try
+                else:
+                    if is_processed:
+                        gross_usd = max(0.0, float(tx.get("Total_Cost", 0.0) or 0.0) - fee_usd)
+                    elif "Gross_Amount" in tx and tx["Gross_Amount"] is not None:
+                        gross_usd = float(tx["Gross_Amount"])
+                    else:
+                        gross_usd = max(0.0, float(tx.get("Total_Cost", 0.0) or 0.0) - fee_usd)
+                    gross_try = round(gross_usd * fx_dt, 4)
+                try_tx["Gross_Amount"] = gross_try
+                try_tx["TRY_Amount"] = gross_try
+            elif action == "SELL":
+                if abs_try is not None:
+                    proc_try = abs_try
+                else:
+                    if "Gross_Proceeds" in tx and tx["Gross_Proceeds"] is not None:
+                        proc_usd = float(tx["Gross_Proceeds"])
+                    elif "Net_Proceeds" in tx and tx["Net_Proceeds"] is not None:
+                        proc_usd = float(tx["Net_Proceeds"]) + fee_usd
+                    else:
+                        proc_usd = (
+                            abs(float(tx.get("Total_Cost", 0.0) or 0.0))
+                            + float(tx.get("Realized_Profit", 0.0) or 0.0)
+                            + fee_usd
+                        )
+                    proc_try = round(proc_usd * fx_dt, 4)
+                try_tx["Gross_Proceeds"] = proc_try
+                try_tx["TRY_Amount"] = proc_try
+            elif action == "DIVIDEND":
+                if abs_try is not None:
+                    div_try = abs_try
+                else:
+                    if is_processed:
+                        div_usd = float(tx.get("Dividend", 0.0) or 0.0) + fee_usd
+                    else:
+                        div_usd = float(tx.get("Dividend", 0.0) or 0.0)
+                    div_try = round(div_usd * fx_dt, 4)
+                try_tx["Dividend"] = div_try
+                try_tx["TRY_Amount"] = div_try
+            elif action == "DRIP":
+                div_try = (
+                    abs_try
+                    if abs_try is not None
+                    else round(float(tx.get("Dividend", 0.0) or 0.0) * fx_dt, 4)
+                )
+                try_tx["Dividend"] = div_try
+                try_tx["Fee"] = 0.0
+                try_tx["TRY_Amount"] = div_try
+            elif action == "SPLIT":
+                try_tx["Ratio"] = tx.get("Ratio", 1.0)
+                try_tx["Fee"] = 0.0
+
+            try_list.append(try_tx)
+
+        try_raw_dict[ticker] = try_list
+
+    return run_accounting_engine(try_raw_dict, method=method)

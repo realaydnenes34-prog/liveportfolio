@@ -9,12 +9,14 @@ from config.settings import (
     NON_YF_TICKERS,
     PLOTLY_CONFIG,
     RISK_FREE_RATE,
+    RISK_FREE_RATE_TRY,
     TA_SUPPORTED_TICKERS,
     TAX_COLORS,
     TROY_OUNCE_TO_GRAM,
     TZ_TR,
     US_DEFAULT_FEE,
     US_STOCK_TICKERS,
+    get_default_risk_free_rate,
 )
 
 __all__ = [
@@ -28,10 +30,12 @@ __all__ = [
     "NON_YF_TICKERS",
     "PLOTLY_CONFIG",
     "RISK_FREE_RATE",
+    "RISK_FREE_RATE_TRY",
     "TA_SUPPORTED_TICKERS",
     "TAX_COLORS",
     "TROY_OUNCE_TO_GRAM",
     "TZ_TR",
     "US_DEFAULT_FEE",
     "US_STOCK_TICKERS",
+    "get_default_risk_free_rate",
 ]

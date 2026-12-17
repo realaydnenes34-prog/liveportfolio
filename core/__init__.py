@@ -3,6 +3,7 @@ from core.accounting import (
     clean_zero,
     compute_available_qty,
     run_accounting_engine,
+    run_try_accounting_engine,
     sort_raw_transactions,
     tx_sort_key,
 )
@@ -70,6 +71,7 @@ __all__ = [
     "generate_pdf_statement",
     "get_market_statuses",
     "run_accounting_engine",
+    "run_try_accounting_engine",
     "sort_raw_transactions",
     "style_pnl_cells",
     "style_status_cells",

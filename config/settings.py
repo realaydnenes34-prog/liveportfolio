@@ -89,6 +89,15 @@ ALLOCATION_COLORS = ["#2962FF", "#00E676", "#FFAB00", "#00B0FF", "#F97316", "#14
 TAX_COLORS = ["#FF3B69", "#FFAB00", "#00B0FF", "#64748B"]
 
 RISK_FREE_RATE = 0.04
+RISK_FREE_RATE_TRY = 0.36  # TCMB 2026 1-week repo policy rate (36.0%); adjustable in sidebar
+
+
+def get_default_risk_free_rate(currency_mode: str = "USD") -> float:
+    return (
+        RISK_FREE_RATE_TRY
+        if str(currency_mode or "USD").strip().upper() == "TRY"
+        else RISK_FREE_RATE
+    )
 
 DEFAULT_WATCHLIST = [
     {
