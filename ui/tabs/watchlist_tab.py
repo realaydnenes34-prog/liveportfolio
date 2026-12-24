@@ -49,7 +49,17 @@ def render_watchlist_tab(
     watchlist_items = store_obj["watchlist"]
 
     symbols = tuple(item["ticker"] for item in watchlist_items if item.get("ticker"))
-    quotes = fetch_watchlist_data(symbols, cache_nonce=cache_nonce)
+    tefas_syms = tuple(
+        item["ticker"]
+        for item in watchlist_items
+        if item.get("ticker") and str(item.get("asset_class", "")) == "TEFAS Fund"
+    )
+    quotes = fetch_watchlist_data(
+        symbols, cache_nonce=cache_nonce, tefas_symbols=tefas_syms
+    )
+
+    def _fmt_wl_price(val: float, sym: str) -> str:
+        return f"{sym}{val:,.4f}" if 0 < abs(val) < 1.0 else f"{sym}{val:,.2f}"
 
     rows = []
     buy_zone_cnt = 0
@@ -62,6 +72,7 @@ def render_watchlist_tab(
         t_buy = item.get("target_buy")
         t_sell = item.get("target_sell")
         is_held = tkr in open_tickers
+        is_tefas_item = str(item.get("asset_class", "")) == "TEFAS Fund"
 
         if q:
             price = float(q["price"])
@@ -71,7 +82,7 @@ def render_watchlist_tab(
             rsi_lbl, _ = classify_rsi_signal(rsi_val)
             alert_lbl, dist_buy = classify_watchlist_alert(price, t_buy, t_sell)
             spark = q.get("sparkline_30d") or []
-            curr = q.get("currency", "$")
+            curr = q.get("currency", "₺" if (is_tefas_item or tkr.endswith(".IS")) else "$")
 
             if alert_lbl == "BUY ZONE":
                 buy_zone_cnt += 1
@@ -88,7 +99,7 @@ def render_watchlist_tab(
             alert_lbl = "WATCHING"
             dist_buy = None
             spark = []
-            curr = "₺" if tkr.endswith(".IS") else "$"
+            curr = "₺" if (is_tefas_item or tkr.endswith(".IS")) else "$"
 
         rows.append(
             {
@@ -96,13 +107,13 @@ def render_watchlist_tab(
                 "Asset": item.get("name", tkr),
                 "Class": item.get("asset_class", "Equity"),
                 "Position": "HELD" if is_held else "WATCHING",
-                "Price": f"{curr}{price:,.2f}" if price is not None else "N/A",
+                "Price": _fmt_wl_price(price, curr) if price is not None else "N/A",
                 "1D (%)": round(c_1d, 2) if c_1d is not None else None,
                 "1M (%)": round(c_1m, 2) if c_1m is not None else None,
                 "RSI (14)": round(rsi_val, 1) if rsi_val is not None else None,
                 "RSI Signal": rsi_lbl,
-                "Target Buy": f"{curr}{float(t_buy):,.2f}" if t_buy else "-",
-                "Target Sell": f"{curr}{float(t_sell):,.2f}" if t_sell else "-",
+                "Target Buy": _fmt_wl_price(float(t_buy), curr) if t_buy else "-",
+                "Target Sell": _fmt_wl_price(float(t_sell), curr) if t_sell else "-",
                 "Buy Dist (%)": round(dist_buy, 2) if dist_buy is not None else None,
                 "Alert": alert_lbl,
                 "30D Trend": spark if len(spark) >= 2 else [],
@@ -112,7 +123,7 @@ def render_watchlist_tab(
     wl_kpi_html = "".join(
         [
             '<div class="kpi-grid">',
-            f'<div class="kpi-card"><div class="kpi-title">Tracked Symbols</div><div class="kpi-value">{len(watchlist_items)}</div><div class="kpi-sub neu-badge">US &amp; BIST Instruments</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Tracked Symbols</div><div class="kpi-value">{len(watchlist_items)}</div><div class="kpi-sub neu-badge">US, BIST &amp; TEFAS Instruments</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">In Buy Zone</div><div class="kpi-value">{buy_zone_cnt}</div><div class="kpi-sub {"pos-badge" if buy_zone_cnt > 0 else "neu-badge"}">At or Below Target Buy</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">RSI Oversold (&lt;30)</div><div class="kpi-value">{oversold_cnt}</div><div class="kpi-sub {"pos-badge" if oversold_cnt > 0 else "neu-badge"}">Potential Value Entries</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">RSI Overbought (&gt;70)</div><div class="kpi-value">{overbought_cnt}</div><div class="kpi-sub {"neg-badge" if overbought_cnt > 0 else "neu-badge"}">Extended Momentum</div></div>',
@@ -196,12 +207,12 @@ def render_watchlist_tab(
             with st.form(f"watchlist_add_form_{key_ns}", clear_on_submit=False):
                 st.markdown("##### Add or Update Watchlist Symbol")
                 st.caption(
-                    "Target prices use the instrument's native quote currency ($ for US/Commodities, ₺ for BIST `.IS`)."
+                    "Target prices use the instrument's native quote currency ($ for US/Commodities, ₺ for BIST `.IS` & TEFAS funds)."
                 )
                 c1, c2 = st.columns(2)
                 new_tkr = (
                     c1.text_input(
-                        "Yahoo Symbol (e.g. MSFT, TUPRS.IS)",
+                        "Symbol (e.g. MSFT, TUPRS.IS, TLY)",
                         value="MSFT",
                         key=f"wl_sym_{key_ns}",
                     )
@@ -210,7 +221,7 @@ def render_watchlist_tab(
                 )
                 new_class = c2.selectbox(
                     "Asset Class",
-                    options=["US Equity", "US ETF", "BIST Equity", "Commodity"],
+                    options=["US Equity", "US ETF", "BIST Equity", "TEFAS Fund", "Commodity"],
                     key=f"wl_cls_{key_ns}",
                 )
                 new_name = st.text_input(

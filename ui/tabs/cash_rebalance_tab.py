@@ -14,6 +14,7 @@ from data.store import (
     DEFAULT_TARGET_ALLOCATION,
     delete_cash_entry,
     update_cash_entry,
+    validate_cash_entry,
 )
 from services.workspace import persist_workspace_store
 from ui.charts import (
@@ -68,7 +69,16 @@ def render_cash_rebalance_tab(
     cash_summary = compute_cash_balances(cash_ledger, usd_try_rate)
 
     invested_disp = float(df["Current Value"].sum()) if df is not None and not df.empty else 0.0
-    idle_cash_disp = float(cash_summary["total_cash_usd"]) * fx_multiplier
+    idle_cash_disp = (
+        float(
+            cash_summary.get(
+                "total_cash_try",
+                float(cash_summary["total_cash_usd"]) * fx_multiplier,
+            )
+        )
+        if curr_symbol == "₺"
+        else float(cash_summary["total_cash_usd"]) * fx_multiplier
+    )
     total_account_disp = invested_disp + idle_cash_disp
     cash_share_pct = (
         (idle_cash_disp / total_account_disp * 100.0)
@@ -263,7 +273,10 @@ def render_cash_rebalance_tab(
         new_cash_amount=new_cash_deploy,
         buy_only=buy_only_mode,
         drift_threshold_pct=1.0,
+        min_trade_amount=max(0.50, 0.50 * fx_multiplier),
     )
+    if reb.get("warning"):
+        st.warning(reb["warning"])
     df_reb = pd.DataFrame(reb["rows"])
 
     r_col1, r_col2 = st.columns([1.0, 1.25])
@@ -360,7 +373,7 @@ def render_cash_rebalance_tab(
                 "Amount": [
                     PRIVACY_MASK
                     if privacy_mode
-                    else f"{'₺' if r['Currency'] == 'TRY' else '$'}{float(r['Amount']):,.2f}"
+                    else f"{'₺' if str(r.get('Currency', 'USD')).strip().upper() == 'TRY' else '$'}{float(r['Amount']):,.2f}"
                     for _, r in df_cash.iterrows()
                 ],
                 "Note": [
@@ -410,27 +423,34 @@ def render_cash_rebalance_tab(
                     "Note (Optional)", value="", key=f"cash_add_note_{key_ns}"
                 )
                 if st.form_submit_button("Add Cash Entry", use_container_width=True):
+                    c_type_norm = str(c_type).strip().upper()
+                    c_ccy_norm = str(c_ccy).strip().upper()
                     new_entry = {
                         "Date": c_date.strftime("%Y-%m-%d"),
-                        "Type": c_type,
-                        "Currency": c_ccy,
+                        "Type": c_type_norm,
+                        "Currency": c_ccy_norm,
                         "Amount": round(float(c_amt), 2),
-                        "Note": c_note.strip() or f"{c_type.title()} ({c_ccy})",
+                        "Note": c_note.strip() or f"{c_type_norm.title()} ({c_ccy_norm})",
                     }
-                    store_data.setdefault("cash_ledger", []).append(new_entry)
-                    ok, msg = persist_workspace_store(
-                        store_data,
-                        workspace_mode,
-                        commit_message=f"Add {c_type} {c_ccy} cash entry",
-                    )
-                    st.session_state["store_rev"] = (
-                        int(st.session_state.get("store_rev", store_rev)) + 1
-                    )
-                    if ok:
-                        st.toast(f"Cash entry recorded ({msg}).")
+                    c_errs = validate_cash_entry(new_entry)
+                    if c_errs:
+                        for er in c_errs:
+                            st.error(er)
                     else:
-                        st.toast(f"Recorded locally; sync failed ({msg}).")
-                    st.rerun()
+                        store_data.setdefault("cash_ledger", []).append(new_entry)
+                        ok, msg = persist_workspace_store(
+                            store_data,
+                            workspace_mode,
+                            commit_message=f"Add {c_type_norm} {c_ccy_norm} cash entry",
+                        )
+                        st.session_state["store_rev"] = (
+                            int(st.session_state.get("store_rev", store_rev)) + 1
+                        )
+                        if ok:
+                            st.toast(f"Cash entry recorded ({msg}).")
+                        else:
+                            st.toast(f"Recorded locally; sync failed ({msg}).")
+                        st.rerun()
 
         with c_col2:
             st.markdown("##### Edit or Delete Cash Entry")
@@ -441,7 +461,7 @@ def render_cash_rebalance_tab(
 
                 def _fmt_cash_opt(idx: int) -> str:
                     e = cash_ledger[idx]
-                    sym = "₺" if e.get("Currency") == "TRY" else "$"
+                    sym = "₺" if str(e.get("Currency", "USD")).strip().upper() == "TRY" else "$"
                     amt_txt = (
                         PRIVACY_MASK
                         if privacy_mode

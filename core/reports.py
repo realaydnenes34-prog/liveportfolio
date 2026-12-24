@@ -166,7 +166,16 @@ def generate_excel_report(
     total_div = float(df["Dividends"].sum()) if not df.empty else 0.0
     total_net = float(df["Total Net Return"].sum()) if not df.empty else 0.0
     total_fees = float(df["Fees & Tax"].sum()) if not df.empty else 0.0
-    idle_cash_disp = float(cash_summary.get("total_cash_usd", 0.0)) * fx_multiplier
+    idle_cash_disp = (
+        float(
+            cash_summary.get(
+                "total_cash_try",
+                float(cash_summary.get("total_cash_usd", 0.0)) * fx_multiplier,
+            )
+        )
+        if curr_symbol == "₺"
+        else float(cash_summary.get("total_cash_usd", 0.0)) * fx_multiplier
+    )
 
     # 1. Executive Summary
     ws_sum = wb.active
@@ -228,8 +237,16 @@ def generate_excel_report(
                     row["Status"],
                     round(float(row.get("Weight (%)", 0.0)), 2),
                     PRIVACY_MASK if privacy_mode else round(float(row["Quantity"]), 6),
-                    PRIVACY_MASK if privacy_mode else round(float(row["Avg. Cost"]), 2),
-                    round(float(row["Current Price"]), 2),
+                    PRIVACY_MASK if privacy_mode else (
+                        round(float(row["Avg. Cost"]), 6)
+                        if 0 < abs(float(row["Avg. Cost"])) < 1.0
+                        else round(float(row["Avg. Cost"]), 4)
+                    ),
+                    (
+                        round(float(row["Current Price"]), 6)
+                        if 0 < abs(float(row["Current Price"])) < 1.0
+                        else round(float(row["Current Price"]), 4)
+                    ),
                     round(float(row["Daily Change (%)"]), 2),
                     PRIVACY_MASK if privacy_mode else round(float(row["Total Cost"]), 2),
                     PRIVACY_MASK if privacy_mode else round(float(row["Current Value"]), 2),
@@ -408,7 +425,16 @@ def generate_pdf_statement(
     total_realized = float(df["Realized P/L"].sum()) if not df.empty else 0.0
     total_div = float(df["Dividends"].sum()) if not df.empty else 0.0
     total_net = float(df["Total Net Return"].sum()) if not df.empty else 0.0
-    idle_cash_disp = float(cash_summary.get("total_cash_usd", 0.0)) * fx_multiplier
+    idle_cash_disp = (
+        float(
+            cash_summary.get(
+                "total_cash_try",
+                float(cash_summary.get("total_cash_usd", 0.0)) * fx_multiplier,
+            )
+        )
+        if curr_symbol == "₺"
+        else float(cash_summary.get("total_cash_usd", 0.0)) * fx_multiplier
+    )
 
     _section_title("1. ACCOUNT & RISK SUMMARY")
     pf_val = scorecard.get("profit_factor", 0.0)

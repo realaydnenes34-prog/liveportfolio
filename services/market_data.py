@@ -25,7 +25,12 @@ from config.settings import (
     NON_YF_TICKERS,
     TROY_OUNCE_TO_GRAM,
 )
-from core.accounting import clean_zero, run_try_accounting_engine
+from core.accounting import (
+    MONEY_ZERO_EPS,
+    QTY_ZERO_EPS,
+    clean_zero,
+    run_try_accounting_engine,
+)
 from core.indicators import compute_rsi
 from core.market_hours import get_exchange_today, get_market_statuses, is_market_active_for_ticker
 from data.store import resolve_ticker_meta
@@ -34,6 +39,7 @@ from services.tefas import (
     fetch_tefas_fund_info,
     fetch_tefas_history,
     fetch_tefas_snapshot,
+    is_tefas_code_format,
     is_tefas_ticker,
     select_tefas_period_months,
 )
@@ -284,8 +290,8 @@ def fetch_portfolio_data(
             total_quantity = float(txs[-1]["Running_Qty"])
             total_cost_all_tx = float(txs[-1]["Running_Cost"])
         else:
-            total_quantity = sum(tx.get("Quantity", 0.0) for tx in txs)
-            total_cost_all_tx = sum(tx.get("Total_Cost", 0.0) for tx in txs)
+            total_quantity = sum(float(tx.get("Quantity", 0.0) or 0.0) for tx in txs)
+            total_cost_all_tx = sum(float(tx.get("Total_Cost", 0.0) or 0.0) for tx in txs)
         total_invested_buy = sum(
             float(tx.get("Total_Cost", 0.0) or 0.0)
             for tx in txs
@@ -301,18 +307,57 @@ def fetch_portfolio_data(
                 if float(tx.get("Total_Cost", 0.0) or 0.0) > 0
             )
         )
-        realized_profit = sum(tx.get("Realized_Profit", 0.0) for tx in txs)
-        dividends = sum(tx.get("Dividend", 0.0) for tx in txs)
-        total_fees_paid = sum(tx.get("Fee", 0.0) for tx in txs)
+        realized_profit = sum(float(tx.get("Realized_Profit", 0.0) or 0.0) for tx in txs)
+        dividends = sum(float(tx.get("Dividend", 0.0) or 0.0) for tx in txs)
+        total_fees_paid = sum(float(tx.get("Fee", 0.0) or 0.0) for tx in txs)
         cash_dividends = sum(
-            float(tx.get("Dividend", 0.0))
+            float(tx.get("Dividend", 0.0) or 0.0)
             for tx in txs
-            if abs(float(tx.get("Quantity", 0.0))) < 1e-9
+            if abs(float(tx.get("Quantity", 0.0) or 0.0)) < QTY_ZERO_EPS
         )
-        is_closed = abs(total_quantity) < 1e-6
+        is_closed = abs(total_quantity) <= QTY_ZERO_EPS
         if is_closed:
             total_quantity = 0.0
             total_cost_all_tx = 0.0
+
+        # Track end-of-prior-day quantity & same-day cash flows for accurate intraday Daily P/L
+        today_str = get_exchange_today(ticker).strftime("%Y-%m-%d")
+        prev_qty = 0.0
+        today_buys_usd = 0.0
+        today_sells_usd = 0.0
+        today_divs_usd = 0.0
+        for tx in txs:
+            tx_dt_str = str(tx.get("Date", "")).strip()[:10]
+            tx_act = str(tx.get("Action", "")).strip().upper()
+            tx_q = float(tx.get("Quantity", 0.0) or 0.0)
+            if tx_dt_str < today_str:
+                if "Running_Qty" in tx:
+                    prev_qty = float(tx.get("Running_Qty", 0.0) or 0.0)
+                elif tx_act == "SPLIT":
+                    sp_r = float(tx.get("Ratio", 1.0) or 1.0)
+                    if sp_r > 0:
+                        prev_qty *= sp_r
+                else:
+                    prev_qty += tx_q
+            elif tx_dt_str == today_str:
+                if tx_act == "BUY":
+                    today_buys_usd += abs(float(tx.get("Total_Cost", 0.0) or 0.0))
+                elif tx_act == "SELL":
+                    if tx.get("Net_Proceeds") is not None:
+                        today_sells_usd += float(tx["Net_Proceeds"])
+                    else:
+                        today_sells_usd += abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
+                            tx.get("Realized_Profit", 0.0) or 0.0
+                        )
+                elif tx_act == "DIVIDEND":
+                    today_divs_usd += float(tx.get("Dividend", 0.0) or 0.0)
+                elif tx_act == "SPLIT":
+                    sp_r = float(tx.get("Ratio", 1.0) or 1.0)
+                    if sp_r > 0:
+                        prev_qty *= sp_r
+        if abs(prev_qty) <= QTY_ZERO_EPS:
+            prev_qty = 0.0
+        has_same_day_activity = (today_buys_usd > 0) or (today_sells_usd > 0) or (today_divs_usd > 0)
 
         tx_summaries[ticker] = {
             "total_quantity": total_quantity,
@@ -323,11 +368,17 @@ def fetch_portfolio_data(
             "total_fees_paid": total_fees_paid,
             "cash_dividends": cash_dividends,
             "is_closed": is_closed,
+            "prev_qty": prev_qty,
+            "today_buys_usd": today_buys_usd,
+            "today_sells_usd": today_sells_usd,
+            "today_divs_usd": today_divs_usd,
+            "has_same_day_activity": has_same_day_activity,
         }
         is_manual_asset = ticker in NON_YF_TICKERS or bool(meta.get("is_manual", False))
         has_manual_override = _manual_price_value(manual_prices_map, ticker) > 0
-        if not is_closed:
-            if is_tefas_ticker(ticker, meta) and not has_manual_override:
+        needs_quote = (not is_closed) or (prev_qty > QTY_ZERO_EPS and today_sells_usd > 0)
+        if needs_quote and not has_manual_override:
+            if is_tefas_ticker(ticker, meta):
                 open_tefas_tickers.append(ticker)
             elif not is_manual_asset:
                 open_yf_tickers.append(ticker)
@@ -456,6 +507,37 @@ def fetch_portfolio_data(
             native_ccy = str(meta.get("native_currency", "USD") or "USD").upper()
             is_manual_asset = ticker in NON_YF_TICKERS or bool(meta.get("is_manual", False))
 
+            prev_qty = float(s.get("prev_qty", 0.0) or 0.0)
+            today_buys_usd = float(s.get("today_buys_usd", 0.0) or 0.0)
+            today_sells_usd = float(s.get("today_sells_usd", 0.0) or 0.0)
+            today_divs_usd = float(s.get("today_divs_usd", 0.0) or 0.0)
+            has_same_day_activity = bool(s.get("has_same_day_activity", False))
+            has_manual_override = _manual_price_value(manual_prices_map, ticker) > 0
+
+            def _resolve_prev_price_usd() -> float:
+                if has_manual_override:
+                    m_ent = manual_prices_map.get(ticker) if isinstance(manual_prices_map, dict) else None
+                    m_val = _manual_price_value(manual_prices_map, ticker)
+                    m_ccy = str(m_ent.get("currency", m_ent.get("Currency", native_ccy)) if isinstance(m_ent, dict) else native_ccy).upper()
+                    if m_ccy == "TRY" and prev_usd_try_rate > 0:
+                        return m_val / prev_usd_try_rate
+                    return m_val
+                sn = open_snapshots.get(ticker, {})
+                pc = None if is_manual_asset else sn.get("prev_close")
+                if pc is None or pd.isna(pc):
+                    pc = None if is_manual_asset else sn.get("last_price")
+                if pc is not None and not pd.isna(pc):
+                    if ticker == "GC=F":
+                        return float(pc) / TROY_OUNCE_TO_GRAM
+                    if ticker.endswith(".IS") or native_ccy == "TRY":
+                        return float(pc) / (prev_usd_try_rate if prev_usd_try_rate > 0 else usd_try_rate)
+                    return float(pc)
+                ts = tefas_snapshots.get(ticker)
+                if ts and (ts.get("prev_close") or ts.get("last_price")):
+                    t_pc = float(ts.get("prev_close") or ts.get("last_price"))
+                    return t_pc / (prev_usd_try_rate if prev_usd_try_rate > 0 else usd_try_rate)
+                return 0.0
+
             if is_closed:
                 # DRIP cost basis equals net reinvested dividend (Option 1): Net Return = Realized + Dividends
                 total_net_ret = clean_zero(realized_profit + dividends)
@@ -467,6 +549,16 @@ def fetch_portfolio_data(
                 status_label = (
                     "PASSIVE INCOME" if ticker == "USD_NEMA" else "CLOSED"
                 )
+                closed_daily_pnl = 0.0
+                closed_daily_base = 0.0
+                closed_prev_px = 0.0
+                if ticker != "USD_NEMA" and has_same_day_activity:
+                    closed_prev_px = _resolve_prev_price_usd() if prev_qty > QTY_ZERO_EPS else 0.0
+                    prev_eod_val = prev_qty * closed_prev_px
+                    closed_daily_pnl = clean_zero(
+                        (0.0 - prev_eod_val) - today_buys_usd + today_sells_usd + today_divs_usd
+                    )
+                    closed_daily_base = prev_eod_val + today_buys_usd
                 results.append(
                     {
                         "Ticker": ticker,
@@ -478,8 +570,13 @@ def fetch_portfolio_data(
                         "Avg. Cost": 0.0,
                         "Current Price": 0.0,
                         "Daily Change (%)": 0.0,
-                        "Daily P/L": 0.0,
-                        "_prev_price_usd": 0.0,
+                        "Daily P/L": closed_daily_pnl,
+                        "_prev_price_usd": float(closed_prev_px),
+                        "_prev_qty": float(prev_qty),
+                        "_today_buys_usd": float(today_buys_usd),
+                        "_today_sells_usd": float(today_sells_usd),
+                        "_today_divs_usd": float(today_divs_usd),
+                        "_daily_base_usd": float(closed_daily_base),
                         "Total Cost": 0.0,
                         "Current Value": 0.0,
                         "Unrealized P/L": 0.0,
@@ -498,11 +595,11 @@ def fetch_portfolio_data(
                 continue
 
             snap = open_snapshots.get(ticker, {})
-            price_data = None if is_manual_asset else snap.get("last_price")
-            prev_close = None if is_manual_asset else snap.get("prev_close")
-            low_52w_raw = None if is_manual_asset else snap.get("low_52w")
-            high_52w_raw = None if is_manual_asset else snap.get("high_52w")
-            spark_raw = [] if is_manual_asset else (snap.get("sparkline_30d") or [])
+            price_data = None if (is_manual_asset or has_manual_override) else snap.get("last_price")
+            prev_close = None if (is_manual_asset or has_manual_override) else snap.get("prev_close")
+            low_52w_raw = None if (is_manual_asset or has_manual_override) else snap.get("low_52w")
+            high_52w_raw = None if (is_manual_asset or has_manual_override) else snap.get("high_52w")
+            spark_raw = [] if (is_manual_asset or has_manual_override) else (snap.get("sparkline_30d") or [])
 
             if price_data is None or pd.isna(price_data):
                 manual_entry = (
@@ -565,9 +662,13 @@ def fetch_portfolio_data(
                     )
                 else:
                     current_price = avg_cost if avg_cost > 0 else 0.0
-                    if not is_manual_asset:
+                    if is_tefas_ticker(ticker, meta):
                         errors.append(
-                            f"{ticker}: Live quote unavailable — temporarily valued at Avg Cost ({avg_cost:,.2f})."
+                            f"{ticker}: TEFAS live NAV unavailable — temporarily valued at Avg Cost (${avg_cost:,.2f})."
+                        )
+                    elif not is_manual_asset:
+                        errors.append(
+                            f"{ticker}: Live quote unavailable — temporarily valued at Avg Cost (${avg_cost:,.2f})."
                         )
                     prev_price_usd = current_price
                     low_52w_usd = None
@@ -629,9 +730,20 @@ def fetch_portfolio_data(
                 if prev_price_usd > 0
                 else 0.0
             )
-            daily_pnl_usd = clean_zero(
-                total_quantity * (current_price - prev_price_usd)
-            )
+            if has_same_day_activity:
+                prev_eod_val_usd = prev_qty * prev_price_usd
+                daily_pnl_usd = clean_zero(
+                    (current_value - prev_eod_val_usd)
+                    - today_buys_usd
+                    + today_sells_usd
+                    + today_divs_usd
+                )
+                daily_base_usd = prev_eod_val_usd + today_buys_usd
+            else:
+                daily_pnl_usd = clean_zero(
+                    total_quantity * (current_price - prev_price_usd)
+                )
+                daily_base_usd = total_quantity * prev_price_usd
             total_net_ret = clean_zero(pnl_amount + realized_profit + dividends)
             total_roi_pct = clean_zero(
                 (total_net_ret / total_invested_ever * 100.0)
@@ -646,12 +758,17 @@ def fetch_portfolio_data(
                     "Asset Class": asset_class,
                     "Status": "OPEN",
                     "Weight (%)": 0.0,
-                    "Quantity": clean_zero(total_quantity),
+                    "Quantity": clean_zero(total_quantity, eps=QTY_ZERO_EPS),
                     "Avg. Cost": clean_zero(avg_cost),
                     "Current Price": clean_zero(current_price),
                     "Daily Change (%)": daily_return_pct,
                     "Daily P/L": daily_pnl_usd,
                     "_prev_price_usd": float(prev_price_usd),
+                    "_prev_qty": float(prev_qty),
+                    "_today_buys_usd": float(today_buys_usd),
+                    "_today_sells_usd": float(today_sells_usd),
+                    "_today_divs_usd": float(today_divs_usd),
+                    "_daily_base_usd": float(daily_base_usd),
                     "Total Cost": clean_zero(total_cost_all_tx),
                     "Current Value": current_value,
                     "Unrealized P/L": pnl_amount,
@@ -773,7 +890,9 @@ def fetch_historical_chart_data(
 
     start_date = df_tx["Date"].min()
     end_date = max(df_tx["Date"].max(), pd.Timestamp.now().normalize())
-    full_date_index = pd.date_range(start=start_date, end=end_date, freq="B")
+    bday_index = pd.date_range(start=start_date, end=end_date, freq="B")
+    tx_dates = pd.DatetimeIndex(df_tx["Date"].dropna().unique())
+    full_date_index = bday_index.union(tx_dates).sort_values()
     if full_date_index.empty:
         full_date_index = pd.DatetimeIndex([start_date])
     start_date_str = start_date.strftime("%Y-%m-%d")
@@ -814,8 +933,8 @@ def fetch_historical_chart_data(
             usd_hist = None
 
     if usd_hist is not None and not usd_hist.empty:
-        cand_usd = usd_hist.reindex(full_date_index)
-        cand_usd = cand_usd.where(cand_usd > 0, np.nan).ffill().bfill()
+        cand_usd = usd_hist.reindex(full_date_index.union(usd_hist.index)).sort_index()
+        cand_usd = cand_usd.where(cand_usd > 0, np.nan).ffill().bfill().reindex(full_date_index)
         aligned_usd_fx = cand_usd.fillna(DEFAULT_USD_TRY_FALLBACK).astype(float)
     else:
         aligned_usd_fx = pd.Series(
@@ -843,6 +962,60 @@ def fetch_historical_chart_data(
             except Exception:
                 b_hist = None
 
+    def _build_pre_listing_usd_series(tx_list: list[dict], target_index: pd.DatetimeIndex) -> pd.Series:
+        pre_pts: dict[pd.Timestamp, float] = {}
+        last_px_usd: float | None = None
+        for tx in tx_list:
+            act = str(tx.get("Action", "BUY")).upper()
+            d_ts = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+            if act == "SPLIT":
+                try:
+                    sp_r = float(tx.get("Ratio", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    sp_r = 1.0
+                if sp_r > 0 and last_px_usd is not None and last_px_usd > 0:
+                    last_px_usd = last_px_usd / sp_r
+                    pre_pts[d_ts] = last_px_usd
+                continue
+            q = float(tx.get("Quantity", 0.0) or 0.0)
+            c = float(tx.get("Total_Cost", 0.0) or 0.0)
+            r = float(tx.get("Realized_Profit", 0.0) or 0.0)
+            if q > 0 and c > 0:
+                px = c / q
+                pre_pts[d_ts] = px
+                last_px_usd = px
+            elif q < 0:
+                gp = tx.get("Gross_Proceeds")
+                if gp is not None:
+                    try:
+                        gp_f = float(gp)
+                    except (TypeError, ValueError):
+                        gp_f = -1.0
+                else:
+                    gp_f = -1.0
+                if gp_f >= 0:
+                    px = gp_f / abs(q)
+                else:
+                    px = max(0.0, (abs(c) + r + float(tx.get("Fee", 0.0) or 0.0)) / abs(q))
+                if px > 0:
+                    pre_pts[d_ts] = px
+                    last_px_usd = px
+        if not pre_pts:
+            return pd.Series(np.nan, index=target_index, dtype=float)
+        sp = pd.Series(pre_pts, dtype=float).sort_index()
+        sp = sp[~sp.index.duplicated(keep="last")]
+        return sp.reindex(target_index.union(sp.index)).sort_index().ffill().reindex(target_index)
+
+    def _align_with_pre_listing(
+        mkt_usd_series: pd.Series, tx_list: list[dict], first_mkt_dt: pd.Timestamp
+    ) -> pd.Series:
+        aligned = mkt_usd_series.copy()
+        pre_mask = full_date_index < first_mkt_dt
+        if bool(pre_mask.any()):
+            pre_usd = _build_pre_listing_usd_series(tx_list, full_date_index)
+            aligned.loc[pre_mask] = pre_usd.loc[pre_mask]
+        return aligned.fillna(0.0)
+
     all_prices = {}
     tefas_period_str = select_tefas_period_months(start_date)
     for ticker, txs in transactions_dict.items():
@@ -852,7 +1025,13 @@ def fetch_historical_chart_data(
         t_meta = ticker_metas[ticker]
         native_ccy = str(t_meta.get("native_currency", "USD") or "USD").upper()
         is_manual_asset = ticker in NON_YF_TICKERS or bool(t_meta.get("is_manual", False))
-        has_manual_override = _manual_price_value(manual_prices_map, ticker) > 0
+        manual_entry = (
+            manual_prices_map.get(ticker)
+            if isinstance(manual_prices_map, dict)
+            else None
+        )
+        manual_val = _manual_price_value(manual_prices_map, ticker)
+        has_manual_override = manual_val > 0
 
         fetched_yf = False
         closes = None if is_manual_asset else yf_histories.get(ticker)
@@ -869,13 +1048,13 @@ def fetch_historical_chart_data(
                         sp_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
                         s.loc[s.index < sp_dt] = s.loc[s.index < sp_dt] * sp_ratio
 
+            first_mkt_dt = s.index.min()
             if ticker == "GC=F":
-                all_prices[ticker] = (
+                mkt_s = (
                     (s / TROY_OUNCE_TO_GRAM)
                     .reindex(full_date_index.union(s.index))
                     .sort_index()
                     .ffill()
-                    .bfill()
                     .reindex(full_date_index)
                 )
             elif ticker.endswith(".IS") or native_ccy == "TRY":
@@ -883,18 +1062,31 @@ def fetch_historical_chart_data(
                     s.reindex(full_date_index.union(s.index))
                     .sort_index()
                     .ffill()
-                    .bfill()
                     .reindex(full_date_index)
                 )
-                all_prices[ticker] = s_try / aligned_usd_fx
+                mkt_s = s_try / aligned_usd_fx
             else:
-                all_prices[ticker] = (
+                mkt_s = (
                     s.reindex(full_date_index.union(s.index))
                     .sort_index()
                     .ffill()
-                    .bfill()
                     .reindex(full_date_index)
                 )
+            aligned_mkt = _align_with_pre_listing(mkt_s, txs, first_mkt_dt)
+            if has_manual_override and len(aligned_mkt) > 0:
+                m_ccy = str(
+                    manual_entry.get("currency", manual_entry.get("Currency", native_ccy))
+                    if isinstance(manual_entry, dict)
+                    else native_ccy
+                ).upper()
+                fx_latest = (
+                    float(aligned_usd_fx.iloc[-1])
+                    if len(aligned_usd_fx) > 0 and float(aligned_usd_fx.iloc[-1]) > 0
+                    else DEFAULT_USD_TRY_FALLBACK
+                )
+                m_usd = (manual_val / fx_latest) if m_ccy == "TRY" else manual_val
+                aligned_mkt.iloc[-1] = m_usd
+            all_prices[ticker] = aligned_mkt
             fetched_yf = True
 
         if not fetched_yf and is_tefas_ticker(ticker, t_meta) and not has_manual_override:
@@ -905,19 +1097,22 @@ def fetch_historical_chart_data(
             except Exception:
                 tefas_s = pd.Series(dtype=float)
             if tefas_s is not None and not tefas_s.empty:
+                first_t_dt = tefas_s.index.min()
                 tefas_try = (
                     tefas_s.reindex(full_date_index.union(tefas_s.index))
                     .sort_index()
                     .ffill()
-                    .bfill()
                     .reindex(full_date_index)
                 )
-                all_prices[ticker] = tefas_try / aligned_usd_fx
+                all_prices[ticker] = _align_with_pre_listing(
+                    tefas_try / aligned_usd_fx, txs, first_t_dt
+                )
                 fetched_yf = True
 
         if not fetched_yf:
-            pts = {}
+            pts: dict[pd.Timestamp, float] = {}
             net_qty = 0.0
+            last_px: float | None = None
             for tx in txs:
                 tx_act = str(tx.get("Action", "BUY")).upper()
                 d = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
@@ -928,27 +1123,43 @@ def fetch_historical_chart_data(
                         sp_r = 1.0
                     if sp_r > 0:
                         net_qty *= sp_r
+                        if last_px is not None and last_px > 0:
+                            last_px = last_px / sp_r
+                            pts[d] = last_px
                     continue
-                q = tx.get("Quantity", 0.0)
-                c = tx.get("Total_Cost", 0.0)
-                r = tx.get("Realized_Profit", 0.0)
+                q = float(tx.get("Quantity", 0.0) or 0.0)
+                c = float(tx.get("Total_Cost", 0.0) or 0.0)
+                r = float(tx.get("Realized_Profit", 0.0) or 0.0)
                 net_qty += q
                 if q > 0 and c > 0:
-                    pts[d] = c / q
+                    px = c / q
+                    pts[d] = px
+                    last_px = px
                 elif q < 0:
-                    pts[d] = (abs(c) + r) / abs(q)
-            manual_entry = (
-                manual_prices_map.get(ticker)
-                if isinstance(manual_prices_map, dict)
-                else None
-            )
-            manual_val = _manual_price_value(manual_prices_map, ticker)
-            if abs(net_qty) >= 1e-6 and manual_val > 0:
+                    gp = tx.get("Gross_Proceeds")
+                    gp_f = -1.0
+                    if gp is not None:
+                        try:
+                            gp_f = float(gp)
+                        except (TypeError, ValueError):
+                            gp_f = -1.0
+                    if gp_f >= 0:
+                        px = gp_f / abs(q)
+                    else:
+                        px = max(
+                            0.0,
+                            (abs(c) + r + float(tx.get("Fee", 0.0) or 0.0)) / abs(q),
+                        )
+                    if px > 0:
+                        pts[d] = px
+                        last_px = px
+            if abs(net_qty) > QTY_ZERO_EPS and manual_val > 0:
                 m_ccy = str(
                     manual_entry.get(
                         "currency", manual_entry.get("Currency", native_ccy)
                     )
-                    or native_ccy
+                    if isinstance(manual_entry, dict)
+                    else native_ccy
                 ).upper()
                 fx_latest = (
                     float(usd_hist.iloc[-1])
@@ -965,16 +1176,17 @@ def fetch_historical_chart_data(
                 )
                 pts[anchor_date] = m_usd
             if pts:
-                s = pd.Series(pts).sort_index()
+                s = pd.Series(pts, dtype=float).sort_index()
                 s = s[~s.index.duplicated(keep="last")]
+                # Step-wise carry forward avoids artificial linear volatility dampening
                 s_reindexed = s.reindex(full_date_index.union(s.index)).sort_index()
-                s_interp = s_reindexed.interpolate(method="time").ffill().bfill()
-                all_prices[ticker] = s_interp.reindex(full_date_index)
+                s_step = s_reindexed.ffill().reindex(full_date_index).fillna(0.0)
+                all_prices[ticker] = s_step
 
     if not all_prices:
         return pd.DataFrame()
 
-    df_prices = pd.DataFrame(all_prices, index=full_date_index).ffill().bfill()
+    df_prices = pd.DataFrame(all_prices, index=full_date_index).ffill().fillna(0.0)
 
     df_history = pd.DataFrame(index=df_prices.index)
     df_history["USDTRY"] = aligned_usd_fx
@@ -997,7 +1209,7 @@ def fetch_historical_chart_data(
             for tx in txs:
                 tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
                 rq = float(tx.get("Running_Qty", 0.0) or 0.0)
-                if abs(rq) < 1e-6:
+                if abs(rq) <= QTY_ZERO_EPS:
                     rq = 0.0
                     rc = 0.0
                 else:
@@ -1007,7 +1219,7 @@ def fetch_historical_chart_data(
                             rq * float(tx.get("Running_Avg_Cost", 0.0) or 0.0),
                         )
                     )
-                    if abs(rc) < 1e-6:
+                    if abs(rc) <= MONEY_ZERO_EPS:
                         rc = 0.0
                 eod_qty[tx_dt] = rq
                 eod_cost[tx_dt] = rc
@@ -1031,7 +1243,7 @@ def fetch_historical_chart_data(
                     daily_qty[mask] += row["Quantity"]
                     daily_cost[mask] += row["Total_Cost"]
 
-            daily_qty = daily_qty.apply(lambda x: 0.0 if abs(x) < 1e-6 else x)
+            daily_qty = daily_qty.apply(lambda x: 0.0 if abs(x) <= QTY_ZERO_EPS else x)
             daily_cost = daily_cost.where(daily_qty > 0, 0.0)
 
         df_history["Active_Value"] += daily_qty * df_prices[ticker]
@@ -1098,8 +1310,8 @@ def fetch_historical_chart_data(
         for tx in t_try_txs:
             tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
             rq = float(tx.get("Running_Qty", 0.0) or 0.0)
-            rc = 0.0 if abs(rq) < 1e-6 else float(tx.get("Running_Cost", 0.0) or 0.0)
-            if abs(rc) < 1e-6:
+            rc = 0.0 if abs(rq) <= QTY_ZERO_EPS else float(tx.get("Running_Cost", 0.0) or 0.0)
+            if abs(rc) <= MONEY_ZERO_EPS:
                 rc = 0.0
             eod_cost_try[tx_dt] = rc
         s_cost_try = pd.Series(eod_cost_try, dtype=float).sort_index()
@@ -1180,12 +1392,17 @@ def fetch_ta_history(
         hist = _tefas_ohlcv_df(ticker, tefas_p, cache_nonce=cache_nonce)
         if hist.empty:
             raise ValueError(f"Empty TEFAS history for {ticker} ({period})")
+        hist.attrs["source"] = "TEFAS"
         return hist
 
-    hist = yf.Ticker(ticker).history(period=period)
-    if (hist is None or hist.empty) and is_tefas_ticker(ticker, meta=None):
+    try:
+        hist = yf.Ticker(ticker).history(period=period)
+    except Exception:
+        hist = pd.DataFrame()
+    if (hist is None or hist.empty) and is_tefas_code_format(ticker):
         tefas_hist = _tefas_ohlcv_df(ticker, tefas_p, cache_nonce=cache_nonce)
         if not tefas_hist.empty:
+            tefas_hist.attrs["source"] = "TEFAS"
             return tefas_hist
     if hist is None or hist.empty:
         raise ValueError(f"Empty history for {ticker} ({period})")
@@ -1254,9 +1471,9 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
     out["fifty_two_week_high"] = hi_52
     out["fifty_two_week_low"] = lo_52
 
-    if not info and is_tefas_ticker(ticker, meta=None):
+    if not info and is_tefas_code_format(ticker):
         t_info = fetch_tefas_fund_info(ticker)
-        if isinstance(t_info, dict):
+        if isinstance(t_info, dict) and t_info.get("last_price"):
             out["sector"] = t_info.get("category") or "TEFAS Fund"
             out["currency"] = "TRY"
             out["market_cap"] = t_info.get("total_value")
@@ -1266,30 +1483,47 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
 
 @st.cache_data(ttl=120, max_entries=128, show_spinner=False)
 def fetch_watchlist_data(
-    symbols: tuple[str, ...], cache_nonce: int = 0
+    symbols: tuple[str, ...],
+    cache_nonce: int = 0,
+    tefas_symbols: tuple[str, ...] = (),
 ) -> dict[str, dict]:
-    """Fetch 6M history in a single batch for Watchlist price, 1D/1M %, RSI(14), and sparklines."""
+    """Fetch 6M history in a single batch for Watchlist price, 1D/1M %, RSI(14), and sparklines (supports TEFAS)."""
     _ = cache_nonce
     clean_syms = [s.strip().upper() for s in symbols if s and s.strip()]
     if not clean_syms:
         return {}
 
-    try:
-        batch_df = yf.download(
-            clean_syms,
-            period="6mo",
-            group_by="ticker",
-            threads=False,
-            progress=False,
-        )
-    except Exception:
-        batch_df = pd.DataFrame()
+    tefas_set = {s.strip().upper() for s in (tefas_symbols or ()) if s and s.strip()}
+    yf_syms = [s for s in clean_syms if s not in tefas_set]
+
+    batch_df = pd.DataFrame()
+    if yf_syms:
+        try:
+            batch_df = yf.download(
+                yf_syms,
+                period="6mo",
+                group_by="ticker",
+                threads=False,
+                progress=False,
+            )
+        except Exception:
+            batch_df = pd.DataFrame()
 
     results: dict[str, dict] = {}
     for sym in clean_syms:
-        sub = _extract_symbol_df(batch_df, sym)
-        if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
-            sub = _fetch_single_history_fallback(sym, period="6mo")
+        is_tefas_wl = sym in tefas_set
+        sub = pd.DataFrame()
+        if is_tefas_wl:
+            sub = _tefas_ohlcv_df(sym, "6", cache_nonce=cache_nonce)
+        else:
+            sub = _extract_symbol_df(batch_df, sym)
+            if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
+                sub = _fetch_single_history_fallback(sym, period="6mo")
+            if (sub is None or sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty) and is_tefas_code_format(sym):
+                t_sub = _tefas_ohlcv_df(sym, "6", cache_nonce=cache_nonce)
+                if not t_sub.empty:
+                    sub = t_sub
+                    is_tefas_wl = True
 
         if sub is None or sub.empty or "Close" not in sub.columns:
             cached = _get_last_good(_LAST_GOOD_WATCHLIST, sym)
@@ -1337,7 +1571,7 @@ def fetch_watchlist_data(
             "sparkline_30d": [round(float(v), 4) for v in closes.tail(30).tolist()],
             "low_6m": low_6m,
             "high_6m": high_6m,
-            "currency": "₺" if sym.endswith(".IS") else "$",
+            "currency": "₺" if (sym.endswith(".IS") or is_tefas_wl) else "$",
         }
         _set_last_good(_LAST_GOOD_WATCHLIST, sym, entry)
         results[sym] = entry

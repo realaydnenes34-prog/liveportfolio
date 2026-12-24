@@ -27,7 +27,9 @@ def compute_xirr(
         if fx_clean is None or fx_clean.empty:
             return 1.0
         ts = pd.Timestamp(d).normalize()
-        pos = int(fx_clean.index.searchsorted(ts))
+        pos = int(fx_clean.index.searchsorted(ts, side="right")) - 1
+        if pos < 0:
+            pos = 0
         if pos >= len(fx_clean):
             pos = len(fx_clean) - 1
         return float(fx_clean.iloc[pos])
@@ -37,27 +39,27 @@ def compute_xirr(
 
     for _ticker, txs in portfolio_transactions.items():
         for tx in txs:
-            dt = datetime.strptime(tx["Date"], "%Y-%m-%d").date()
+            dt = datetime.strptime(str(tx["Date"]).strip(), "%Y-%m-%d").date()
             if max_tx_dt is None or dt > max_tx_dt:
                 max_tx_dt = dt
-            action = str(tx.get("Action", "BUY")).upper()
+            action = str(tx.get("Action", "BUY")).strip().upper()
 
             if action == "BUY":
-                cf = -float(tx.get("Total_Cost", 0.0))
+                cf = -float(tx.get("Total_Cost", 0.0) or 0.0)
             elif action == "SELL":
-                if "Net_Proceeds" in tx:
+                if "Net_Proceeds" in tx and tx["Net_Proceeds"] is not None:
                     cf = float(tx["Net_Proceeds"])
                 else:
-                    cf = abs(float(tx.get("Total_Cost", 0.0))) + float(
-                        tx.get("Realized_Profit", 0.0)
+                    cf = abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
+                        tx.get("Realized_Profit", 0.0) or 0.0
                     )
-            elif action == "DIVIDEND" and float(tx.get("Quantity", 0.0)) == 0.0:
-                cf = float(tx.get("Dividend", 0.0))
+            elif action == "DIVIDEND" and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9:
+                cf = float(tx.get("Dividend", 0.0) or 0.0)
             else:
                 # DRIP and SPLIT stay internal and are reflected in terminal value
                 cf = 0.0
 
-            if abs(cf) > 1e-9:
+            if math.isfinite(cf) and abs(cf) > 1e-9:
                 by_day[dt] = by_day.get(dt, 0.0) + (cf * _fx_at(dt))
 
     if not by_day:
@@ -68,21 +70,25 @@ def compute_xirr(
         terminal_dt = max_tx_dt
 
     if active_portfolio_value_usd > 1e-4:
-        term_fx = float(fx_clean.iloc[-1]) if (fx_clean is not None and not fx_clean.empty) else 1.0
+        term_fx = _fx_at(terminal_dt)
         by_day[terminal_dt] = by_day.get(terminal_dt, 0.0) + (
             float(active_portfolio_value_usd) * term_fx
         )
 
     flows = sorted(
-        ((dt, amt) for dt, amt in by_day.items() if abs(amt) > 1e-9),
+        ((dt, amt) for dt, amt in by_day.items() if abs(amt) > 1e-9 and math.isfinite(amt)),
         key=lambda x: x[0],
     )
-    if len(flows) < 2:
+    if not flows:
         return None
 
     has_pos = any(amt > 0 for _, amt in flows)
     has_neg = any(amt < 0 for _, amt in flows)
-    if not (has_pos and has_neg):
+    if has_neg and not has_pos:
+        if active_portfolio_value_usd <= 1e-4 and (terminal_dt - flows[0][0]).days >= 1:
+            return -100.0
+        return None
+    if len(flows) < 2 or not (has_pos and has_neg):
         return None
 
     d0 = flows[0][0]
@@ -96,14 +102,20 @@ def compute_xirr(
 
     def _g(u: float) -> float:
         t_ref = 0.0 if u >= 0.0 else t_max
-        return sum(amt * math.exp(-u * (t_yr - t_ref)) for t_yr, amt in t_flows)
+        try:
+            return sum(amt * math.exp(-u * (t_yr - t_ref)) for t_yr, amt in t_flows)
+        except (OverflowError, ZeroDivisionError, ValueError):
+            return float("nan")
 
     def _dg(u: float) -> float:
         t_ref = 0.0 if u >= 0.0 else t_max
-        return -sum(
-            (t_yr - t_ref) * amt * math.exp(-u * (t_yr - t_ref))
-            for t_yr, amt in t_flows
-        )
+        try:
+            return -sum(
+                (t_yr - t_ref) * amt * math.exp(-u * (t_yr - t_ref))
+                for t_yr, amt in t_flows
+            )
+        except (OverflowError, ZeroDivisionError, ValueError):
+            return float("nan")
 
     def _u_to_pct(u: float) -> float | None:
         if not math.isfinite(u) or abs(u) > u_max:
@@ -128,7 +140,10 @@ def compute_xirr(
         df_val = _dg(u)
         if not math.isfinite(df_val) or abs(df_val) < 1e-14 * scale:
             break
-        step = f_val / df_val
+        try:
+            step = f_val / df_val
+        except ZeroDivisionError:
+            break
         if not math.isfinite(step):
             break
         step = max(-10.0, min(10.0, step))
@@ -221,7 +236,15 @@ def compute_twr_and_risk(
     idx = df_history.index
     daily_buys = pd.Series(0.0, index=idx)
     daily_net_cf = pd.Series(0.0, index=idx)
-    for _ticker, txs in portfolio_transactions.items():
+    nema_daily_div = pd.Series(0.0, index=idx)
+    for ticker, txs in portfolio_transactions.items():
+        if str(ticker).strip().upper() == "USD_NEMA":
+            for tx in txs:
+                tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+                pos = int(idx.searchsorted(tx_dt))
+                if pos < len(idx) and str(tx.get("Action", "")).strip().upper() == "DIVIDEND":
+                    nema_daily_div.iloc[pos] += float(tx.get("Dividend", 0.0) or 0.0)
+            continue
         for tx in txs:
             action = str(tx.get("Action", "")).upper()
             tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
@@ -260,17 +283,18 @@ def compute_twr_and_risk(
     total_net = df_history["Total_Net_Profit"].astype(float)
     delta_pnl = total_net.diff()
     delta_pnl.iloc[0] = total_net.iloc[0]
-    delta_pnl = delta_pnl.fillna(0.0)
+    delta_pnl = delta_pnl.fillna(0.0) - nema_daily_div
 
+    cap_base_eps = 1e-4
     prev_val = df_history["Active_Value"].astype(float).shift(1).fillna(0.0)
     active_cost = df_history["Active_Cost"].astype(float)
     net_inflow = np.maximum(daily_net_cf.to_numpy(), 0.0)
     flow_base = np.maximum(prev_val.to_numpy() + net_inflow, daily_buys.to_numpy())
     cap_base = np.where(
-        flow_base >= 1.0,
+        flow_base >= cap_base_eps,
         flow_base,
         np.where(
-            active_cost.to_numpy() >= 1.0,
+            active_cost.to_numpy() >= cap_base_eps,
             active_cost.to_numpy(),
             daily_buys.to_numpy(),
         ),
@@ -280,11 +304,11 @@ def compute_twr_and_risk(
         delta_pnl.to_numpy(),
         cap_base,
         out=np.zeros(len(idx), dtype=float),
-        where=cap_base >= 1.0,
+        where=cap_base >= cap_base_eps,
     )
     r = np.clip(np.where(np.isfinite(raw_r), raw_r, 0.0), -0.9999, 100.0)
 
-    active_mask = cap_base >= 1.0
+    active_mask = cap_base >= cap_base_eps
     has_prev_exposure = prev_val.to_numpy() >= 1e-6
     use_try = c_mode == "TRY" and "USDTRY" in df_history.columns
     fx_s = None

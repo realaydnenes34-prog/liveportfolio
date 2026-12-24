@@ -352,6 +352,23 @@ def save_portfolio_store(
         return False, f"Disk save unavailable ({exc}); active in session memory."
 
 
+def _strict_float_no_bool(val) -> float:
+    """Parse val as float, raising TypeError for booleans or None."""
+    if val is None or isinstance(val, bool):
+        raise TypeError("Boolean or None is not a valid number.")
+    return float(val)
+
+
+def _is_strict_iso_date(date_str: str) -> bool:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+        return False
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
 def validate_transaction_entry(
     ticker: str, tx: dict, available_qty: float | None = None
 ) -> list[str]:
@@ -362,9 +379,7 @@ def validate_transaction_entry(
         errs.append("Ticker symbol is required.")
 
     date_str = str(tx.get("Date", "")).strip()
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
+    if not _is_strict_iso_date(date_str):
         errs.append(f"Invalid Date '{date_str}' (expected YYYY-MM-DD).")
 
     action = str(tx.get("Action", "")).strip().upper()
@@ -372,7 +387,7 @@ def validate_transaction_entry(
         errs.append(f"Invalid Action '{action}' (expected BUY, SELL, DRIP, DIVIDEND, or SPLIT).")
 
     try:
-        qty = float(tx.get("Quantity", 0.0))
+        qty = _strict_float_no_bool(tx.get("Quantity", 0.0))
         if not math.isfinite(qty) or qty < 0:
             errs.append("Quantity must be a non-negative finite number.")
     except (TypeError, ValueError):
@@ -380,7 +395,8 @@ def validate_transaction_entry(
         qty = 0.0
 
     try:
-        fee = float(tx.get("Fee", 0.0))
+        raw_fee = tx.get("Fee", 0.0)
+        fee = 0.0 if raw_fee is None else _strict_float_no_bool(raw_fee)
         if not math.isfinite(fee) or fee < 0:
             errs.append("Fee must be a non-negative finite number.")
     except (TypeError, ValueError):
@@ -391,7 +407,7 @@ def validate_transaction_entry(
             errs.append("BUY requires Quantity > 0.")
         gross = tx.get("Gross_Amount", tx.get("Total_Cost"))
         try:
-            g_val = float(gross)
+            g_val = _strict_float_no_bool(gross)
             if not math.isfinite(g_val) or g_val <= 0:
                 errs.append("BUY requires Gross_Amount > 0.")
         except (TypeError, ValueError):
@@ -407,7 +423,7 @@ def validate_transaction_entry(
                     f"SELL quantity ({qty:.6f}) exceeds available holdings ({avail_f:.6f})."
                 )
         try:
-            gp_val = float(tx.get("Gross_Proceeds", -1.0))
+            gp_val = _strict_float_no_bool(tx.get("Gross_Proceeds", -1.0))
             if not math.isfinite(gp_val) or gp_val < 0:
                 errs.append("SELL requires Gross_Proceeds >= 0.")
         except (TypeError, ValueError):
@@ -416,65 +432,50 @@ def validate_transaction_entry(
         if qty <= 0:
             errs.append("DRIP requires Quantity > 0.")
         try:
-            dv = float(tx.get("Dividend", -1.0))
+            dv = _strict_float_no_bool(tx.get("Dividend", -1.0))
             if not math.isfinite(dv) or dv < 0:
                 errs.append("DRIP requires Dividend >= 0.")
         except (TypeError, ValueError):
             errs.append("DRIP requires numeric Dividend.")
     elif action == "DIVIDEND":
         try:
-            dv = float(tx.get("Dividend", -1.0))
+            dv = _strict_float_no_bool(tx.get("Dividend", -1.0))
             if not math.isfinite(dv) or dv < 0:
                 errs.append("DIVIDEND requires Dividend >= 0.")
         except (TypeError, ValueError):
             errs.append("DIVIDEND requires numeric Dividend.")
     elif action == "SPLIT":
         raw_ratio = tx.get("Ratio")
-        if isinstance(raw_ratio, bool):
-            errs.append("SPLIT Ratio must be numeric.")
-        else:
-            try:
-                r_val = float(raw_ratio)
-                if not math.isfinite(r_val) or r_val <= 0:
-                    errs.append("SPLIT requires Ratio > 0.")
-            except (TypeError, ValueError):
-                errs.append("SPLIT requires numeric Ratio.")
+        try:
+            r_val = _strict_float_no_bool(raw_ratio)
+            if not math.isfinite(r_val) or r_val <= 0:
+                errs.append("SPLIT requires Ratio > 0.")
+        except (TypeError, ValueError):
+            errs.append("SPLIT requires numeric Ratio.")
 
     if "TRY_Amount" in tx and tx["TRY_Amount"] is not None:
-        raw_try = tx["TRY_Amount"]
-        if isinstance(raw_try, bool):
+        try:
+            t_val = _strict_float_no_bool(tx["TRY_Amount"])
+            if not math.isfinite(t_val):
+                errs.append("TRY_Amount must be a finite number.")
+        except (TypeError, ValueError):
             errs.append("TRY_Amount must be numeric.")
-        else:
-            try:
-                t_val = float(raw_try)
-                if not math.isfinite(t_val):
-                    errs.append("TRY_Amount must be a finite number.")
-            except (TypeError, ValueError):
-                errs.append("TRY_Amount must be numeric.")
 
     if "Fee_TRY" in tx and tx["Fee_TRY"] is not None:
-        raw_ft = tx["Fee_TRY"]
-        if isinstance(raw_ft, bool):
+        try:
+            ft_val = _strict_float_no_bool(tx["Fee_TRY"])
+            if not math.isfinite(ft_val) or ft_val < 0:
+                errs.append("Fee_TRY must be a non-negative finite number.")
+        except (TypeError, ValueError):
             errs.append("Fee_TRY must be numeric.")
-        else:
-            try:
-                ft_val = float(raw_ft)
-                if not math.isfinite(ft_val) or ft_val < 0:
-                    errs.append("Fee_TRY must be a non-negative finite number.")
-            except (TypeError, ValueError):
-                errs.append("Fee_TRY must be numeric.")
 
     if "Seq" in tx and tx["Seq"] is not None:
-        raw_seq = tx["Seq"]
-        if isinstance(raw_seq, bool):
+        try:
+            s_val = _strict_float_no_bool(tx["Seq"])
+            if not math.isfinite(s_val):
+                errs.append("Seq must be a finite number.")
+        except (TypeError, ValueError):
             errs.append("Seq must be numeric.")
-        else:
-            try:
-                s_val = float(raw_seq)
-                if not math.isfinite(s_val):
-                    errs.append("Seq must be a finite number.")
-            except (TypeError, ValueError):
-                errs.append("Seq must be numeric.")
 
     return errs
 
@@ -535,23 +536,33 @@ def validate_merged_transactions(existing: dict, incoming: dict) -> dict[str, li
 
 def _tx_fingerprint(ticker: str, tx: dict) -> tuple:
     action = str(tx.get("Action", "BUY")).strip().upper()
-    qty = abs(float(tx.get("Quantity", 0.0) or 0.0))
-    fee = abs(float(tx.get("Fee", 0.0) or 0.0))
+    raw_q = tx.get("Quantity", 0.0)
+    raw_f = tx.get("Fee", 0.0)
+    qty = abs(0.0 if raw_q is None else _strict_float_no_bool(raw_q))
+    fee = abs(0.0 if raw_f is None else _strict_float_no_bool(raw_f))
     if action == "BUY":
-        amt = abs(float(tx.get("Gross_Amount", tx.get("Total_Cost", 0.0)) or 0.0))
+        if "Gross_Amount" in tx and tx["Gross_Amount"] is not None:
+            amt = abs(_strict_float_no_bool(tx["Gross_Amount"]))
+        else:
+            raw_tc = tx.get("Total_Cost", 0.0)
+            tc = abs(0.0 if raw_tc is None else _strict_float_no_bool(raw_tc))
+            amt = max(0.0, tc - fee)
     elif action == "SELL":
-        amt = abs(float(tx.get("Gross_Proceeds", 0.0) or 0.0))
+        raw_gp = tx.get("Gross_Proceeds", 0.0)
+        amt = abs(0.0 if raw_gp is None else _strict_float_no_bool(raw_gp))
     elif action == "SPLIT":
-        amt = abs(float(tx.get("Ratio", 0.0) or 0.0))
+        raw_r = tx.get("Ratio", 0.0)
+        amt = abs(0.0 if raw_r is None else _strict_float_no_bool(raw_r))
     else:
-        amt = abs(float(tx.get("Dividend", 0.0) or 0.0))
+        raw_d = tx.get("Dividend", 0.0)
+        amt = abs(0.0 if raw_d is None else _strict_float_no_bool(raw_d))
     return (
         str(ticker or "").strip().upper(),
         str(tx.get("Date", "")).strip(),
         action,
         round(qty, 6),
-        round(amt, 4) if action == "SPLIT" else round(amt, 2),
-        round(fee, 2),
+        round(amt, 4),
+        round(fee, 4),
     )
 
 
@@ -581,11 +592,11 @@ def find_duplicate_transactions(existing: dict, incoming: dict) -> list[str]:
                 continue
             if fp in existing_fps:
                 warnings.append(
-                    f"{tkr} ({fp[1]} {fp[2]}, Qty {fp[3]:g}, Amt {fp[4]:,.2f}) matches an existing transaction."
+                    f"{tkr} ({fp[1]} {fp[2]}, Qty {fp[3]:g}, Amt {fp[4]:,.4f}) matches an existing transaction."
                 )
             elif fp in seen_incoming:
                 warnings.append(
-                    f"{tkr} ({fp[1]} {fp[2]}, Qty {fp[3]:g}, Amt {fp[4]:,.2f}) appears multiple times in import."
+                    f"{tkr} ({fp[1]} {fp[2]}, Qty {fp[3]:g}, Amt {fp[4]:,.4f}) appears multiple times in import."
                 )
             seen_incoming.add(fp)
     return warnings
@@ -642,9 +653,7 @@ def validate_cash_entry(entry: dict) -> list[str]:
         return ["Cash entry must be a dict."]
 
     date_str = str(entry.get("Date", "")).strip()
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
+    if not _is_strict_iso_date(date_str):
         errs.append(f"Invalid Date '{date_str}' (expected YYYY-MM-DD).")
 
     c_type = str(entry.get("Type", "")).strip().upper()
@@ -656,7 +665,7 @@ def validate_cash_entry(entry: dict) -> list[str]:
         errs.append(f"Invalid Currency '{ccy}' (expected USD or TRY).")
 
     try:
-        amt = float(entry.get("Amount", 0.0))
+        amt = _strict_float_no_bool(entry.get("Amount", 0.0))
         if not math.isfinite(amt) or amt <= 0:
             errs.append("Amount must be > 0.")
     except (TypeError, ValueError):

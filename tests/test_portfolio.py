@@ -3338,6 +3338,546 @@ class Phase9HighSeverityAuditFixesTest(unittest.TestCase):
             normalize_store_data(bad_oversell, strict=True)
 
 
+class Phase10MediumSeverityAuditFixesTest(unittest.TestCase):
+    def test_med01_mixed_seq_and_unsequenced_same_day_order(self):
+        # Unsequenced BUY on same day must run BEFORE Seq=1 SELL so no phantom oversell occurs
+        mixed = {
+            "MIX": [
+                {"Date": "2026-01-10", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 120.0, "Fee": 0.0, "Seq": 1},
+                {"Date": "2026-01-10", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0},
+            ]
+        }
+        proc = run_accounting_engine(mixed, method="WAC")["MIX"]
+        self.assertEqual([r["Action"] for r in proc], ["BUY", "SELL"])
+        self.assertFalse(proc[1].get("Oversell_Warning", False))
+        self.assertAlmostEqual(proc[1]["Realized_Profit"], 20.0, places=4)
+
+        # All-sequenced same-day orders still honor explicit Seq (SELL Seq=1 before BUY Seq=2)
+        all_seq = {
+            "SEQ": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 80.0, "Fee": 0.0, "Seq": 1},
+                {"Date": "2026-01-10", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 100.0, "Fee": 0.0, "Seq": 1},
+                {"Date": "2026-01-10", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 90.0, "Fee": 0.0, "Seq": 2},
+            ]
+        }
+        proc_seq = run_accounting_engine(all_seq, method="FIFO")["SEQ"]
+        self.assertEqual([r["Action"] for r in proc_seq], ["BUY", "SELL", "BUY"])
+        self.assertAlmostEqual(proc_seq[1]["Realized_Profit"], 20.0, places=4)
+
+    def test_med02_unsupported_actions_and_lifo_rejected(self):
+        with self.assertRaises(ValueError):
+            run_accounting_engine({"A": []}, method="LIFO")
+        with self.assertRaises(ValueError):
+            run_try_accounting_engine({"A": []}, method="LIFO")
+
+        raw = {
+            "UNK": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                {"Date": "2026-01-03", "Action": "FEE", "Quantity": 0.0, "Fee": 5.0},
+                {"Date": "2026-01-04", "Action": "BONUS", "Quantity": 1.0},
+            ]
+        }
+        with self.assertLogs("core.accounting", level="WARNING"):
+            rows = run_accounting_engine(raw, method="WAC")["UNK"]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[1].get("Unsupported_Action"))
+        self.assertIn("Unsupported action 'FEE'", rows[1]["Validation_Error"])
+        self.assertTrue(rows[2].get("Unsupported_Action"))
+        self.assertAlmostEqual(rows[-1]["Running_Qty"], 1.0, places=6)
+
+    def test_med03_nan_inf_none_string_and_negative_fee_hardening(self):
+        raw = {
+            "HRD": [
+                {
+                    "Date": "2026-01-02",
+                    "Action": "BUY",
+                    "Quantity": 1.0,
+                    "Gross_Amount": None,
+                    "Total_Cost": 100.0,
+                    "Fee": -5.0,
+                    "TRY_Amount": "4500.5",
+                },
+                {
+                    "Date": "2026-01-05",
+                    "Action": "SELL",
+                    "Quantity": 1.0,
+                    "Gross_Proceeds": float("nan"),
+                    "Fee": None,
+                    "TRY_Amount": "4600.0",
+                },
+            ]
+        }
+        usd_rows = run_accounting_engine(raw, method="WAC")["HRD"]
+        self.assertAlmostEqual(usd_rows[0]["Fee"], 0.0, places=6)
+        self.assertAlmostEqual(usd_rows[0]["TRY_Amount"], 4500.5, places=4)
+        self.assertAlmostEqual(usd_rows[1]["Fee"], 0.0, places=6)
+        self.assertAlmostEqual(usd_rows[1]["TRY_Amount"], -4600.0, places=4)
+        self.assertTrue(math.isfinite(usd_rows[1]["Realized_Profit"]))
+
+        try_rows = run_try_accounting_engine(raw, method="WAC", fallback_fx=45.0)["HRD"]
+        self.assertTrue(math.isfinite(try_rows[1]["Realized_Profit"]))
+
+        # Rebalance cash engine skips NaN/Inf/bool entries and refuses NaN trade-cash entry
+        cs = compute_cash_balances(
+            [
+                {"Date": "2026-01-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 100.0},
+                {"Date": "2026-01-02", "Type": "DEPOSIT", "Currency": "USD", "Amount": float("nan")},
+                {"Date": "2026-01-03", "Type": "DEPOSIT", "Currency": "TRY", "Amount": float("inf")},
+                {"Date": "2026-01-04", "Type": "DEPOSIT", "Currency": "USD", "Amount": True},
+            ],
+            usd_try_rate=50.0,
+        )
+        self.assertAlmostEqual(cs["usd_cash"], 100.0, places=4)
+        self.assertTrue(math.isfinite(cs["total_cash_usd"]))
+        self.assertIsNone(
+            build_cash_entry_for_trade("AAPL", {"Date": "2026-01-02", "Action": "BUY"}, "USD", float("nan"), 1.0)
+        )
+
+    def test_med04_cash_currency_isolation_precision_and_fee_gt_gross(self):
+        cs = compute_cash_balances(
+            [
+                {"Date": "2026-01-01", "Type": "DEPOSIT", "Currency": "USD", "Amount": 100.0},
+                {"Date": "2026-01-02", "Type": "DEPOSIT", "Currency": "EUR", "Amount": 500.0},
+            ],
+            usd_try_rate=50.0,
+        )
+        self.assertAlmostEqual(cs["usd_cash"], 100.0, places=4)
+        self.assertAlmostEqual(cs["try_cash"], 0.0, places=4)
+        self.assertAlmostEqual(cs["total_cash_usd"], 100.0, places=6)
+        self.assertEqual(cs["unsupported_currencies"], ["EUR"])
+
+        # Unsupported currency returns None
+        self.assertIsNone(
+            build_cash_entry_for_trade("AAPL", {"Date": "2026-01-02", "Action": "BUY"}, "EUR", 100.0, 0.0)
+        )
+        # 4-decimal precision preserved
+        buy_e = build_cash_entry_for_trade("AAPL", {"Date": "2026-01-02", "Action": "BUY"}, "USD", 1.2345, 0.0012)
+        self.assertAlmostEqual(buy_e["Amount"], 1.2357, places=4)
+        # Fee > Gross SELL produces WITHDRAWAL net outflow instead of dropping entry
+        sell_loss_fee = build_cash_entry_for_trade("AAPL", {"Date": "2026-01-03", "Action": "SELL"}, "USD", 1.0, 2.5)
+        self.assertEqual(sell_loss_fee["Type"], "WITHDRAWAL")
+        self.assertAlmostEqual(sell_loss_fee["Amount"], 1.5, places=4)
+        # Fee > Gross DIVIDEND produces WITHDRAWAL net tax outflow
+        div_loss_fee = build_cash_entry_for_trade("AAPL", {"Date": "2026-01-04", "Action": "DIVIDEND"}, "TRY", 0.5, 1.25)
+        self.assertEqual(div_loss_fee["Type"], "WITHDRAWAL")
+        self.assertAlmostEqual(div_loss_fee["Amount"], 0.75, places=4)
+
+    def test_med05_micro_btc_holding_preserved(self):
+        from core.accounting import QTY_ZERO_EPS, clean_zero
+
+        self.assertEqual(QTY_ZERO_EPS, 1e-9)
+        self.assertAlmostEqual(clean_zero(4e-7, eps=QTY_ZERO_EPS), 4e-7, places=10)
+        raw = {
+            "BTC-USD": [
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 5e-7, "Gross_Amount": 0.05, "Fee": 0.0},
+                {"Date": "2026-01-05", "Action": "SELL", "Quantity": 1e-7, "Gross_Proceeds": 0.012, "Fee": 0.0},
+            ]
+        }
+        fifo_rows = run_accounting_engine(raw, method="FIFO")["BTC-USD"]
+        wac_rows = run_accounting_engine(raw, method="WAC")["BTC-USD"]
+        self.assertAlmostEqual(fifo_rows[-1]["Running_Qty"], 4e-7, places=10)
+        self.assertAlmostEqual(wac_rows[-1]["Running_Qty"], 4e-7, places=10)
+        self.assertGreater(fifo_rows[-1]["Running_Cost"], 0.0)
+        self.assertGreater(wac_rows[-1]["Running_Cost"], 0.0)
+
+    def test_med06_rebalance_buy_only_drift_try_scale_negative_cash_and_zero_target(self):
+        # buy_only honors drift_threshold_pct
+        plan_bo = compute_rebalance_plan(
+            {"US ETF": 495.0, "Cash": 505.0},
+            {"US ETF": 50.0, "Cash": 50.0},
+            new_cash_amount=10.0,
+            buy_only=True,
+            drift_threshold_pct=2.0,
+        )
+        self.assertTrue(all(r["Action"] == "ON TARGET" and r["Trade Delta"] == 0.0 for r in plan_bo["rows"]))
+
+        # target_sum_pct == 0 must NOT recommend selling everything
+        plan_zero = compute_rebalance_plan(
+            {"US ETF": 800.0, "Cash": 200.0},
+            {"US ETF": 0.0, "Cash": 0.0},
+            new_cash_amount=0.0,
+        )
+        self.assertIn("warning", plan_zero)
+        self.assertTrue(all(r["Action"] == "ON TARGET" and r["Trade Delta"] == 0.0 for r in plan_zero["rows"]))
+
+        # Negative cash withdrawal in standard mode reduces target_total; in buy_only warns
+        plan_wd = compute_rebalance_plan(
+            {"US ETF": 600.0, "Cash": 400.0},
+            {"US ETF": 50.0, "Cash": 50.0},
+            new_cash_amount=-200.0,
+            buy_only=False,
+        )
+        self.assertAlmostEqual(plan_wd["target_total"], 800.0, places=2)
+        plan_wd_bo = compute_rebalance_plan(
+            {"US ETF": 600.0, "Cash": 400.0},
+            {"US ETF": 50.0, "Cash": 50.0},
+            new_cash_amount=-200.0,
+            buy_only=True,
+        )
+        self.assertIn("warning", plan_wd_bo)
+
+        # Scaled min_trade_amount suppresses dust TRY trades (e.g. 5 TRY when min_trade_amount=50)
+        plan_try = compute_rebalance_plan(
+            {"US ETF": 4990.0, "Cash": 5010.0},
+            {"US ETF": 50.0, "Cash": 50.0},
+            drift_threshold_pct=0.05,
+            min_trade_amount=50.0,
+        )
+        self.assertTrue(all(r["Action"] == "ON TARGET" for r in plan_try["rows"]))
+
+    def test_med07_same_day_buy_sell_daily_pnl(self):
+        today_us = get_exchange_today("AAPL").strftime("%Y-%m-%d")
+        yesterday_us = "2026-01-02"
+        raw = {
+            # Bought today at $100, current $105, prev close was $90 -> true intraday P/L = +$5 (NOT +$15!)
+            "NEWDAY": [
+                {"Date": today_us, "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0},
+            ],
+            # Held 1 share (prev close $100), sold ALL today at $112 -> true intraday P/L = +$12 (NOT $0!)
+            "SOLDALL": [
+                {"Date": yesterday_us, "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 90.0, "Fee": 0.0},
+                {"Date": today_us, "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 112.0, "Fee": 0.0},
+            ],
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        idx = pd.date_range("2026-12-22", periods=2, freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "NEWDAY": (idx, [90.0, 105.0]),
+                "SOLDALL": (idx, [100.0, 110.0]),
+                "USDTRY=X": (idx, [45.0, 45.0]),
+                "GC=F": (idx, [3110.35, 3110.35]),
+                "^GSPC": (idx, [6000.0, 6000.0]),
+                "XU100.IS": (idx, [10000.0, 10000.0]),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline")
+        ):
+            results, errs, _fx, _pulse = market_data_svc.fetch_portfolio_data(proc, cache_nonce=1007)
+        self.assertEqual(errs, [])
+        by_tkr = {r["Ticker"]: r for r in results}
+        self.assertAlmostEqual(by_tkr["NEWDAY"]["Daily P/L"], 5.0, places=2)
+        self.assertAlmostEqual(by_tkr["SOLDALL"]["Daily P/L"], 12.0, places=2)
+        self.assertAlmostEqual(by_tkr["NEWDAY"]["_daily_base_usd"], 100.0, places=2)
+        self.assertAlmostEqual(by_tkr["SOLDALL"]["_daily_base_usd"], 100.0, places=2)
+
+    def test_med08_three_letter_us_tickers_not_tefas(self):
+        for sym in ("AMD", "ARM", "AES", "MAC"):
+            self.assertFalse(tefas_svc.is_tefas_ticker(sym, meta=None), sym)
+        self.assertTrue(tefas_svc.is_tefas_ticker("IOG", meta=None))
+        self.assertTrue(tefas_svc.is_tefas_ticker("TLY", meta={"asset_class": "TEFAS Fund"}))
+        self.assertTrue(tefas_svc.is_tefas_code_format("AMD"))
+
+        # fetch_ta_history tries Yahoo FIRST for AMD instead of forcing TEFAS
+        amd_idx = pd.date_range("2026-12-01", periods=5, freq="B")
+        amd_df = pd.DataFrame(
+            {"Open": [150.0] * 5, "High": [155.0] * 5, "Low": [149.0] * 5, "Close": [154.0] * 5, "Volume": [1e6] * 5},
+            index=amd_idx,
+        )
+        fake_tkr = MagicMock()
+        fake_tkr.history.return_value = amd_df
+        with patch.object(market_data_svc.yf, "Ticker", return_value=fake_tkr), patch.object(
+            market_data_svc, "fetch_tefas_history"
+        ) as spy_tefas:
+            hist = market_data_svc.fetch_ta_history("AMD", "1mo", cache_nonce=1008, is_tefas=False)
+        self.assertEqual(len(hist), 5)
+        spy_tefas.assert_not_called()
+
+    def test_med09_tefas_num_thousands_units_cache_guard_and_tz_tr(self):
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("1.234"), 1234.0, places=4)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("1.234.567"), 1234567.0, places=4)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("₺12,34"), 12.34, places=4)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("TRY 1.234,56"), 1234.56, places=4)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("0.123"), 0.123, places=6)
+
+        # Zero/None response must NOT overwrite valid cached fund info
+        tefas_svc.fetch_tefas_fund_info.clear()
+        with patch.object(
+            tefas_svc,
+            "_post_tefas_json",
+            return_value=[{"fonKodu": "ZCT", "fonUnvan": "Test Fund", "sonFiyat": "2,50"}],
+        ):
+            good = tefas_svc.fetch_tefas_fund_info("ZCT", cache_nonce=1009)
+        self.assertAlmostEqual(good["last_price"], 2.5, places=4)
+
+        with patch.object(
+            tefas_svc,
+            "_post_tefas_json",
+            return_value=[{"fonKodu": "ZCT", "fonUnvan": "Test Fund", "sonFiyat": 0}],
+        ):
+            fallback = tefas_svc.fetch_tefas_fund_info("ZCT", cache_nonce=1010)
+        self.assertAlmostEqual(fallback["last_price"], 2.5, places=4)
+
+        # select_tefas_period_months runs cleanly using TZ_TR
+        p_enum = tefas_svc.select_tefas_period_months("2026-12-20")
+        self.assertIn(p_enum, ("1", "3", "6", "12", "36", "60"))
+
+    def test_med10_non_yahoo_history_split_fee_gt_gross_and_step_carry(self):
+        raw = {
+            "PRIV": [
+                {"Date": "2026-01-05", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                {"Date": "2026-01-12", "Action": "SPLIT", "Ratio": 2.0},
+                {"Date": "2026-01-19", "Action": "SELL", "Quantity": 1.0, "Gross_Proceeds": 50.0, "Fee": 60.0},
+            ]
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        overrides = {"PRIV": {"name": "Private Asset", "asset_class": "Other", "native_currency": "USD", "is_manual": True}}
+        idx = pd.date_range("2026-01-05", "2026-01-23", freq="B")
+        mock_batch = _mock_yf_multi_df({"USDTRY=X": (idx, [45.0] * len(idx))})
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline")
+        ):
+            df_h = market_data_svc.fetch_historical_chart_data(
+                proc, asset_overrides=overrides, cache_nonce=1010
+            )
+        # Split date keeps $100 value (NOT $200 artificial 2x jump!)
+        self.assertAlmostEqual(float(df_h.loc[pd.Timestamp("2026-01-12"), "Active_Value"]), 100.0, places=2)
+        # Fee > Gross SELL never creates negative Active_Value
+        self.assertGreaterEqual(float(df_h["Active_Value"].min()), 0.0)
+        # Step carry keeps $100 flat between Jan 5 and Jan 11 (no linear interpolation slump)
+        self.assertAlmostEqual(float(df_h.loc[pd.Timestamp("2026-01-08"), "Active_Value"]), 100.0, places=2)
+
+    def test_med11_ipo_pre_listing_no_bfill_and_weekend_tx_kept(self):
+        # IPO bought at 20 TRY on Dec 12, market starts trading Dec 19 at 50 TRY -> Dec 12-18 must stay at 20 TRY cost, NOT 50 TRY bfill!
+        # Also test Saturday tx date 2026-12-12 (Wait: Dec 12 2026 is Saturday!)
+        raw = {
+            "NEWIPO.IS": [
+                {"Date": "2026-12-12", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 5.0, "Fee": 0.0, "TRY_Amount": 200.0},
+            ]
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        mkt_idx = pd.to_datetime(["2026-12-18", "2026-12-21"])
+        fx_idx = pd.date_range("2026-12-11", "2026-12-22", freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "NEWIPO.IS": (mkt_idx, [50.0, 52.0]),
+                "USDTRY=X": (fx_idx, [40.0] * len(fx_idx)),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline")
+        ):
+            df_h = market_data_svc.fetch_historical_chart_data(proc, cache_nonce=1011)
+        # Weekend tx date 2026-12-12 (Saturday) is preserved in index
+        self.assertIn(pd.Timestamp("2026-12-12"), df_h.index)
+        # Before first market quote (Dec 12..Dec 17), value stays at $5.00 cost (NOT $12.50 backfilled Dec 18 price!)
+        self.assertAlmostEqual(float(df_h.loc[pd.Timestamp("2026-12-12"), "Active_Value"]), 5.0, places=2)
+        self.assertAlmostEqual(float(df_h.loc[pd.Timestamp("2026-12-16"), "Active_Value"]), 5.0, places=2)
+        # On Dec 18 (first listing day), switches to real market value: 10 * 50 / 40 = $12.50
+        self.assertAlmostEqual(float(df_h.loc[pd.Timestamp("2026-12-18"), "Active_Value"]), 12.5, places=2)
+
+    def test_med12_manual_price_overrides_yahoo_and_tefas_fallback_warns(self):
+        raw = {
+            "AAPL": [{"Date": "2026-12-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}],
+            "ZZZ": [{"Date": "2026-12-01", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 40.0, "Fee": 0.0}],
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        overrides = {
+            "ZZZ": {"name": "ZZZ • Missing TEFAS", "asset_class": "TEFAS Fund", "native_currency": "TRY", "is_manual": True}
+        }
+        manual_prices = {"AAPL": {"price": 250.0, "currency": "USD", "updated_at": "2026-12-20"}}
+        idx = pd.date_range("2026-12-18", periods=2, freq="B")
+        mock_batch = _mock_yf_multi_df(
+            {
+                "AAPL": (idx, [200.0, 200.0]),
+                "USDTRY=X": (idx, [45.0, 45.0]),
+                "GC=F": (idx, [3110.35, 3110.35]),
+                "^GSPC": (idx, [6000.0, 6000.0]),
+                "XU100.IS": (idx, [10000.0, 10000.0]),
+            }
+        )
+        with patch.object(market_data_svc.yf, "download", return_value=mock_batch), patch.object(
+            market_data_svc, "fetch_tefas_snapshot", return_value=None
+        ):
+            results, errs, _fx, _pulse = market_data_svc.fetch_portfolio_data(
+                proc, manual_prices=manual_prices, asset_overrides=overrides, cache_nonce=1012
+            )
+        by_tkr = {r["Ticker"]: r for r in results}
+        # Manual override takes precedence over Yahoo quote even when is_manual=False
+        self.assertAlmostEqual(by_tkr["AAPL"]["Current Price"], 250.0, places=2)
+        # Unavailable TEFAS fund emits warning with $ symbol
+        self.assertTrue(any("ZZZ" in e and "$20.00" in e for e in errs))
+
+    def test_med13_xirr_asof_fx_and_total_loss(self):
+        # Weekend transaction (Saturday 2026-01-03) must use Friday FX (40.0), NOT Monday FX (60.0)
+        fx_idx = pd.to_datetime(["2026-01-02", "2026-01-05", "2026-02-02", "2026-06-01"])
+        fx_s = pd.Series([40.0, 60.0, 50.0, 99.0], index=fx_idx)
+        txs = {
+            "X": [
+                {"Date": "2026-01-03", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0, "Total_Cost": 100.0},
+            ]
+        }
+        # As of 2026-02-02: outflow = 100 * 40 = 4000 TRY, terminal = 80 * 50 = 4000 TRY -> XIRR = 0% (NOT using 60 or 99 FX!)
+        x_try = compute_xirr(txs, active_portfolio_value_usd=80.0, as_of_date=date(2026, 2, 2), fx_series=fx_s)
+        self.assertIsNotNone(x_try)
+        self.assertAlmostEqual(x_try, 0.0, places=2)
+
+        # Total loss ($0 remaining) returns -100.0%
+        x_zero = compute_xirr(txs, active_portfolio_value_usd=0.0, as_of_date=date(2026, 6, 1))
+        self.assertEqual(x_zero, -100.0)
+
+    def test_med14_twr_micro_holding_and_usd_nema_excluded(self):
+        idx = pd.date_range("2026-03-02", periods=3, freq="B")
+        # Micro holding $0.50 -> $0.60 (+20%), plus USD_NEMA +$100 interest that must NOT distort equity TWR
+        df_h = pd.DataFrame(
+            {
+                "Active_Cost": [0.50, 0.50, 0.50],
+                "Active_Value": [0.50, 0.55, 0.60],
+                "Total_Net_Profit": [0.0, 100.05, 100.10],
+                "Benchmark (%)": [0.0, 0.0, 0.0],
+            },
+            index=idx,
+        )
+        txs = {
+            "MICRO": [{"Date": idx[0].strftime("%Y-%m-%d"), "Action": "BUY", "Total_Cost": 0.50}],
+            "USD_NEMA": [{"Date": idx[1].strftime("%Y-%m-%d"), "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 100.0}],
+        }
+        res = compute_twr_and_risk(df_h, txs, risk_free_rate=0.04, currency_mode="USD")
+        self.assertAlmostEqual(res["metrics"]["twr_total_pct"], 20.0, places=2)
+
+    def test_med15_excel_sub_dollar_unit_price_precision(self):
+        df_mock = pd.DataFrame(
+            [
+                {
+                    "Ticker": "HMG",
+                    "Asset": "HMG Fund",
+                    "Asset Class": "TEFAS Fund",
+                    "Status": "OPEN",
+                    "Weight (%)": 100.0,
+                    "Quantity": 10000.0,
+                    "Avg. Cost": 0.00127,
+                    "Current Price": 0.00135,
+                    "Daily Change (%)": 0.5,
+                    "Total Cost": 12.70,
+                    "Current Value": 13.50,
+                    "Unrealized P/L": 0.80,
+                    "Unrealized P/L (%)": 6.30,
+                    "Realized P/L": 0.0,
+                    "Dividends": 0.0,
+                    "Fees & Tax": 0.0,
+                    "Total Net Return": 0.80,
+                    "Total ROI (%)": 6.30,
+                }
+            ]
+        )
+        xlsx_bytes = generate_excel_report(
+            df_mock, {}, [], compute_cash_balances([], 46.85), {}, 0.0, {}, "$", 1.0, "WAC", 46.85, False
+        )
+        wb = load_workbook(io.BytesIO(xlsx_bytes))
+        row2 = [c.value for c in wb["Holdings"][2]]
+        self.assertAlmostEqual(float(row2[6]), 0.00127, places=5)
+        self.assertAlmostEqual(float(row2[7]), 0.00135, places=5)
+
+    def test_med16_wilder_rsi_initial_sma(self):
+        # Classic 15-bar sequence: 14 changes -> 10 up (+1.0), 4 down (-0.441176...) giving exact RSI = 85.00 on bar 14
+        # Simpler exact check: 14 changes of 11 gains of +1.0 and 3 losses of -1.0 -> avg_gain=11/14, avg_loss=3/14 -> RS=11/3 -> RSI = 100 - 100/(1+11/3) = 78.5714...
+        # And 17 gains of +1.0, 3 losses of -1.0 in 20 bars, or 14 changes with 85/15 ratio:
+        gains = [8.5] * 10 + [0.0] * 4
+        losses = [0.0] * 10 + [3.75] * 4
+        prices = [100.0]
+        for g, l in zip(gains, losses):
+            prices.append(prices[-1] + g - l)
+        # Verify bar 14 SMA: sum(gains)=85.0, sum(losses)=15.0 -> avg_gain=85/14, avg_loss=15/14 -> RSI == 85.00 EXACT
+        rsi_s = compute_rsi(pd.Series(prices), period=14).dropna()
+        self.assertEqual(len(rsi_s), 1)
+        self.assertAlmostEqual(float(rsi_s.iloc[0]), 85.0, places=4)
+
+    def test_med17_try_cash_exact_no_rounding_drift(self):
+        cs = compute_cash_balances(
+            [{"Date": "2026-01-01", "Type": "DEPOSIT", "Currency": "TRY", "Amount": 10000.0}],
+            usd_try_rate=46.85,
+        )
+        self.assertAlmostEqual(cs["total_cash_try"], 10000.0, places=2)
+        self.assertAlmostEqual(cs["total_cash_try"], 10000.00, places=4)
+
+    def test_med18_simulator_existing_asset_and_edit_try_sync(self):
+        df_ex = pd.DataFrame(
+            [
+                {
+                    "Ticker": "AAPL",
+                    "Quantity": 5.0,
+                    "Total Cost": 500.0,
+                    "Avg. Cost": 100.0,
+                    "Current Price": 120.0,
+                }
+            ]
+        )
+        qty, cost, avg, px, exists = sim_tab_mod._resolve_existing_position_state("AAPL", df_ex, {}, 1.0)
+        self.assertTrue(exists)
+        self.assertAlmostEqual(qty, 5.0, places=4)
+        self.assertAlmostEqual(cost, 500.0, places=4)
+        self.assertAlmostEqual(avg, 100.0, places=4)
+        self.assertAlmostEqual(px, 120.0, places=4)
+
+        self.assertAlmostEqual(sim_tab_mod._resolve_edit_usd_from_try(4500.0, 45.0, 90.0, True), 100.0, places=4)
+        self.assertAlmostEqual(sim_tab_mod._resolve_edit_usd_from_try(4500.0, 45.0, 90.0, False), 90.0, places=4)
+
+    def test_med19_validation_bool_unpadded_date_and_fingerprint(self):
+        # Unpadded date rejected
+        errs_d = validate_transaction_entry(
+            "AAPL", {"Date": "2026-1-5", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}
+        )
+        self.assertTrue(len(errs_d) > 0)
+        # Bool rejected on Quantity, Fee, Gross_Amount, Amount
+        errs_b = validate_transaction_entry(
+            "AAPL", {"Date": "2026-01-05", "Action": "BUY", "Quantity": True, "Gross_Amount": False, "Fee": True}
+        )
+        self.assertGreaterEqual(len(errs_b), 3)
+        errs_cb = validate_cash_entry({"Date": "2026-01-05", "Type": "DEPOSIT", "Currency": "USD", "Amount": True})
+        self.assertTrue(len(errs_cb) > 0)
+
+        # Distinct micro USD_NEMA dividends on same day must NOT collide
+        d1 = {"Date": "2026-08-01", "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 0.002, "Fee": 0.0}
+        d2 = {"Date": "2026-08-01", "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 0.004, "Fee": 0.0}
+        self.assertEqual(find_duplicate_transactions({"USD_NEMA": [d1]}, {"USD_NEMA": [d2]}), [])
+
+        # Legacy Total_Cost BUY matches Gross_Amount + Fee BUY
+        b_legacy = {"Date": "2026-01-05", "Action": "BUY", "Quantity": 1.0, "Total_Cost": 101.5, "Fee": 1.5}
+        b_modern = {"Date": "2026-01-05", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 1.5}
+        self.assertEqual(len(find_duplicate_transactions({"AAPL": [b_legacy]}, {"AAPL": [b_modern]})), 1)
+
+        # compute_available_qty handles unpadded date comparison accurately
+        avail = compute_available_qty(
+            [{"Date": "2026-1-5", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 100.0, "Fee": 0.0}],
+            as_of_date="2026-01-10",
+        )
+        self.assertAlmostEqual(avail, 2.0, places=4)
+
+    def test_med20_watchlist_tefas_fetch(self):
+        t_idx = pd.date_range("2026-10-01", periods=25, freq="B")
+        tefas_s = pd.Series([1.0 + i * 0.01 for i in range(25)], index=t_idx)
+        with patch.object(market_data_svc, "fetch_tefas_history", return_value=tefas_s), patch.object(
+            market_data_svc.yf, "download"
+        ) as spy_yf:
+            wl = market_data_svc.fetch_watchlist_data(("TLY",), cache_nonce=1020, tefas_symbols=("TLY",))
+        spy_yf.assert_not_called()
+        self.assertIn("TLY", wl)
+        self.assertEqual(wl["TLY"]["currency"], "₺")
+        self.assertAlmostEqual(wl["TLY"]["price"], 1.24, places=4)
+
+    def test_med21_vault_usd_nema_and_altin_gross_consistency(self):
+        vault_p = pathlib.Path("/home/antigravity/realaydnenes34-prog/liveportfolio-vault/data/portfolio_data.json")
+        if not vault_p.exists():
+            self.skipTest("Vault file not present")
+        raw = json.loads(vault_p.read_text(encoding="utf-8"))
+        validated, errs = validate_store_data(raw)
+        self.assertIsNotNone(validated)
+        self.assertEqual(errs, [])
+
+        wac_u = run_accounting_engine(validated["transactions"], method="WAC")
+        wac_t = run_try_accounting_engine(wac_u, method="WAC", fallback_fx=46.85)
+        nema_u = next(r for r in wac_u["USD_NEMA"] if r["Date"] == "2026-08-27")
+        nema_t = next(r for r in wac_t["USD_NEMA"] if r["Date"] == "2026-08-27")
+        # Gross 0.03 - 0.005 = 0.025 net USD; Gross 1.36 - 0.24 = 1.12 net TRY (no double taxation!)
+        self.assertAlmostEqual(nema_u["Dividend"], 0.025, places=4)
+        self.assertAlmostEqual(nema_t["Dividend"], 1.12, places=4)
+
+        altin_t = next(r for r in wac_t["ALTIN.IS"] if r["Date"] == "2025-09-18")
+        # Gross 1448.25 - 18.25 = 1430.00 net TRY proceeds (no double fee deduction!)
+        self.assertAlmostEqual(altin_t["Net_Proceeds"], 1430.0, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()
 

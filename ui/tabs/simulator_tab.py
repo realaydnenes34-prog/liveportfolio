@@ -10,7 +10,7 @@ from config.settings import (
     TZ_TR,
     US_STOCK_TICKERS,
 )
-from core.accounting import compute_available_qty, run_accounting_engine
+from core.accounting import QTY_ZERO_EPS, compute_available_qty, run_accounting_engine
 from core.formatters import PRIVACY_MASK, fmt_currency
 from core.rebalance import (
     build_cash_entry_for_trade,
@@ -64,6 +64,58 @@ def _resolve_edit_numeric_default(cur_tx: dict, key: str, default: float = 0.0) 
         return max(0.0, float(raw))
     except (TypeError, ValueError):
         return float(default)
+
+
+def _resolve_existing_position_state(
+    active_ticker: str,
+    df: pd.DataFrame | None,
+    portfolio_transactions: dict | None,
+    fx_multiplier: float,
+) -> tuple[float, float, float, float, bool]:
+    """Return (qty, cost_usd, avg_usd, price_usd, exists_in_portfolio) for active_ticker."""
+    tkr = str(active_ticker or "").strip().upper()
+    row_match = (
+        df[df["Ticker"] == tkr]
+        if (df is not None and not df.empty and "Ticker" in df.columns)
+        else pd.DataFrame()
+    )
+    tkr_txs = (portfolio_transactions or {}).get(tkr, [])
+    exists = (not row_match.empty) or bool(tkr_txs)
+    if not row_match.empty:
+        r_data = row_match.iloc[0]
+        cur_qty = float(r_data["Quantity"])
+        if tkr_txs and "Running_Cost" in tkr_txs[-1]:
+            cur_cost_usd = float(tkr_txs[-1]["Running_Cost"] or 0.0)
+            cur_avg_usd = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
+        else:
+            cur_cost_usd = (
+                float(r_data["Total Cost"]) / fx_multiplier if fx_multiplier > 0 else 0.0
+            )
+            cur_avg_usd = (
+                float(r_data["Avg. Cost"]) / fx_multiplier if fx_multiplier > 0 else 0.0
+            )
+        cur_price_usd = (
+            float(r_data["Current Price"]) / fx_multiplier if fx_multiplier > 0 else 0.0
+        )
+        return cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd, exists
+    if tkr_txs and "Running_Qty" in tkr_txs[-1]:
+        cur_qty = float(tkr_txs[-1].get("Running_Qty", 0.0) or 0.0)
+        cur_cost_usd = float(tkr_txs[-1].get("Running_Cost", 0.0) or 0.0)
+        cur_avg_usd = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
+        return cur_qty, cur_cost_usd, cur_avg_usd, cur_avg_usd, True
+    return 0.0, 0.0, 0.0, 0.0, exists
+
+
+def _resolve_edit_usd_from_try(
+    try_val: float,
+    fx_rate: float,
+    usd_fallback: float,
+    sync_from_try: bool,
+) -> float:
+    """Recalculate USD amount from TRY using fx_rate when sync_from_try is enabled."""
+    if sync_from_try and float(try_val or 0.0) > 0 and float(fx_rate or 0.0) > 0:
+        return _convert_input_to_usd(float(try_val), float(fx_rate), True)
+    return round(float(usd_fallback or 0.0), 4)
 
 
 def _render_add_trade_view(
@@ -393,7 +445,7 @@ def _render_add_trade_view(
 
         elif "SELL" in sim_action:
             avail_as_of = compute_available_qty(existing_raw, as_of_date=str(sim_date))
-            if cur_qty > 0 and avail_as_of > 1e-9:
+            if avail_as_of > QTY_ZERO_EPS:
                 if privacy_mode:
                     st.caption(
                         "Privacy Mode active: position size & proceeds defaults are masked."
@@ -850,6 +902,7 @@ def _render_edit_delete_trade_view(
     workspace_mode: str,
     store_rev: int,
     names_map: dict,
+    usd_try_rate: float = DEFAULT_USD_TRY_FALLBACK,
 ) -> None:
     key_ns = f"{workspace_mode}_{store_rev}"
     tx_map = store_data.get("transactions", {})
@@ -911,6 +964,11 @@ def _render_edit_delete_trade_view(
         key=f"tm_ed_action_{entry_ns}",
     )
     form_ns = f"{entry_ns}_{ed_action}"
+    safe_spot_fx = (
+        float(usd_try_rate)
+        if usd_try_rate and float(usd_try_rate) > 0
+        else DEFAULT_USD_TRY_FALLBACK
+    )
 
     with st.form(f"tm_ed_form_{form_ns}"):
         r1, r2, r3 = st.columns(3)
@@ -1344,6 +1402,7 @@ def render_simulator_tab(
             workspace_mode=workspace_mode,
             store_rev=store_rev,
             names_map=names_map,
+            usd_try_rate=usd_try_rate,
         )
     elif view_mode == "Manual / TEFAS Prices":
         _render_manual_prices_view(

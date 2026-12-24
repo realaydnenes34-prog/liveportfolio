@@ -1,31 +1,45 @@
 import copy
+import math
 import pandas as pd
 
 from config.settings import DEFAULT_USD_TRY_FALLBACK
 
 
+def _finite_float(val) -> float | None:
+    """Return finite float or None for None, bool, NaN, Inf, or unparseable values."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def compute_cash_balances(cash_ledger: list[dict], usd_try_rate: float) -> dict:
-    """Compute USD, TRY, and consolidated USD cash balances from cash ledger entries."""
-    fx = (
-        float(usd_try_rate)
-        if usd_try_rate and usd_try_rate > 0
-        else DEFAULT_USD_TRY_FALLBACK
-    )
+    """Compute USD, TRY, and consolidated USD/TRY cash balances from cash ledger entries."""
+    fx_opt = _finite_float(usd_try_rate)
+    fx = fx_opt if (fx_opt is not None and fx_opt > 0) else DEFAULT_USD_TRY_FALLBACK
     usd_cash = 0.0
     try_cash = 0.0
     total_deposits_usd = 0.0
     total_withdrawals_usd = 0.0
     total_interest_usd = 0.0
+    unsupported_currencies: set[str] = set()
 
     for entry in cash_ledger or []:
         if not isinstance(entry, dict):
             continue
         c_type = str(entry.get("Type", "DEPOSIT")).strip().upper()
         currency = str(entry.get("Currency", "USD")).strip().upper()
-        try:
-            amt = abs(float(entry.get("Amount", 0.0)))
-        except (TypeError, ValueError):
+        if currency not in ("USD", "TRY"):
+            if currency:
+                unsupported_currencies.add(currency)
             continue
+        amt_opt = _finite_float(entry.get("Amount"))
+        if amt_opt is None:
+            continue
+        amt = abs(amt_opt)
 
         usd_equiv = amt if currency == "USD" else (amt / fx)
 
@@ -48,16 +62,19 @@ def compute_cash_balances(cash_ledger: list[dict], usd_try_rate: float) -> dict:
                 try_cash -= amt
             total_withdrawals_usd += usd_equiv
 
-    total_cash_usd = usd_cash + (try_cash / fx)
+    total_cash_usd_exact = usd_cash + (try_cash / fx)
+    total_cash_try_exact = (usd_cash * fx) + try_cash
     net_cash_flow_usd = total_deposits_usd + total_interest_usd - total_withdrawals_usd
     return {
-        "usd_cash": round(usd_cash, 2),
-        "try_cash": round(try_cash, 2),
-        "total_cash_usd": round(total_cash_usd, 2),
-        "total_deposits_usd": round(total_deposits_usd, 2),
-        "total_withdrawals_usd": round(total_withdrawals_usd, 2),
-        "total_interest_usd": round(total_interest_usd, 2),
-        "net_cash_flow_usd": round(net_cash_flow_usd, 2),
+        "usd_cash": round(usd_cash, 4),
+        "try_cash": round(try_cash, 4),
+        "total_cash_usd": round(total_cash_usd_exact, 6),
+        "total_cash_try": round(total_cash_try_exact, 2),
+        "total_deposits_usd": round(total_deposits_usd, 4),
+        "total_withdrawals_usd": round(total_withdrawals_usd, 4),
+        "total_interest_usd": round(total_interest_usd, 4),
+        "net_cash_flow_usd": round(net_cash_flow_usd, 4),
+        "unsupported_currencies": sorted(unsupported_currencies),
     }
 
 
@@ -71,34 +88,51 @@ def build_cash_entry_for_trade(
     """Build a cash ledger entry corresponding to a BUY, SELL, or cash DIVIDEND trade."""
     tkr = str(ticker or "").strip().upper()
     action = str((tx_payload or {}).get("Action", "")).strip().upper()
-    ccy = "TRY" if str(input_currency or "USD").strip().upper() == "TRY" else "USD"
+    ccy = str(input_currency or "USD").strip().upper()
+    if ccy not in ("USD", "TRY"):
+        return None
     date_str = str((tx_payload or {}).get("Date", "")).strip()
+    if not date_str:
+        return None
 
-    try:
-        gross = abs(float(gross_input or 0.0))
-    except (TypeError, ValueError):
-        gross = 0.0
-    try:
-        fee = max(0.0, float(fee_input or 0.0))
-    except (TypeError, ValueError):
-        fee = 0.0
+    gross_opt = _finite_float(gross_input)
+    fee_opt = _finite_float(fee_input)
+    if gross_opt is None or fee_opt is None:
+        return None
+    gross = abs(gross_opt)
+    fee = max(0.0, fee_opt)
 
     if action == "BUY":
         c_type = "WITHDRAWAL"
-        amt = round(gross + fee, 2)
+        amt = round(gross + fee, 4)
         note = f"Auto: BUY {tkr}"
+        if amt <= 1e-6:
+            return None
     elif action == "SELL":
-        c_type = "DEPOSIT"
-        amt = round(max(0.0, gross - fee), 2)
-        note = f"Auto: SELL {tkr}"
+        net = gross - fee
+        if net > 1e-6:
+            c_type = "DEPOSIT"
+            amt = round(net, 4)
+            note = f"Auto: SELL {tkr}"
+        elif net < -1e-6:
+            c_type = "WITHDRAWAL"
+            amt = round(abs(net), 4)
+            note = f"Auto: SELL {tkr} (Net Fee Outflow)"
+        else:
+            return None
     elif action == "DIVIDEND":
-        c_type = "INTEREST"
-        amt = round(max(0.0, gross - fee), 2)
-        note = f"Auto: DIVIDEND {tkr}"
+        net = gross - fee
+        if net > 1e-6:
+            c_type = "INTEREST"
+            amt = round(net, 4)
+            note = f"Auto: DIVIDEND {tkr}"
+        elif net < -1e-6:
+            c_type = "WITHDRAWAL"
+            amt = round(abs(net), 4)
+            note = f"Auto: DIVIDEND {tkr} (Net Tax/Fee Outflow)"
+        else:
+            return None
     else:
-        return None
-
-    if amt <= 0 or not date_str:
         return None
 
     entry = {
@@ -307,67 +341,118 @@ def compute_rebalance_plan(
     new_cash_amount: float = 0.0,
     buy_only: bool = False,
     drift_threshold_pct: float = 1.0,
+    min_trade_amount: float | None = None,
 ) -> dict:
     """Compute target allocation drift and buy/sell or buy-only cash deployment trades."""
     all_classes = list(
         dict.fromkeys(list(asset_class_values.keys()) + list(target_weights_pct.keys()))
     )
-    current_vals = {c: max(0.0, float(asset_class_values.get(c, 0.0))) for c in all_classes}
-    target_pcts = {c: max(0.0, float(target_weights_pct.get(c, 0.0))) for c in all_classes}
-
-    current_total = sum(current_vals.values())
-    cash_in = max(0.0, float(new_cash_amount or 0.0))
-    target_total = current_total + cash_in
-    target_sum_pct = sum(target_pcts.values())
-
-    norm_factor = (100.0 / target_sum_pct) if target_sum_pct > 0 else 0.0
-
-    target_vals = {
-        c: target_total * ((target_pcts[c] * norm_factor) / 100.0) for c in all_classes
+    current_vals = {
+        c: max(0.0, _finite_float(asset_class_values.get(c, 0.0)) or 0.0)
+        for c in all_classes
+    }
+    target_pcts = {
+        c: max(0.0, _finite_float(target_weights_pct.get(c, 0.0)) or 0.0)
+        for c in all_classes
     }
 
-    if buy_only:
-        if cash_in <= 1e-4:
-            deltas = {c: 0.0 for c in all_classes}
+    current_total = sum(current_vals.values())
+    raw_cash = _finite_float(new_cash_amount)
+    if raw_cash is None:
+        raw_cash = 0.0
+    eff_drift_thr = max(0.0, _finite_float(drift_threshold_pct) or 0.0)
+
+    warning: str | None = None
+    target_sum_pct = sum(target_pcts.values())
+    norm_factor = (100.0 / target_sum_pct) if target_sum_pct > 1e-9 else 0.0
+
+    if buy_only and raw_cash < -1e-4:
+        cash_in = 0.0
+        target_total = current_total
+        warning = "Negative cash withdrawal is not supported in Buy-Only mode."
+    elif raw_cash < -1e-4:
+        cash_in = raw_cash
+        if current_total + raw_cash < 0.0:
+            target_total = 0.0
+            warning = "Withdrawal exceeds current portfolio value."
         else:
-            underweight = {
-                c: max(0.0, target_vals[c] - current_vals[c]) for c in all_classes
-            }
-            sum_under = sum(underweight.values())
-            if sum_under > 1e-6:
-                deltas = {
-                    c: cash_in * (underweight[c] / sum_under) for c in all_classes
-                }
-            elif target_sum_pct > 0:
-                deltas = {
-                    c: cash_in * ((target_pcts[c] * norm_factor) / 100.0)
-                    for c in all_classes
-                }
-            else:
-                deltas = {c: 0.0 for c in all_classes}
+            target_total = current_total + raw_cash
     else:
-        deltas = {c: target_vals[c] - current_vals[c] for c in all_classes}
+        cash_in = raw_cash
+        target_total = current_total + cash_in
+
+    min_opt = _finite_float(min_trade_amount)
+    eff_min_trade = (
+        min_opt
+        if (min_opt is not None and min_opt > 0)
+        else max(0.50, target_total * 0.0005)
+    )
+
+    if target_sum_pct <= 1e-9:
+        warning = "Target weights sum to 0%; no rebalance trades generated."
+        target_vals = dict(current_vals)
+        deltas = {c: 0.0 for c in all_classes}
+    else:
+        target_vals = {
+            c: target_total * ((target_pcts[c] * norm_factor) / 100.0)
+            for c in all_classes
+        }
+        if buy_only:
+            if cash_in <= 1e-4:
+                deltas = {c: 0.0 for c in all_classes}
+            else:
+                def _post_drift(cls_name: str) -> float:
+                    eff_p = (target_pcts[cls_name] * norm_factor)
+                    return (
+                        ((current_vals[cls_name] / target_total) * 100.0) - eff_p
+                        if target_total > 0
+                        else 0.0
+                    )
+
+                underweight = {
+                    c: max(0.0, target_vals[c] - current_vals[c])
+                    for c in all_classes
+                    if abs(_post_drift(c)) >= eff_drift_thr
+                }
+                sum_under = sum(underweight.values())
+                if sum_under > 1e-6:
+                    deltas = {
+                        c: (cash_in * (underweight[c] / sum_under))
+                        if c in underweight
+                        else 0.0
+                        for c in all_classes
+                    }
+                else:
+                    deltas = {c: 0.0 for c in all_classes}
+        else:
+            deltas = {c: target_vals[c] - current_vals[c] for c in all_classes}
 
     rows = []
     for c in all_classes:
         cur_v = current_vals[c]
         cur_pct = (cur_v / current_total * 100.0) if current_total > 0 else 0.0
-        eff_tgt_pct = (target_pcts[c] * norm_factor) if target_sum_pct > 0 else 0.0
+        eff_tgt_pct = (target_pcts[c] * norm_factor) if target_sum_pct > 1e-9 else 0.0
         tgt_v = target_vals[c]
         drift_pct = cur_pct - eff_tgt_pct
         action_drift_pct = (
             ((cur_v / target_total * 100.0) - eff_tgt_pct)
-            if (cash_in > 1e-4 and target_total > 0)
+            if (abs(cash_in) > 1e-4 and target_total > 0 and target_sum_pct > 1e-9)
             else drift_pct
         )
         delta = deltas[c]
 
-        if buy_only:
-            action = "BUY" if delta > 0.50 else "ON TARGET"
+        if target_sum_pct <= 1e-9:
+            action = "ON TARGET"
+        elif buy_only:
+            action = (
+                "BUY"
+                if (delta > eff_min_trade and abs(action_drift_pct) >= eff_drift_thr)
+                else "ON TARGET"
+            )
         else:
-            if delta > 0.50 and abs(action_drift_pct) >= drift_threshold_pct:
+            if delta > eff_min_trade and abs(action_drift_pct) >= eff_drift_thr:
                 action = "BUY"
-            elif delta < -0.50 and abs(action_drift_pct) >= drift_threshold_pct:
+            elif delta < -eff_min_trade and abs(action_drift_pct) >= eff_drift_thr:
                 action = "SELL"
             else:
                 action = "ON TARGET"
@@ -386,9 +471,12 @@ def compute_rebalance_plan(
         )
 
     rows.sort(key=lambda r: (-r["Target (%)"], -r["Current Value"]))
-    return {
+    result = {
         "rows": rows,
         "current_total": round(current_total, 2),
         "target_total": round(target_total, 2),
         "target_sum_pct": round(target_sum_pct, 2),
     }
+    if warning:
+        result["warning"] = warning
+    return result

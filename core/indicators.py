@@ -26,26 +26,51 @@ def compute_bollinger_bands(
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    """Wilder-smoothed Relative Strength Index (0-100)."""
+    """Wilder-smoothed Relative Strength Index (0-100) seeded with initial period SMA."""
     s = series.astype(float)
-    delta = s.diff()
-    gain = delta.clip(lower=0.0)
-    loss = (-delta).clip(lower=0.0)
-
-    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-
     rsi = pd.Series(np.nan, index=s.index, dtype=float)
-    valid = avg_gain.notna() & avg_loss.notna()
+    if period <= 0 or len(s) <= period:
+        return rsi
+
+    delta = s.diff()
+    gain = delta.clip(lower=0.0).to_numpy(dtype=float)
+    loss = (-delta).clip(lower=0.0).to_numpy(dtype=float)
+
+    n = len(s)
+    avg_gain = np.full(n, np.nan, dtype=float)
+    avg_loss = np.full(n, np.nan, dtype=float)
+
+    # Collect valid price-change indices (skipping initial NaN from diff() or missing bars)
+    valid_idxs = [i for i in range(n) if np.isfinite(gain[i]) and np.isfinite(loss[i])]
+    if len(valid_idxs) < period:
+        return rsi
+
+    seed_idxs = valid_idxs[:period]
+    seed_pos = seed_idxs[-1]
+    prev_ag = float(np.mean(gain[seed_idxs]))
+    prev_al = float(np.mean(loss[seed_idxs]))
+    avg_gain[seed_pos] = prev_ag
+    avg_loss[seed_pos] = prev_al
+
+    for i in valid_idxs[period:]:
+        prev_ag = ((prev_ag * (period - 1)) + gain[i]) / period
+        prev_al = ((prev_al * (period - 1)) + loss[i]) / period
+        avg_gain[i] = prev_ag
+        avg_loss[i] = prev_al
+
+    valid = np.isfinite(avg_gain) & np.isfinite(avg_loss)
     both_zero = valid & (avg_gain <= 1e-12) & (avg_loss <= 1e-12)
     zero_loss = valid & (avg_loss <= 1e-12) & (avg_gain > 1e-12)
-    normal = valid & (avg_loss > 1e-12)
+    zero_gain = valid & (avg_gain <= 1e-12) & (avg_loss > 1e-12)
+    normal = valid & (avg_gain > 1e-12) & (avg_loss > 1e-12)
 
-    rsi.loc[both_zero] = 50.0
-    rsi.loc[zero_loss] = 100.0
-    rs = avg_gain.loc[normal] / avg_loss.loc[normal]
-    rsi.loc[normal] = 100.0 - (100.0 / (1.0 + rs))
-    return rsi.clip(lower=0.0, upper=100.0)
+    out = np.full(n, np.nan, dtype=float)
+    out[both_zero] = 50.0
+    out[zero_loss] = 100.0
+    out[zero_gain] = 0.0
+    rs = avg_gain[normal] / avg_loss[normal]
+    out[normal] = 100.0 - (100.0 / (1.0 + rs))
+    return pd.Series(out, index=s.index, dtype=float).clip(lower=0.0, upper=100.0)
 
 
 def compute_macd(

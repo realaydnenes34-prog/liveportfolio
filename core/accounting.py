@@ -1,28 +1,50 @@
 from bisect import bisect_right
 from collections import deque
 from datetime import datetime
+import logging
 import math
 from config.settings import DEFAULT_USD_TRY_FALLBACK, US_DEFAULT_FEE, US_STOCK_TICKERS
 
+logger = logging.getLogger(__name__)
+
 TX_ACTION_PRIORITY = {"SPLIT": 0, "BUY": 1, "DRIP": 2, "DIVIDEND": 3, "SELL": 4}
+QTY_ZERO_EPS = 1e-9
+MONEY_ZERO_EPS = 1e-6
+
+
+def _safe_optional_float(val) -> float | None:
+    """Parse val as a finite float; return None for None, bool, NaN, Inf, or invalid strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _safe_finite_float(
+    val, default: float = 0.0, *, allow_negative: bool = True
+) -> float:
+    parsed = _safe_optional_float(val)
+    if parsed is None:
+        return default
+    if not allow_negative and parsed < 0.0:
+        return 0.0
+    return parsed
 
 
 def tx_sort_key(tx: dict) -> tuple:
-    """Return canonical chronological sort key honoring optional numeric Seq."""
-    dt = datetime.strptime(tx["Date"], "%Y-%m-%d")
-    seq_val = tx.get("Seq")
-    if seq_val is not None and not isinstance(seq_val, bool):
-        try:
-            f_seq = float(seq_val)
-            if math.isfinite(f_seq):
-                return (dt, 0, f_seq)
-        except (TypeError, ValueError):
-            pass
-    return (
-        dt,
-        1,
-        float(TX_ACTION_PRIORITY.get(str(tx.get("Action", "BUY")).upper(), 5)),
-    )
+    """Return 3-tier chronological sort key preventing Seq SELL from running before unsequenced BUY/SPLIT/DRIP."""
+    dt = datetime.strptime(str(tx["Date"]).strip(), "%Y-%m-%d")
+    action = str(tx.get("Action", "BUY")).strip().upper()
+    prio = float(TX_ACTION_PRIORITY.get(action, 5))
+    f_seq = _safe_optional_float(tx.get("Seq"))
+    if f_seq is not None:
+        return (dt, 1, f_seq, prio)
+    if prio < 4.0:
+        return (dt, 0, prio, 0.0)
+    return (dt, 2, prio, 0.0)
 
 
 def sort_raw_transactions(raw_txs: list[dict] | None) -> list[dict]:
@@ -30,22 +52,27 @@ def sort_raw_transactions(raw_txs: list[dict] | None) -> list[dict]:
     return sorted(raw_txs or [], key=tx_sort_key)
 
 
-def clean_zero(val) -> float:
-    return 0.0 if abs(float(val)) < 1e-4 else float(val)
+def clean_zero(val, eps: float = MONEY_ZERO_EPS) -> float:
+    f = _safe_optional_float(val)
+    if f is None or abs(f) < eps:
+        return 0.0
+    return f
 
 
 def sell_qty_tolerance(available_qty: float) -> float:
-    """Return strict relative SELL quantity tolerance (0.0 when holdings <= 1e-9)."""
-    if not math.isfinite(available_qty) or available_qty <= 1e-9:
+    """Return strict relative SELL quantity tolerance (0.0 when holdings <= QTY_ZERO_EPS)."""
+    if not math.isfinite(available_qty) or available_qty <= QTY_ZERO_EPS:
         return 0.0
-    return min(1e-6, max(1e-9, available_qty * 1e-6))
+    return min(1e-6, max(QTY_ZERO_EPS, available_qty * 1e-6))
 
 
 def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
     """Automatic ledger and realized P&L engine supporting Weighted Average Cost (WAC) and FIFO."""
     cost_method = str(method or "WAC").strip().upper()
     if cost_method not in ("WAC", "FIFO"):
-        cost_method = "WAC"
+        raise ValueError(
+            f"Unsupported cost method '{method}'. Expected 'WAC' or 'FIFO'."
+        )
 
     processed_dict = {}
 
@@ -58,32 +85,27 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
         processed_list = []
 
         for tx in sorted_txs:
-            action = str(tx.get("Action", "BUY")).upper()
-            date_str = tx["Date"]
-            qty = abs(float(tx.get("Quantity", 0.0) or 0.0))
-            try_amt = tx.get("TRY_Amount", None)
-            fee_try = tx.get("Fee_TRY", None)
+            action = str(tx.get("Action", "BUY")).strip().upper()
+            date_str = str(tx["Date"]).strip()
+            qty = abs(_safe_finite_float(tx.get("Quantity"), 0.0))
+            try_amt = _safe_optional_float(tx.get("TRY_Amount"))
+            raw_fee_try = tx.get("Fee_TRY", None)
+            fee_try_num = _safe_optional_float(raw_fee_try)
+            if fee_try_num is not None and fee_try_num < 0.0:
+                fee_try_num = 0.0
+            fee_try = fee_try_num if fee_try_num is not None else None
             fee_type = tx.get("Fee_Type", None)
             note = tx.get("Note", "")
             is_sim = bool(tx.get("__sim__", False))
             tx_id = tx.get("tx_id")
 
             if "Fee" in tx and tx["Fee"] is not None:
-                fee = float(tx["Fee"])
+                fee = max(0.0, _safe_finite_float(tx["Fee"], 0.0, allow_negative=False))
             else:
                 if ticker in US_STOCK_TICKERS and action in ("BUY", "SELL"):
                     fee = US_DEFAULT_FEE
                 else:
                     fee = 0.0
-
-            fee_try_num: float | None = None
-            if fee_try is not None and not isinstance(fee_try, bool):
-                try:
-                    ft_cand = float(fee_try)
-                    if math.isfinite(ft_cand):
-                        fee_try_num = ft_cand
-                except (TypeError, ValueError):
-                    fee_try_num = None
 
             if (fee > 0 or (fee_try_num is not None and fee_try_num > 0)) and not fee_type:
                 fee_type = (
@@ -93,7 +115,12 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 )
 
             if action == "BUY":
-                gross_amt = float(tx.get("Gross_Amount", tx.get("Total_Cost", 0.0) - fee))
+                gross_opt = _safe_optional_float(tx.get("Gross_Amount"))
+                if gross_opt is not None:
+                    gross_amt = max(0.0, gross_opt)
+                else:
+                    tc_val = _safe_finite_float(tx.get("Total_Cost"), 0.0)
+                    gross_amt = max(0.0, tc_val - fee)
                 total_cost_added = round(gross_amt + fee, 4)
 
                 running_qty += qty
@@ -127,7 +154,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 processed_list.append(entry)
 
             elif action == "DRIP":
-                gross_div = float(tx.get("Dividend", 0.0) or 0.0)
+                gross_div = _safe_finite_float(tx.get("Dividend"), 0.0, allow_negative=False)
                 net_div = round(max(0.0, gross_div - fee), 4)
                 total_cost_added = net_div
 
@@ -162,11 +189,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 processed_list.append(entry)
 
             elif action == "SPLIT":
-                try:
-                    ratio = float(tx.get("Ratio", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    ratio = 1.0
-                if not math.isfinite(ratio) or ratio <= 0:
+                ratio = _safe_finite_float(tx.get("Ratio"), 1.0)
+                if ratio <= 0:
                     ratio = 1.0
 
                 prev_qty = running_qty
@@ -208,9 +232,11 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     running_cost / running_qty if running_qty > 0 else 0.0
                 )
                 prev_running_cost = running_cost
-                gross_proceeds = float(tx.get("Gross_Proceeds", 0.0) or 0.0)
+                gross_proceeds = _safe_finite_float(
+                    tx.get("Gross_Proceeds"), 0.0, allow_negative=False
+                )
                 tol = sell_qty_tolerance(running_qty)
-                is_oversell = (running_qty <= 1e-9) or (qty > running_qty + tol)
+                is_oversell = (running_qty <= QTY_ZERO_EPS) or (qty > running_qty + tol)
 
                 if is_oversell:
                     avail_before = max(0.0, running_qty)
@@ -219,7 +245,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                         f"SELL quantity ({qty:.6f}) exceeds available holdings ({avail_before:.6f})."
                     )
                     net_proceeds = round(gross_proceeds - fee, 4)
-                    if avail_before <= 1e-9:
+                    if avail_before <= QTY_ZERO_EPS:
                         sell_ratio = 0.0
                         cost_removed = 0.0
                         realized_pnl = 0.0
@@ -245,9 +271,10 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                         new_running_cost = 0.0
                     elif cost_method == "FIFO":
                         rem_to_sell = qty
-                        while rem_to_sell > 1e-9 and lots:
+                        while rem_to_sell > 1e-12 and lots:
                             head = lots[0]
-                            if head["qty"] <= rem_to_sell + 1e-9:
+                            lot_tol = sell_qty_tolerance(head["qty"])
+                            if head["qty"] <= rem_to_sell + lot_tol:
                                 rem_to_sell -= head["qty"]
                                 lots.popleft()
                             else:
@@ -261,7 +288,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     else:
                         cost_removed = round(prev_running_cost * sell_ratio, 4)
                         new_running_cost = round(prev_running_cost - cost_removed, 4)
-                        if abs(new_running_cost) < 1e-9:
+                        if abs(new_running_cost) < QTY_ZERO_EPS:
                             new_running_cost = 0.0
 
                     net_proceeds = round(gross_proceeds - fee, 4)
@@ -270,7 +297,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     running_qty -= qty
                     running_cost = new_running_cost
 
-                    if is_full_close or running_qty <= 1e-9:
+                    if is_full_close or running_qty <= QTY_ZERO_EPS:
                         running_qty = 0.0
                         running_cost = 0.0
                         lots.clear()
@@ -312,7 +339,11 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 processed_list.append(entry)
 
             elif action == "DIVIDEND":
-                div_amt = round(float(tx.get("Dividend", 0.0)) - fee, 4)
+                div_amt = round(
+                    _safe_finite_float(tx.get("Dividend"), 0.0, allow_negative=False)
+                    - fee,
+                    4,
+                )
                 avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
                 entry = {
                     "Date": date_str,
@@ -338,9 +369,59 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
 
+            else:
+                val_err = (
+                    f"Unsupported action '{action}' (expected BUY, SELL, DRIP, DIVIDEND, or SPLIT)."
+                )
+                logger.warning("%s on %s: %s", ticker, date_str, val_err)
+                avg_cost_now = running_cost / running_qty if running_qty > 0 else 0.0
+                entry = {
+                    "Date": date_str,
+                    "Action": action,
+                    "Quantity": 0.0,
+                    "Total_Cost": 0.0,
+                    "Realized_Profit": 0.0,
+                    "Dividend": 0.0,
+                    "Fee": 0.0,
+                    "Fee_TRY": fee_try,
+                    "Fee_Type": fee_type,
+                    "Sell_Ratio_Pct": 0.0,
+                    "Running_Qty": running_qty,
+                    "Running_Cost": round(running_cost, 4),
+                    "Running_Avg_Cost": avg_cost_now,
+                    "TRY_Amount": try_amt,
+                    "Note": note,
+                    "Cost_Method": cost_method,
+                    "Unsupported_Action": True,
+                    "Validation_Error": val_err,
+                }
+                if is_sim:
+                    entry["__sim__"] = True
+                if tx_id:
+                    entry["tx_id"] = tx_id
+                processed_list.append(entry)
+
         processed_dict[ticker] = processed_list
 
     return processed_dict
+
+
+def _parse_date_cmp(raw_date) -> datetime | None:
+    s = str(raw_date or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d",):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    parts = s.split("-")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        try:
+            return datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+        except ValueError:
+            return None
+    return None
 
 
 def compute_available_qty(
@@ -352,10 +433,18 @@ def compute_available_qty(
 
     filtered = list(raw_txs)
     if as_of_date is not None:
-        cutoff = str(as_of_date).strip()
-        filtered = [
-            tx for tx in filtered if str(tx.get("Date", "")).strip() <= cutoff
-        ]
+        cutoff_str = str(as_of_date).strip()
+        cutoff_dt = _parse_date_cmp(cutoff_str)
+        kept = []
+        for tx in filtered:
+            raw_d = str(tx.get("Date", "")).strip()
+            tx_dt = _parse_date_cmp(raw_d)
+            if cutoff_dt is not None and tx_dt is not None:
+                if tx_dt <= cutoff_dt:
+                    kept.append(tx)
+            elif raw_d <= cutoff_str:
+                kept.append(tx)
+        filtered = kept
     if not filtered:
         return 0.0
 
@@ -389,22 +478,20 @@ def run_try_accounting_engine(
     fallback_fx: float = DEFAULT_USD_TRY_FALLBACK,
 ) -> dict:
     """Run accounting in historical TRY using recorded TRY_Amount/Fee_TRY or as-of historical USD/TRY."""
-    try:
-        eff_fallback = float(fallback_fx)
-        if not math.isfinite(eff_fallback) or eff_fallback <= 0:
-            eff_fallback = DEFAULT_USD_TRY_FALLBACK
-    except (TypeError, ValueError):
+    cost_method = str(method or "WAC").strip().upper()
+    if cost_method not in ("WAC", "FIFO"):
+        raise ValueError(
+            f"Unsupported cost method '{method}'. Expected 'WAC' or 'FIFO'."
+        )
+
+    eff_fallback = _safe_optional_float(fallback_fx)
+    if eff_fallback is None or eff_fallback <= 0:
         eff_fallback = DEFAULT_USD_TRY_FALLBACK
 
     clean_fx: dict[str, float] = {}
     for k, v in (fx_rates or {}).items():
-        if v is None or isinstance(v, bool):
-            continue
-        try:
-            fv = float(v)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(fv) and fv > 0:
+        fv = _safe_optional_float(v)
+        if fv is not None and fv > 0:
             clean_fx[str(k).strip()[:10]] = fv
     sorted_fx_dates = sorted(clean_fx.keys())
 
@@ -414,42 +501,31 @@ def run_try_accounting_engine(
         try_list: list[dict] = []
 
         for tx in sorted_txs:
-            action = str(tx.get("Action", "BUY")).upper()
-            date_str = str(tx["Date"])
-            qty = abs(float(tx.get("Quantity", 0.0) or 0.0))
+            action = str(tx.get("Action", "BUY")).strip().upper()
+            date_str = str(tx["Date"]).strip()
+            qty = abs(_safe_finite_float(tx.get("Quantity"), 0.0))
             is_processed = "Running_Qty" in tx and "Cost_Method" in tx
             fx_dt = _lookup_fx_asof(date_str, sorted_fx_dates, clean_fx, eff_fallback)
 
             if "Fee" in tx and tx["Fee"] is not None:
-                fee_usd = float(tx["Fee"])
+                fee_usd = max(0.0, _safe_finite_float(tx["Fee"], 0.0, allow_negative=False))
             elif ticker in US_STOCK_TICKERS and action in ("BUY", "SELL"):
                 fee_usd = US_DEFAULT_FEE
             else:
                 fee_usd = 0.0
 
             raw_fee_try = tx.get("Fee_TRY")
-            fee_try_parsed: float | None = None
-            if raw_fee_try is not None and not isinstance(raw_fee_try, bool):
-                try:
-                    ft_val = float(raw_fee_try)
-                    if math.isfinite(ft_val):
-                        fee_try_parsed = abs(ft_val)
-                except (TypeError, ValueError):
-                    fee_try_parsed = None
+            fee_try_parsed = _safe_optional_float(raw_fee_try)
+            if fee_try_parsed is not None:
+                fee_try_parsed = abs(fee_try_parsed)
 
             fee_try_val = (
                 fee_try_parsed if fee_try_parsed is not None else round(fee_usd * fx_dt, 4)
             )
 
             raw_try_amt = tx.get("TRY_Amount")
-            abs_try: float | None = None
-            if raw_try_amt is not None and not isinstance(raw_try_amt, bool):
-                try:
-                    ta_val = float(raw_try_amt)
-                    if math.isfinite(ta_val):
-                        abs_try = abs(ta_val)
-                except (TypeError, ValueError):
-                    abs_try = None
+            abs_try_opt = _safe_optional_float(raw_try_amt)
+            abs_try = abs(abs_try_opt) if abs_try_opt is not None else None
 
             fee_type = tx.get("Fee_Type", None)
             if not fee_type and fee_try_val > 0:
@@ -464,7 +540,7 @@ def run_try_accounting_engine(
                 "Action": action,
                 "Quantity": qty,
                 "Fee": fee_try_val,
-                "Fee_TRY": fee_try_val if fee_try_val > 0 else raw_fee_try,
+                "Fee_TRY": fee_try_val if fee_try_val > 0 else (fee_try_parsed if fee_try_parsed is not None else None),
                 "Fee_Type": fee_type,
                 "Note": tx.get("Note", ""),
             }
@@ -480,11 +556,11 @@ def run_try_accounting_engine(
                     gross_try = abs_try
                 else:
                     if is_processed:
-                        gross_usd = max(0.0, float(tx.get("Total_Cost", 0.0) or 0.0) - fee_usd)
+                        gross_usd = max(0.0, _safe_finite_float(tx.get("Total_Cost"), 0.0) - fee_usd)
                     elif "Gross_Amount" in tx and tx["Gross_Amount"] is not None:
-                        gross_usd = float(tx["Gross_Amount"])
+                        gross_usd = max(0.0, _safe_finite_float(tx.get("Gross_Amount"), 0.0))
                     else:
-                        gross_usd = max(0.0, float(tx.get("Total_Cost", 0.0) or 0.0) - fee_usd)
+                        gross_usd = max(0.0, _safe_finite_float(tx.get("Total_Cost"), 0.0) - fee_usd)
                     gross_try = round(gross_usd * fx_dt, 4)
                 try_tx["Gross_Amount"] = gross_try
                 try_tx["TRY_Amount"] = gross_try
@@ -493,14 +569,15 @@ def run_try_accounting_engine(
                     proc_try = abs_try
                 else:
                     if "Gross_Proceeds" in tx and tx["Gross_Proceeds"] is not None:
-                        proc_usd = float(tx["Gross_Proceeds"])
+                        proc_usd = max(0.0, _safe_finite_float(tx.get("Gross_Proceeds"), 0.0))
                     elif "Net_Proceeds" in tx and tx["Net_Proceeds"] is not None:
-                        proc_usd = float(tx["Net_Proceeds"]) + fee_usd
+                        proc_usd = max(0.0, _safe_finite_float(tx.get("Net_Proceeds"), 0.0) + fee_usd)
                     else:
-                        proc_usd = (
-                            abs(float(tx.get("Total_Cost", 0.0) or 0.0))
-                            + float(tx.get("Realized_Profit", 0.0) or 0.0)
-                            + fee_usd
+                        proc_usd = max(
+                            0.0,
+                            abs(_safe_finite_float(tx.get("Total_Cost"), 0.0))
+                            + _safe_finite_float(tx.get("Realized_Profit"), 0.0)
+                            + fee_usd,
                         )
                     proc_try = round(proc_usd * fx_dt, 4)
                 try_tx["Gross_Proceeds"] = proc_try
@@ -510,9 +587,9 @@ def run_try_accounting_engine(
                     div_try = abs_try
                 else:
                     if is_processed:
-                        div_usd = float(tx.get("Dividend", 0.0) or 0.0) + fee_usd
+                        div_usd = max(0.0, _safe_finite_float(tx.get("Dividend"), 0.0) + fee_usd)
                     else:
-                        div_usd = float(tx.get("Dividend", 0.0) or 0.0)
+                        div_usd = max(0.0, _safe_finite_float(tx.get("Dividend"), 0.0))
                     div_try = round(div_usd * fx_dt, 4)
                 try_tx["Dividend"] = div_try
                 try_tx["TRY_Amount"] = div_try
@@ -521,18 +598,18 @@ def run_try_accounting_engine(
                     div_try = abs_try
                 else:
                     if is_processed:
-                        div_usd = float(tx.get("Dividend", 0.0) or 0.0) + fee_usd
+                        div_usd = max(0.0, _safe_finite_float(tx.get("Dividend"), 0.0) + fee_usd)
                     else:
-                        div_usd = float(tx.get("Dividend", 0.0) or 0.0)
+                        div_usd = max(0.0, _safe_finite_float(tx.get("Dividend"), 0.0))
                     div_try = round(div_usd * fx_dt, 4)
                 try_tx["Dividend"] = div_try
                 try_tx["TRY_Amount"] = div_try
             elif action == "SPLIT":
-                try_tx["Ratio"] = tx.get("Ratio", 1.0)
+                try_tx["Ratio"] = _safe_finite_float(tx.get("Ratio"), 1.0)
                 try_tx["Fee"] = 0.0
 
             try_list.append(try_tx)
 
         try_raw_dict[ticker] = try_list
 
-    return run_accounting_engine(try_raw_dict, method=method)
+    return run_accounting_engine(try_raw_dict, method=cost_method)

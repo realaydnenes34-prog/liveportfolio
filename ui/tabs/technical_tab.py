@@ -1,8 +1,15 @@
 import html
+import math
 import pandas as pd
 import streamlit as st
 
-from config.settings import ASSET_METADATA, ASSET_NAMES, NON_YF_TICKERS, TA_SUPPORTED_TICKERS
+from config.settings import (
+    ASSET_METADATA,
+    ASSET_NAMES,
+    DEFAULT_USD_TRY_FALLBACK,
+    NON_YF_TICKERS,
+    TA_SUPPORTED_TICKERS,
+)
 from core.accounting import clean_zero, run_try_accounting_engine
 from core.analytics import build_ta_trade_markers
 from core.formatters import PRIVACY_MASK, apply_table_styles, style_pnl_cells, style_tx_type
@@ -225,6 +232,13 @@ def render_technical_tab(
         # Fundamentals & Snapshot Strip
         fundamentals = fetch_instrument_fundamentals(selected_ta_ticker)
         fund_ccy = str(fundamentals.get("currency") or "").upper()
+        used_tefas = is_tefas_ta or (ta_full.attrs.get("source") == "TEFAS")
+        safe_fx_mult = float(fx_multiplier) if (fx_multiplier and math.isfinite(float(fx_multiplier)) and float(fx_multiplier) > 0) else 1.0
+        safe_usd_try = (
+            float(usd_try_rate)
+            if (usd_try_rate and math.isfinite(float(usd_try_rate)) and float(usd_try_rate) > 0)
+            else DEFAULT_USD_TRY_FALLBACK
+        )
         if selected_ta_ticker == "GC=F":
             for col in ["Open", "High", "Low", "Close"]:
                 ta_full[col] = ta_full[col] / 31.1035
@@ -232,7 +246,7 @@ def render_technical_tab(
             ta_curr_symbol = "$"
         elif (
             selected_ta_ticker.endswith(".IS")
-            or is_tefas_ta
+            or used_tefas
             or meta_map.get(selected_ta_ticker, {}).get("native_currency") == "TRY"
             or fund_ccy == "TRY"
         ):
@@ -293,13 +307,14 @@ def render_technical_tab(
         div_str = f"{div_val:.2f}%" if div_val is not None else "—"
         pe_str = f"P/E {pe_val:.1f}" if pe_val is not None else (fundamentals.get("sector") or "Market Data")
 
-        # Open position lookup in chart's native currency
+        # Open position lookup in chart's native currency (do NOT mislabel USD cost as EUR/GBP)
         open_match = (
             df[(df["Ticker"] == selected_ta_ticker) & (df["Status"] == "OPEN")]
             if df is not None and not df.empty
             else pd.DataFrame()
         )
         ta_avg_cost = None
+        ta_avg_cost_line_compatible = ta_curr_symbol in ("$", "₺")
         if not open_match.empty:
             pos_row = open_match.iloc[0]
             tkr_txs = portfolio_transactions.get(selected_ta_ticker, [])
@@ -319,7 +334,7 @@ def render_technical_tab(
                     ta_try_fb = run_try_accounting_engine(
                         {selected_ta_ticker: tkr_txs},
                         method=ta_method,
-                        fallback_fx=usd_try_rate,
+                        fallback_fx=safe_usd_try,
                     ).get(selected_ta_ticker, [])
                     ta_avg_cost = (
                         float(ta_try_fb[-1].get("Running_Avg_Cost", 0.0) or 0.0)
@@ -327,29 +342,24 @@ def render_technical_tab(
                         else 0.0
                     )
                 else:
-                    avg_usd = (
-                        float(pos_row["Avg. Cost"]) / fx_multiplier
-                        if fx_multiplier > 0
-                        else 0.0
-                    )
-                    ta_avg_cost = avg_usd * usd_try_rate
+                    avg_usd = float(pos_row["Avg. Cost"]) / safe_fx_mult
+                    ta_avg_cost = avg_usd * safe_usd_try
             else:
                 if tkr_txs and "Running_Avg_Cost" in tkr_txs[-1]:
                     ta_avg_cost = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
                 else:
-                    ta_avg_cost = (
-                        float(pos_row["Avg. Cost"]) / fx_multiplier
-                        if fx_multiplier > 0
-                        else 0.0
-                    )
+                    ta_avg_cost = float(pos_row["Avg. Cost"]) / safe_fx_mult
             unreal_pct = float(pos_row["Unrealized P/L (%)"])
             pos_cls = "pos" if unreal_pct > 1e-4 else ("neg" if unreal_pct < -1e-4 else "")
             if privacy_mode:
                 pos_val_str = f"OPEN • {unreal_pct:+.2f}%"
                 pos_sub_str = "Avg Cost: •••••"
-            else:
+            elif ta_avg_cost_line_compatible:
                 pos_val_str = f"OPEN • {unreal_pct:+.2f}%"
                 pos_sub_str = f"Avg Cost: {ta_curr_symbol}{ta_avg_cost:,.2f}"
+            else:
+                pos_val_str = f"OPEN • {unreal_pct:+.2f}%"
+                pos_sub_str = f"Avg Cost: ${ta_avg_cost:,.2f} (USD)"
         elif selected_ta_ticker in portfolio_transactions:
             pos_cls = ""
             pos_val_str = "CLOSED"
@@ -374,7 +384,7 @@ def render_technical_tab(
 
         # Build main series (use clean Area Curve for TEFAS daily single-NAV points)
         is_candle = (ta_chart_type == "Candlestick") and not (
-            is_tefas_ta
+            used_tefas
             and {"High", "Low"}.issubset(ta_df.columns)
             and bool((ta_df["High"] == ta_df["Low"]).all())
         )
@@ -495,6 +505,7 @@ def render_technical_tab(
             "Avg. Cost Line" in show_layers
             and ta_avg_cost is not None
             and ta_avg_cost > 0
+            and ta_avg_cost_line_compatible
             and not privacy_mode
         ):
             price_lines.append(

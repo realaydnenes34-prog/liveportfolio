@@ -208,10 +208,14 @@ def render_kpi_strip(
     )
 
     total_daily_pnl = float(df["Daily P/L"].sum()) if has_rows else 0.0
-    prev_total_val = total_current - total_daily_pnl
-    total_daily_pct = (
-        (total_daily_pnl / prev_total_val * 100.0) if prev_total_val > 0 else 0.0
-    )
+    attr_daily_base = df.attrs.get("daily_base_value") if has_rows else None
+    if attr_daily_base is not None and float(attr_daily_base) > 0:
+        total_daily_pct = (total_daily_pnl / float(attr_daily_base)) * 100.0
+    else:
+        prev_total_val = total_current - total_daily_pnl
+        total_daily_pct = (
+            (total_daily_pnl / prev_total_val * 100.0) if prev_total_val > 0 else 0.0
+        )
 
     realized_pnl = float(df["Realized P/L"].sum()) if has_rows else 0.0
     total_dividends = float(df["Dividends"].sum()) if has_rows else 0.0

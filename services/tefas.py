@@ -11,6 +11,8 @@ import urllib.request
 import pandas as pd
 import streamlit as st
 
+from config.settings import ASSET_METADATA, TZ_TR
+
 TEFAS_PERIOD_HISTORY_URL = "https://www.tefas.gov.tr/api/funds/fonFiyatBilgiGetir"
 TEFAS_FUND_INFO_URL = "https://www.tefas.gov.tr/api/funds/fonBilgiGetir"
 
@@ -67,6 +69,11 @@ def _parse_tefas_num(val) -> float | None:
     s = str(val).strip()
     if not s or s == "-":
         return None
+    # Strip currency symbols, unit tokens, and whitespace/NBSP
+    s = re.sub(r"[\s\u00a0]+", "", s)
+    s = re.sub(r"(?:TRY|TL|[₺$%€£])", "", s, flags=re.IGNORECASE)
+    if not s or s == "-":
+        return None
     if "," in s and "." not in s:
         s = s.replace(",", ".")
     elif "," in s and "." in s:
@@ -74,6 +81,10 @@ def _parse_tefas_num(val) -> float | None:
             s = s.replace(".", "").replace(",", ".")
         else:
             s = s.replace(",", "")
+    elif "." in s and "," not in s:
+        # Handle Turkish thousands grouping like "1.234" or "1.234.567"
+        if re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:\.\d{3})+", s):
+            s = s.replace(".", "")
     try:
         f = float(s)
         return f if math.isfinite(f) else None
@@ -81,25 +92,34 @@ def _parse_tefas_num(val) -> float | None:
         return None
 
 
-def is_tefas_ticker(ticker: str, meta: dict | None = None) -> bool:
-    """Return True if ticker represents a 3-letter TEFAS mutual fund code."""
+def is_tefas_code_format(ticker: str) -> bool:
+    """Return True if ticker matches the 3-character ASCII TEFAS fund code syntax."""
     tkr = str(ticker or "").strip().upper()
     if not tkr or tkr == "USD_NEMA":
         return False
     if any(ch in tkr for ch in (".", "=", "^", "-", "/")):
         return False
-    if not (len(tkr) == 3 and tkr.isalnum() and tkr.isascii()):
+    return len(tkr) == 3 and tkr.isalnum() and tkr.isascii()
+
+
+def is_tefas_ticker(ticker: str, meta: dict | None = None) -> bool:
+    """Return True only when ticker has 3-char TEFAS syntax AND is explicitly classified as a TEFAS Fund."""
+    tkr = str(ticker or "").strip().upper()
+    if not is_tefas_code_format(tkr):
         return False
     if meta is not None:
         return str(meta.get("asset_class", "")) == "TEFAS Fund"
-    return True
+    base_meta = ASSET_METADATA.get(tkr)
+    if base_meta is not None:
+        return str(base_meta.get("asset_class", "")) == "TEFAS Fund"
+    return False
 
 
 def select_tefas_period_months(start_date) -> str:
     """Choose the smallest valid TEFAS period lookback enum covering start_date."""
     try:
         start_ts = pd.Timestamp(start_date).tz_localize(None).normalize()
-        today_ts = pd.Timestamp(date.today())
+        today_ts = pd.Timestamp(datetime.now(TZ_TR).date())
         days = max(1, (today_ts - start_ts).days + 7)
     except Exception:
         return "12"
@@ -277,8 +297,11 @@ def fetch_tefas_fund_info(fund_code: str, cache_nonce: int = 0) -> dict | None:
             "investor_count": _parse_tefas_num(row.get("yatirimciSayi")),
             "market_share": _parse_tefas_num(row.get("pazarPayi")),
         }
-        _set_last_good_info(code, info)
-        return info
+        if last_price is not None and last_price > 0:
+            _set_last_good_info(code, info)
+            return info
+        cached_info = _get_last_good_info(code)
+        return cached_info if cached_info is not None else info
 
     return _get_last_good_info(code)
 
@@ -318,7 +341,7 @@ def fetch_tefas_snapshot(fund_code: str, cache_nonce: int = 0) -> dict | None:
             "low_52w": None,
             "high_52w": None,
             "sparkline_30d": [],
-            "as_of_date": datetime.now().strftime("%Y-%m-%d"),
+            "as_of_date": datetime.now(TZ_TR).strftime("%Y-%m-%d"),
             "source": "TEFAS_AUTO",
         }
 

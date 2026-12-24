@@ -259,18 +259,35 @@ def _build_display_df(
 
     df_out = pd.DataFrame(results_list)
     has_prev_px_col = "_prev_price_usd" in df_out.columns
+    has_daily_meta = "_daily_base_usd" in df_out.columns and "_prev_qty" in df_out.columns
+    internal_cols = [c for c in df_out.columns if str(c).startswith("_")]
+
     prev_vals_usd: dict = {}
-    if prev_fx_mult is not None and prev_fx_mult > 0 and fx_mult != 1.0:
-        for r_idx, r_data in df_out.iterrows():
-            if str(r_data.get("Status", "")) == "OPEN":
-                if has_prev_px_col and pd.notna(r_data.get("_prev_price_usd")):
-                    prev_vals_usd[r_idx] = float(
-                        r_data.get("Quantity", 0.0) or 0.0
-                    ) * float(r_data.get("_prev_price_usd") or 0.0)
-                else:
-                    prev_vals_usd[r_idx] = float(
-                        r_data.get("Current Value", 0.0) or 0.0
-                    ) - float(r_data.get("Daily P/L", 0.0) or 0.0)
+    daily_bases_usd: dict = {}
+    today_flows_usd: dict = {}
+    for r_idx, r_data in df_out.iterrows():
+        st_lbl = str(r_data.get("Status", ""))
+        if has_daily_meta:
+            p_qty = float(r_data.get("_prev_qty", 0.0) or 0.0)
+            p_px = float(r_data.get("_prev_price_usd", 0.0) or 0.0)
+            t_buys = float(r_data.get("_today_buys_usd", 0.0) or 0.0)
+            t_sells = float(r_data.get("_today_sells_usd", 0.0) or 0.0)
+            t_divs = float(r_data.get("_today_divs_usd", 0.0) or 0.0)
+            prev_vals_usd[r_idx] = p_qty * p_px
+            daily_bases_usd[r_idx] = float(r_data.get("_daily_base_usd", 0.0) or 0.0)
+            today_flows_usd[r_idx] = (t_buys, t_sells, t_divs)
+        elif st_lbl == "OPEN":
+            if has_prev_px_col and pd.notna(r_data.get("_prev_price_usd")):
+                p_val = float(r_data.get("Quantity", 0.0) or 0.0) * float(
+                    r_data.get("_prev_price_usd") or 0.0
+                )
+            else:
+                p_val = float(r_data.get("Current Value", 0.0) or 0.0) - float(
+                    r_data.get("Daily P/L", 0.0) or 0.0
+                )
+            prev_vals_usd[r_idx] = p_val
+            daily_bases_usd[r_idx] = p_val
+            today_flows_usd[r_idx] = (0.0, 0.0, 0.0)
 
     money_cols = [
         "Avg. Cost",
@@ -287,22 +304,40 @@ def _build_display_df(
     for col in money_cols:
         df_out[col] = (df_out[col] * fx_mult).apply(clean_zero)
 
+    total_daily_base_disp = 0.0
     if prev_vals_usd and prev_fx_mult is not None and prev_fx_mult > 0 and fx_mult != 1.0:
         p_fx = float(prev_fx_mult)
         for r_idx, p_usd in prev_vals_usd.items():
             cur_val_try = float(df_out.at[r_idx, "Current Value"])
             prev_val_try = p_usd * p_fx
-            daily_pnl_try = clean_zero(cur_val_try - prev_val_try)
-            daily_chg_try = (
-                clean_zero(((cur_val_try - prev_val_try) / prev_val_try) * 100.0)
-                if prev_val_try > 0
-                else 0.0
-            )
-            df_out.at[r_idx, "Daily P/L"] = daily_pnl_try
-            df_out.at[r_idx, "Daily Change (%)"] = daily_chg_try
+            t_buys, t_sells, t_divs = today_flows_usd.get(r_idx, (0.0, 0.0, 0.0))
+            has_flow = (t_buys > 0.0) or (t_sells > 0.0) or (t_divs > 0.0)
+            if has_flow:
+                buys_try = t_buys * fx_mult
+                sells_try = t_sells * fx_mult
+                divs_try = t_divs * fx_mult
+                daily_pnl_try = clean_zero(
+                    (cur_val_try - prev_val_try) - buys_try + sells_try + divs_try
+                )
+                total_daily_base_disp += prev_val_try + buys_try
+                df_out.at[r_idx, "Daily P/L"] = daily_pnl_try
+            elif str(df_out.at[r_idx, "Status"]) == "OPEN":
+                daily_pnl_try = clean_zero(cur_val_try - prev_val_try)
+                daily_chg_try = (
+                    clean_zero(((cur_val_try - prev_val_try) / prev_val_try) * 100.0)
+                    if prev_val_try > 0
+                    else 0.0
+                )
+                total_daily_base_disp += prev_val_try
+                df_out.at[r_idx, "Daily P/L"] = daily_pnl_try
+                df_out.at[r_idx, "Daily Change (%)"] = daily_chg_try
+    else:
+        total_daily_base_disp = sum(
+            v * fx_mult for v in daily_bases_usd.values() if v > 0
+        )
 
-    if has_prev_px_col:
-        df_out = df_out.drop(columns=["_prev_price_usd"])
+    if internal_cols:
+        df_out = df_out.drop(columns=internal_cols)
 
     for col in ["52W Low", "52W High"]:
         df_out[col] = df_out[col].apply(
@@ -354,7 +389,7 @@ def _build_display_df(
             )
             fees_try = sum(float(tx.get("Fee", 0.0) or 0.0) for tx in try_txs)
 
-            is_open = str(row.get("Status", "")) == "OPEN" and abs(total_qty) >= 1e-6
+            is_open = str(row.get("Status", "")) == "OPEN" and abs(total_qty) > 1e-9
             if not is_open:
                 total_cost_try = 0.0
                 avg_cost_try = 0.0
@@ -388,6 +423,7 @@ def _build_display_df(
             df_out.at[row_idx, "Total Net Return"] = net_ret_try
             df_out.at[row_idx, "Total ROI (%)"] = roi_pct_try
 
+    df_out.attrs["daily_base_value"] = float(total_daily_base_disp)
     return df_out
 
 
