@@ -30,7 +30,14 @@ def fmt_pct(val: float, signed: bool = True) -> str:
 def fmt_qty(val: float, privacy_mode: bool = False, decimals: int = 4) -> str:
     if privacy_mode:
         return PRIVACY_MASK
-    return f"{val:,.{decimals}f}"
+    fval = float(val)
+    if 0.0 < abs(fval) < (10.0 ** (-decimals)):
+        s = f"{fval:,.8f}".rstrip("0")
+        int_part, _, frac_part = s.partition(".")
+        if len(frac_part) < decimals:
+            frac_part = frac_part.ljust(decimals, "0")
+        return f"{int_part}.{frac_part}"
+    return f"{fval:,.{decimals}f}"
 
 
 def badge_class(val: float) -> str:

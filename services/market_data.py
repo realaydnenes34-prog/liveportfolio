@@ -76,7 +76,11 @@ def _set_last_good(bucket: dict[str, dict], key: str, value: dict) -> None:
         bucket[key] = copy.deepcopy(value)
 
 
-def _extract_symbol_df(batch_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+def _extract_symbol_df(
+    batch_df: pd.DataFrame,
+    symbol: str,
+    requested_symbols: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> pd.DataFrame:
     """Safely extract a single ticker DataFrame from yf.download output."""
     if batch_df is None or batch_df.empty:
         return pd.DataFrame()
@@ -87,6 +91,15 @@ def _extract_symbol_df(batch_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
         lvl_last = batch_df.columns.get_level_values(-1)
         if symbol in lvl_last:
             return batch_df.xs(symbol, axis=1, level=-1).copy()
+        return pd.DataFrame()
+    sym_norm = str(symbol or "").strip().upper()
+    if requested_symbols is not None:
+        req = list(dict.fromkeys(str(s).strip().upper() for s in requested_symbols if str(s).strip()))
+        if len(req) == 1 and req[0] == sym_norm:
+            return batch_df.copy()
+        return pd.DataFrame()
+    attr_sym = batch_df.attrs.get("symbol")
+    if attr_sym is not None and str(attr_sym).strip().upper() != sym_norm:
         return pd.DataFrame()
     return batch_df.copy()
 
@@ -399,7 +412,7 @@ def fetch_portfolio_data(
 
     symbol_frames: dict[str, pd.DataFrame] = {}
     for sym in batch_symbols:
-        sub = _extract_symbol_df(batch_df, sym)
+        sub = _extract_symbol_df(batch_df, sym, requested_symbols=batch_symbols)
         if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
             sub = _fetch_single_history_fallback(sym, period="1y")
         symbol_frames[sym] = sub
@@ -835,7 +848,7 @@ def fetch_usdtry_history_map(
             threads=False,
             progress=False,
         )
-        s_fx = _clean_close_series(_extract_symbol_df(dl, "USDTRY=X"))
+        s_fx = _clean_close_series(_extract_symbol_df(dl, "USDTRY=X", requested_symbols=["USDTRY=X"]))
     except Exception:
         s_fx = None
     if s_fx is None or s_fx.empty:
@@ -923,7 +936,7 @@ def fetch_historical_chart_data(
     except Exception:
         batch_hist = pd.DataFrame()
 
-    usd_hist = _clean_close_series(_extract_symbol_df(batch_hist, "USDTRY=X"))
+    usd_hist = _clean_close_series(_extract_symbol_df(batch_hist, "USDTRY=X", requested_symbols=batch_syms))
     if usd_hist is None:
         try:
             usd_hist = _clean_close_series(
@@ -943,7 +956,7 @@ def fetch_historical_chart_data(
 
     yf_histories = {}
     for t in yf_tickers:
-        s = _clean_close_series(_extract_symbol_df(batch_hist, t))
+        s = _clean_close_series(_extract_symbol_df(batch_hist, t, requested_symbols=batch_syms))
         if s is None:
             try:
                 s = _clean_close_series(yf.Ticker(t).history(start=start_date_str))
@@ -953,7 +966,7 @@ def fetch_historical_chart_data(
 
     b_hist = None
     if benchmark_ticker:
-        b_hist = _clean_close_series(_extract_symbol_df(batch_hist, benchmark_ticker))
+        b_hist = _clean_close_series(_extract_symbol_df(batch_hist, benchmark_ticker, requested_symbols=batch_syms))
         if b_hist is None:
             try:
                 b_hist = _clean_close_series(
@@ -1354,10 +1367,17 @@ def fetch_historical_chart_data(
             .reindex(df_history.index)
         )
         if str(benchmark_ticker).upper().endswith(".IS"):
-            aligned_b = aligned_b / aligned_usd_fx
-        first_val = aligned_b.iloc[0]
-        if first_val > 0:
-            df_history["Benchmark (%)"] = ((aligned_b - first_val) / first_val) * 100.0
+            safe_b_fx = (
+                pd.to_numeric(aligned_usd_fx, errors="coerce")
+                .where(lambda s: s > 0, np.nan)
+                .ffill()
+                .bfill()
+                .fillna(DEFAULT_USD_TRY_FALLBACK)
+            )
+            aligned_b = aligned_b / safe_b_fx
+        first_val = aligned_b.iloc[0] if not aligned_b.empty else np.nan
+        if pd.notna(first_val) and np.isfinite(float(first_val)) and float(first_val) > 0:
+            df_history["Benchmark (%)"] = ((aligned_b - float(first_val)) / float(first_val)) * 100.0
 
     return df_history
 
@@ -1448,12 +1468,32 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
     div_y = _safe_float(info.get("dividendYield"))
     trail_y = _safe_float(info.get("trailingAnnualDividendYield"))
     etf_y = _safe_float(info.get("yield"))
-    if trail_y is not None and 0 < trail_y < 0.25:
+    div_rate = _safe_float(info.get("dividendRate"))
+    ref_px = _safe_float(
+        info.get("currentPrice")
+        or info.get("regularMarketPrice")
+        or info.get("previousClose")
+    )
+    calc_pct = (
+        (div_rate / ref_px) * 100.0
+        if (div_rate is not None and ref_px is not None and div_rate > 0 and ref_px > 0)
+        else None
+    )
+    if trail_y is not None and 0 < trail_y < 0.50:
         out["dividend_yield_pct"] = trail_y * 100.0
     elif div_y is not None:
-        out["dividend_yield_pct"] = div_y if div_y >= 0.25 else div_y * 100.0
+        if calc_pct is not None and calc_pct > 0:
+            out["dividend_yield_pct"] = (
+                div_y * 100.0
+                if abs(div_y * 100.0 - calc_pct) < abs(div_y - calc_pct)
+                else div_y
+            )
+        else:
+            out["dividend_yield_pct"] = div_y
     elif etf_y is not None:
-        out["dividend_yield_pct"] = etf_y * 100.0 if etf_y < 0.25 else etf_y
+        out["dividend_yield_pct"] = etf_y * 100.0 if 0 < etf_y < 0.25 else etf_y
+    elif calc_pct is not None:
+        out["dividend_yield_pct"] = calc_pct
 
     exp = _safe_float(
         info.get("netExpenseRatio") or info.get("annualReportExpenseRatio")
@@ -1516,7 +1556,7 @@ def fetch_watchlist_data(
         if is_tefas_wl:
             sub = _tefas_ohlcv_df(sym, "6", cache_nonce=cache_nonce)
         else:
-            sub = _extract_symbol_df(batch_df, sym)
+            sub = _extract_symbol_df(batch_df, sym, requested_symbols=yf_syms)
             if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
                 sub = _fetch_single_history_fallback(sym, period="6mo")
             if (sub is None or sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty) and is_tefas_code_format(sym):

@@ -728,8 +728,29 @@ if workspace_mode == "PERSONAL" and st.session_state.get("vault_sync_conflict"):
 _live_interval = 60 if settings["auto_refresh"] else None
 
 
+def _should_sync_full_app_from_fragment(
+    page_sig: tuple | None,
+    frag_sig: tuple | None,
+    is_full_run_pass: bool,
+) -> bool:
+    """Return True when an independent fragment refresh observes new FX/valuation vs rendered tabs."""
+    if is_full_run_pass or page_sig is None or frag_sig is None:
+        return False
+    return page_sig != frag_sig
+
+
+_page_market_sig = (
+    round(float(usd_try_rate), 4),
+    round(float(df["Current Value"].sum()) if not df.empty else 0.0, 2),
+    round(float(df["Daily P/L"].sum()) if not df.empty else 0.0, 2),
+)
+st.session_state["_page_market_sig"] = _page_market_sig
+st.session_state["_fragment_full_run_pass"] = True
+
+
 @st.fragment(run_every=_live_interval)
 def _render_live_header_fragment() -> None:
+    is_full_run_pass = bool(st.session_state.pop("_fragment_full_run_pass", False))
     frag_nonce = int(st.session_state.get("market_cache_nonce", 0))
     f_results, f_errors, f_fx_rate, f_pulse = fetch_portfolio_data(
         portfolio_transactions,
@@ -758,6 +779,23 @@ def _render_live_header_fragment() -> None:
         prev_fx_mult=f_prev_fx if is_try_mode else 1.0,
     )
 
+    _frag_market_sig = (
+        round(float(f_fx_rate), 4),
+        round(float(f_df["Current Value"].sum()) if not f_df.empty else 0.0, 2),
+        round(float(f_df["Daily P/L"].sum()) if not f_df.empty else 0.0, 2),
+    )
+    if _should_sync_full_app_from_fragment(
+        st.session_state.get("_page_market_sig"),
+        _frag_market_sig,
+        is_full_run_pass,
+    ):
+        st.session_state["_page_market_sig"] = _frag_market_sig
+        try:
+            st.rerun(scope="app")
+        except TypeError:
+            st.rerun()
+        return
+
     render_ticker_bar(
         usd_try_rate=f_fx_rate,
         market_pulse=f_pulse,
@@ -785,7 +823,12 @@ def _render_live_header_fragment() -> None:
             "No valid portfolio valuation rows available for current transactions."
         )
 
-    render_kpi_strip(f_df, curr_symbol, privacy_mode=privacy_mode)
+    render_kpi_strip(
+        f_df,
+        curr_symbol,
+        privacy_mode=privacy_mode,
+        market_statuses=f_statuses,
+    )
 
 
 _render_live_header_fragment()

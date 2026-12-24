@@ -407,51 +407,91 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
 
 
 def _parse_date_cmp(raw_date) -> datetime | None:
+    if isinstance(raw_date, datetime):
+        return datetime(raw_date.year, raw_date.month, raw_date.day)
     s = str(raw_date or "").strip()
     if not s:
         return None
-    for fmt in ("%Y-%m-%d",):
-        try:
-            return datetime.strptime(s, fmt)
-        except ValueError:
-            pass
-    parts = s.split("-")
-    if len(parts) == 3 and all(p.isdigit() for p in parts):
-        try:
-            return datetime(int(parts[0]), int(parts[1]), int(parts[2]))
-        except ValueError:
-            return None
+    if "T" in s:
+        s = s.split("T", 1)[0].strip()
+    elif " " in s:
+        s = s.split(" ", 1)[0].strip()
+    if s.endswith("Z"):
+        s = s[:-1].strip()
+    for sep in ("-", "/"):
+        if sep in s:
+            parts = s.split(sep)
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                y_s, m_s, d_s = parts
+                if len(y_s) == 4:
+                    try:
+                        return datetime(int(y_s), int(m_s), int(d_s))
+                    except ValueError:
+                        return None
     return None
 
 
 def compute_available_qty(
-    raw_txs: list[dict] | None, as_of_date: str | None = None
+    raw_txs: list[dict] | None,
+    as_of_date: str | None = None,
+    include_future_commitments: bool = True,
 ) -> float:
-    """Return available holding quantity from raw transactions up to as_of_date inclusive."""
+    """Return available holding quantity up to as_of_date inclusive, guarding against future-dated SELL shorting."""
     if not raw_txs:
         return 0.0
 
-    filtered = list(raw_txs)
-    if as_of_date is not None:
-        cutoff_str = str(as_of_date).strip()
-        cutoff_dt = _parse_date_cmp(cutoff_str)
-        kept = []
-        for tx in filtered:
-            raw_d = str(tx.get("Date", "")).strip()
-            tx_dt = _parse_date_cmp(raw_d)
-            if cutoff_dt is not None and tx_dt is not None:
-                if tx_dt <= cutoff_dt:
-                    kept.append(tx)
-            elif raw_d <= cutoff_str:
-                kept.append(tx)
-        filtered = kept
-    if not filtered:
+    valid_txs = []
+    for tx in raw_txs:
+        if not isinstance(tx, dict):
+            continue
+        dt_obj = _parse_date_cmp(tx.get("Date"))
+        if dt_obj is None:
+            continue
+        norm_tx = dict(tx)
+        norm_tx["Date"] = dt_obj.strftime("%Y-%m-%d")
+        valid_txs.append(norm_tx)
+    if not valid_txs:
         return 0.0
 
-    processed = run_accounting_engine({"_T": filtered}, method="WAC").get("_T", [])
+    processed = run_accounting_engine({"_T": valid_txs}, method="WAC").get("_T", [])
     if not processed:
         return 0.0
-    return float(processed[-1].get("Running_Qty", 0.0))
+
+    if as_of_date is None:
+        return float(processed[-1].get("Running_Qty", 0.0) or 0.0)
+
+    cutoff_dt = _parse_date_cmp(as_of_date)
+    if cutoff_dt is None:
+        return 0.0
+
+    qty_at_as_of = 0.0
+    after_rows = []
+    for row in processed:
+        row_dt = _parse_date_cmp(row.get("Date"))
+        if row_dt is None:
+            continue
+        if row_dt <= cutoff_dt:
+            qty_at_as_of = float(row.get("Running_Qty", 0.0) or 0.0)
+        else:
+            after_rows.append(row)
+
+    if not include_future_commitments or qty_at_as_of <= QTY_ZERO_EPS:
+        return max(0.0, qty_at_as_of)
+
+    cum_split = 1.0
+    min_avail = qty_at_as_of
+    for row in after_rows:
+        act = str(row.get("Action", "")).upper()
+        if act == "SPLIT":
+            ratio = _safe_optional_float(row.get("Ratio"))
+            if ratio is not None and ratio > 0:
+                cum_split *= ratio
+        future_rq = max(0.0, float(row.get("Running_Qty", 0.0) or 0.0))
+        future_headroom = future_rq / cum_split
+        if future_headroom < min_avail:
+            min_avail = future_headroom
+
+    return max(0.0, min_avail)
 
 
 def _lookup_fx_asof(

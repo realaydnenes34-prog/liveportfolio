@@ -4,7 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
-from core.accounting import clean_zero
+from core.accounting import QTY_ZERO_EPS, clean_zero
 from core.analytics import compute_trade_scorecard, compute_xirr
 from core.formatters import (
     PRIVACY_MASK,
@@ -24,6 +24,25 @@ from data.store import (
     validate_store_data,
 )
 from services.workspace import persist_workspace_store
+
+
+def _sort_ledger_rows_desc(
+    rows: list[dict], drop_cols: tuple[str, ...] = ()
+) -> pd.DataFrame:
+    """Sort audit/export ledger rows newest-first while preserving same-day execution Seq order."""
+    if not rows:
+        return pd.DataFrame()
+    df_out = pd.DataFrame(rows)
+    sort_cols = ["Date"]
+    asc = [False]
+    if "_chron_idx" in df_out.columns:
+        sort_cols.append("_chron_idx")
+        asc.append(False)
+    df_out = df_out.sort_values(sort_cols, ascending=asc, kind="mergesort")
+    to_drop = [c for c in ("_chron_idx", *drop_cols) if c in df_out.columns]
+    if to_drop:
+        df_out = df_out.drop(columns=to_drop)
+    return df_out
 
 
 def _render_lazy_download_button(
@@ -98,7 +117,7 @@ def render_ledger_tab(
             disp_mult = 1.0 if src_tx is not None else fx_multiplier
 
             action = tx.get("Action", "BUY")
-            q = clean_zero(tx.get("Quantity", 0.0))
+            q = clean_zero(tx.get("Quantity", 0.0), eps=QTY_ZERO_EPS)
             c = clean_zero(float(src.get("Total_Cost", 0.0) or 0.0) * disp_mult)
             r = clean_zero(float(src.get("Realized_Profit", 0.0) or 0.0) * disp_mult)
             d = clean_zero(float(src.get("Dividend", 0.0) or 0.0) * disp_mult)
@@ -107,7 +126,11 @@ def render_ledger_tab(
             running_avg = clean_zero(
                 float(src.get("Running_Avg_Cost", 0.0) or 0.0) * disp_mult
             )
-            try_amt = tx.get("TRY_Amount", None)
+            try_amt_raw = tx.get("TRY_Amount", None)
+            try:
+                try_amt_f = float(try_amt_raw) if try_amt_raw is not None and not isinstance(try_amt_raw, bool) else None
+            except (TypeError, ValueError):
+                try_amt_f = None
             note = tx.get("Note", "")
 
             if action == "DIVIDEND":
@@ -128,6 +151,7 @@ def render_ledger_tab(
                     "Ticker": ticker,
                     "Asset": asset_label,
                     "Action_Raw": action,
+                    "_chron_idx": idx_tx,
                     "Action": tx_type,
                     "Quantity / Units": PRIVACY_MASK if privacy_mode else q,
                     f"Cost Change ({curr_symbol})": PRIVACY_MASK if privacy_mode else c,
@@ -141,7 +165,7 @@ def render_ledger_tab(
                     else d,
                     "Original TRY (₺)": PRIVACY_MASK
                     if privacy_mode
-                    else (f"₺{abs(try_amt):,.2f}" if try_amt is not None else "-"),
+                    else (f"₺{abs(try_amt_f):,.2f}" if try_amt_f is not None else "-"),
                     "Note": PRIVACY_MASK if privacy_mode else note,
                 }
             )
@@ -216,13 +240,7 @@ def render_ledger_tab(
         )
 
     def _build_csv() -> bytes:
-        df_export = (
-            pd.DataFrame(all_tx_rows)
-            .drop(columns=["Action_Raw"])
-            .sort_values("Date", ascending=False)
-            if all_tx_rows
-            else pd.DataFrame()
-        )
+        df_export = _sort_ledger_rows_desc(all_tx_rows, drop_cols=("Action_Raw",))
         return df_export.to_csv(index=False).encode("utf-8-sig")
 
     def _build_json() -> bytes:
@@ -444,7 +462,7 @@ def render_ledger_tab(
         st.info("No transactions match the selected filters.")
         return
 
-    df_tx_log = pd.DataFrame(filtered_rows).sort_values("Date", ascending=False)
+    df_tx_log = _sort_ledger_rows_desc(filtered_rows)
 
     log_rules = [(style_tx_type, ["Action"])]
     if not privacy_mode:

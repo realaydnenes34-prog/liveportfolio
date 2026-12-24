@@ -3,6 +3,7 @@ import streamlit as st
 
 from config.settings import BENCHMARK_OPTIONS, RISK_FREE_RATE, RISK_FREE_RATE_TRY
 from core.formatters import PRIVACY_MASK, badge_class, fmt_currency, fmt_money
+from core.market_hours import get_market_statuses
 
 
 def render_sidebar(
@@ -196,7 +197,10 @@ def render_ticker_bar(
 
 
 def render_kpi_strip(
-    df: pd.DataFrame, curr_symbol: str, privacy_mode: bool = False
+    df: pd.DataFrame,
+    curr_symbol: str,
+    privacy_mode: bool = False,
+    market_statuses: dict | None = None,
 ) -> None:
     """Render the 6-card institutional KPI summary strip."""
     has_rows = df is not None and not df.empty
@@ -216,6 +220,13 @@ def render_kpi_strip(
         total_daily_pct = (
             (total_daily_pnl / prev_total_val * 100.0) if prev_total_val > 0 else 0.0
         )
+
+    statuses = market_statuses if market_statuses is not None else get_market_statuses()
+    any_active = any(
+        isinstance(v, dict) and v.get("state") in ("open", "extended")
+        for v in statuses.values()
+    )
+    daily_period_lbl = "Today" if any_active else "Last Session"
 
     realized_pnl = float(df["Realized P/L"].sum()) if has_rows else 0.0
     total_dividends = float(df["Dividends"].sum()) if has_rows else 0.0
@@ -240,7 +251,7 @@ def render_kpi_strip(
     kpi_html = "".join(
         [
             '<div class="kpi-grid">',
-            f'<div class="kpi-card"><div class="kpi-title">Active Portfolio Value</div><div class="kpi-value">{val_str}</div><div class="kpi-sub {daily_cls}">{daily_sub_prefix} ({total_daily_pct:+.2f}% Today)</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Active Portfolio Value</div><div class="kpi-value">{val_str}</div><div class="kpi-sub {daily_cls}">{daily_sub_prefix} ({total_daily_pct:+.2f}% {daily_period_lbl})</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Active Cost Basis</div><div class="kpi-value">{cost_str}</div><div class="kpi-sub neu-badge">Auto Cost Accounting</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Open P/L</div><div class="kpi-value">{unreal_str}</div><div class="kpi-sub {unreal_cls}">{total_unrealized_pct:+.2f}% Active Return</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Realized P/L</div><div class="kpi-value">{real_str}</div><div class="kpi-sub {real_cls}">Net After Tax &amp; Fees</div></div>',

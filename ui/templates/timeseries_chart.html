@@ -606,7 +606,7 @@
               const suffix = CONFIG.showTimeframes ? (' • ' + (TF_LABELS[activeRange] || '')) : '';
               deltaPillEl.textContent = (diff >= 0 ? '+' : '') + diff.toFixed(2) + '% pts' + suffix;
             } else {
-              const showPct = Math.abs(startVal) > 1.0;
+              const showPct = !CONFIG.signedValue && startVal > 1.0;
               const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(startVal)) * 100).toFixed(2) + '%)' : '';
               const suffix = CONFIG.showTimeframes ? (' • ' + (TF_LABELS[activeRange] || '')) : '';
               deltaPillEl.textContent = formatValue(diff, sym, true, false) + pctTxt + suffix;
@@ -630,7 +630,7 @@
             if (CONFIG.valueSuffix === '%') {
               deltaPillEl.textContent = (diff >= 0 ? '+' : '') + diff.toFixed(2) + '% pts';
             } else {
-              const showPct = Math.abs(baseVal) > 1.0;
+              const showPct = !CONFIG.signedValue && baseVal > 1.0;
               const pctTxt = showPct ? ' (' + (diff >= 0 ? '+' : '') + ((diff / Math.abs(baseVal)) * 100).toFixed(2) + '%)' : '';
               deltaPillEl.textContent = formatValue(diff, sym, true, false) + pctTxt;
             }

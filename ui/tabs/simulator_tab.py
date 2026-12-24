@@ -19,6 +19,7 @@ from core.rebalance import (
 )
 from data.demo_data import build_demo_portfolio_store
 from data.store import (
+    default_manual_price_currency,
     delete_transaction_entry,
     remove_manual_price_override,
     resolve_ticker_meta,
@@ -615,6 +616,7 @@ def _render_add_trade_view(
             sim_div_usd = _convert_input_to_usd(sim_div_inp, fx_used, is_try_input)
             sim_fee_usd = _convert_input_to_usd(sim_fee_inp, fx_used, is_try_input)
 
+            has_any_fee = sim_fee_usd > 0 or (is_try_input and sim_fee_inp > 0)
             tx_payload = {
                 "Date": str(sim_date),
                 "Action": "DRIP",
@@ -624,7 +626,7 @@ def _render_add_trade_view(
                 "Note": sim_note.strip()
                 or (
                     "Dividend Reinvestment (DRIP)"
-                    if sim_fee_usd > 0
+                    if has_any_fee
                     else "Dividend Reinvestment (DRIP - $0 Comm.)"
                 ),
             }
@@ -632,7 +634,7 @@ def _render_add_trade_view(
                 tx_payload["TRY_Amount"] = round(float(sim_div_inp), 2)
                 if sim_fee_inp > 0:
                     tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
-            if sim_fee_usd > 0:
+            if has_any_fee:
                 tx_payload["Fee_Type"] = (
                     "US Brokerage Commission"
                     if active_ticker in US_STOCK_TICKERS
@@ -648,7 +650,12 @@ def _render_add_trade_view(
             )
             new_qty = float(sim_row["Running_Qty"])
             new_avg = float(sim_row["Running_Avg_Cost"])
-            fee_lbl = f"${sim_fee_usd:,.2f} Fee" if sim_fee_usd > 0 else "$0 Fee"
+            if is_try_input and sim_fee_inp > 0:
+                fee_lbl = f"₺{sim_fee_inp:,.2f} Fee/Tax"
+            elif sim_fee_usd > 0:
+                fee_lbl = f"${sim_fee_usd:,.2f} Fee/Tax"
+            else:
+                fee_lbl = "$0 Fee"
 
             if privacy_mode:
                 st.info(
@@ -1222,7 +1229,10 @@ def _render_manual_prices_view(
         m_rows = []
         for tkr, info in manual_prices.items():
             m_val = float(info.get("price", info.get("Price", 0.0)) or 0.0)
-            m_ccy = str(info.get("currency", info.get("Currency", "TRY")) or "TRY").upper()
+            m_ccy = str(
+                info.get("currency", info.get("Currency"))
+                or default_manual_price_currency(tkr, overrides)
+            ).strip().upper()
             m_upd = str(info.get("updated_at", info.get("Updated", "-")) or "-")
             m_rows.append(
                 {
@@ -1272,13 +1282,11 @@ def _render_manual_prices_view(
         def_price = float(
             existing_entry.get("price", existing_entry.get("Price", 0.0)) or 1.0
         )
+        def_ccy_fallback = default_manual_price_currency(m_ticker, overrides)
         def_ccy = str(
-            existing_entry.get(
-                "currency",
-                existing_entry.get("Currency", cur_meta.get("native_currency", "TRY")),
-            )
-            or "TRY"
-        ).upper()
+            existing_entry.get("currency", existing_entry.get("Currency"))
+            or def_ccy_fallback
+        ).strip().upper()
         def_manual_only = bool(cur_meta.get("is_manual", False))
 
         with st.form(f"tm_man_form_{key_ns}_{m_ticker}"):
@@ -1295,7 +1303,7 @@ def _render_manual_prices_view(
             new_ccy = p2.selectbox(
                 "Price Currency",
                 options=ccy_list,
-                index=ccy_list.index(def_ccy) if def_ccy in ccy_list else 1,
+                index=ccy_list.index(def_ccy) if def_ccy in ccy_list else (1 if def_ccy_fallback == "TRY" else 0),
                 key=f"tm_man_ccy_{key_ns}_{m_ticker}",
             )
             mark_manual = st.checkbox(
@@ -1337,7 +1345,7 @@ def _render_manual_prices_view(
                 format_func=lambda x: (
                     f"{x} ("
                     f"{manual_prices[x].get('price', manual_prices[x].get('Price', 0.0))} "
-                    f"{manual_prices[x].get('currency', manual_prices[x].get('Currency', 'TRY'))})"
+                    f"{manual_prices[x].get('currency', manual_prices[x].get('Currency')) or default_manual_price_currency(x, overrides)})"
                 ),
                 key=f"tm_man_rem_{key_ns}",
             )

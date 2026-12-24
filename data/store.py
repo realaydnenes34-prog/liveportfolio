@@ -75,7 +75,23 @@ def _normalize_watchlist(raw_wl) -> list[dict]:
     return cleaned
 
 
-def _normalize_manual_prices(raw_mp) -> dict[str, dict]:
+def default_manual_price_currency(
+    ticker: str, asset_overrides: dict | None = None
+) -> str:
+    """Return canonical default manual price currency aligned across store and UI."""
+    tkr = str(ticker or "").strip().upper()
+    meta = resolve_ticker_meta(tkr, asset_overrides) if tkr else {}
+    native = str(meta.get("native_currency", "") or "").strip().upper()
+    if native in VALID_CURRENCIES:
+        return native
+    if tkr.endswith(".IS") or meta.get("asset_class") == "TEFAS Fund":
+        return "TRY"
+    return "USD"
+
+
+def _normalize_manual_prices(
+    raw_mp, asset_overrides: dict | None = None
+) -> dict[str, dict]:
     cleaned: dict[str, dict] = {}
     if not isinstance(raw_mp, dict):
         return cleaned
@@ -90,10 +106,11 @@ def _normalize_manual_prices(raw_mp) -> dict[str, dict]:
             continue
         if not math.isfinite(price) or price <= 0:
             continue
-        raw_ccy = v.get("currency", v.get("Currency", "USD"))
-        ccy = str(raw_ccy or "USD").strip().upper()
+        def_ccy = default_manual_price_currency(tkr, asset_overrides)
+        raw_ccy = v.get("currency", v.get("Currency"))
+        ccy = str(raw_ccy or "").strip().upper()
         if ccy not in VALID_CURRENCIES:
-            ccy = "TRY" if tkr.endswith(".IS") else "USD"
+            ccy = def_ccy
         raw_upd = v.get("updated_at", v.get("Updated", ""))
         cleaned[tkr] = {
             "price": round(price, 6),
@@ -176,11 +193,13 @@ def normalize_store_data(raw: dict | None, *, strict: bool = False) -> dict:
     if "watchlist" in raw and isinstance(raw.get("watchlist"), list):
         base["watchlist"] = _normalize_watchlist(raw["watchlist"])
 
-    if isinstance(raw.get("manual_prices"), dict):
-        base["manual_prices"] = _normalize_manual_prices(raw["manual_prices"])
-
     if isinstance(raw.get("asset_overrides"), dict):
         base["asset_overrides"] = _normalize_asset_overrides(raw["asset_overrides"])
+
+    if isinstance(raw.get("manual_prices"), dict):
+        base["manual_prices"] = _normalize_manual_prices(
+            raw["manual_prices"], asset_overrides=base["asset_overrides"]
+        )
 
     return base
 
@@ -755,7 +774,7 @@ def set_manual_price_override(
     store_data: dict,
     ticker: str,
     price: float,
-    price_currency: str = "TRY",
+    price_currency: str | None = None,
     mark_manual: bool = False,
     updated_at: str = "",
 ) -> dict:
@@ -763,9 +782,10 @@ def set_manual_price_override(
     tkr = str(ticker or "").strip().upper()
     if not tkr:
         return store_data
-    ccy = str(price_currency or "TRY").strip().upper()
+    def_ccy = default_manual_price_currency(tkr, store_data.get("asset_overrides"))
+    ccy = str(price_currency or "").strip().upper()
     if ccy not in VALID_CURRENCIES:
-        ccy = "TRY" if tkr.endswith(".IS") else "USD"
+        ccy = def_ccy
 
     manual_prices = store_data.setdefault("manual_prices", {})
     manual_prices[tkr] = {

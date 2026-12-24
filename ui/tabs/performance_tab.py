@@ -147,6 +147,14 @@ def render_performance_tab(
     pf = scorecard["profit_factor"]
     pf_str = "∞" if math.isinf(pf) else f"{pf:.2f}"
     pf_cls = "pos-badge" if pf >= 1.5 else ("neu-badge" if pf >= 1.0 else "neg-badge")
+    payoff_val = float(scorecard.get("payoff_ratio", 0.0) or 0.0)
+    payoff_str = "∞" if math.isinf(payoff_val) else f"{payoff_val:.2f}x"
+    be_cnt = int(scorecard.get("breakeven", 0) or 0)
+    wl_str = (
+        f"{scorecard['wins']}W / {scorecard['losses']}L / {be_cnt}BE"
+        if be_cnt > 0
+        else f"{scorecard['wins']}W / {scorecard['losses']}L"
+    )
 
     peak_lbl = _fmt_date_short(m["peak_date"])
     trough_lbl = _fmt_date_short(m["trough_date"])
@@ -164,8 +172,8 @@ def render_performance_tab(
             f'<div class="kpi-card"><div class="kpi-title">Money-Weighted (XIRR)</div><div class="kpi-value">{xirr_val_str}</div><div class="kpi-sub {xirr_cls}">Cash-Flow Adjusted IRR</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Max Drawdown</div><div class="kpi-value">{m["max_drawdown_pct"]:.2f}%</div><div class="kpi-sub {dd_cls}">{peak_lbl} &rarr; {trough_lbl}</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Sharpe / Sortino</div><div class="kpi-value">{m["sharpe_ratio"]:.2f} / {m["sortino_ratio"]:.2f}</div><div class="kpi-sub {sharpe_cls}">Ann. Vol: {m["ann_vol_pct"]:.1f}% &bull; Rf {rf_disp_pct:.1f}%</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">Realized Win Rate</div><div class="kpi-value">{scorecard["win_rate_pct"]:.1f}%</div><div class="kpi-sub {wr_cls}">{scorecard["wins"]}W / {scorecard["losses"]}L &bull; Avg {scorecard["avg_holding_days"]:.0f}d</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">Profit Factor</div><div class="kpi-value">{pf_str}</div><div class="kpi-sub {pf_cls}">Payoff Ratio: {scorecard["payoff_ratio"]:.2f}x</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Realized Win Rate</div><div class="kpi-value">{scorecard["win_rate_pct"]:.1f}%</div><div class="kpi-sub {wr_cls}">{wl_str} &bull; Avg {scorecard["avg_holding_days"]:.0f}d</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Profit Factor</div><div class="kpi-value">{pf_str}</div><div class="kpi-sub {pf_cls}">Payoff Ratio: {payoff_str}</div></div>',
             "</div>",
         ]
     )
@@ -370,7 +378,7 @@ def render_performance_tab(
                     '<div class="trade-hl-row">',
                     '<div class="trade-hl-left"><span class="trade-hl-kicker">Holding &amp; Payoff Efficiency</span>'
                     f'<span class="trade-hl-meta">Avg Hold: {scorecard["avg_holding_days"]:.0f} days</span></div>',
-                    f'<div class="trade-hl-val">{scorecard["payoff_ratio"]:.2f}x Payoff</div>',
+                    f'<div class="trade-hl-val">{payoff_str} Payoff</div>',
                     "</div>",
                     "</div>",
                 ]

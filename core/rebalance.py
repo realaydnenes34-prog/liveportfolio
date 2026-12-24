@@ -255,22 +255,31 @@ def compute_exposure_breakdown(
     class_totals: dict[str, float] = {}
     curr_totals: dict[str, float] = {"USD": 0.0, "TRY": 0.0}
 
+    asset_metadata = asset_metadata or {}
     if df is not None and not df.empty:
         open_df = df[df["Current Value"] > 0]
         for _, row in open_df.iterrows():
             tkr = str(row["Ticker"])
             val = float(row["Current Value"])
-            a_cls = str(
-                row.get(
-                    "Asset Class",
-                    asset_metadata.get(tkr, {}).get("asset_class", "Other"),
+            meta_entry = asset_metadata.get(tkr) if isinstance(asset_metadata, dict) else None
+            meta_entry = meta_entry if isinstance(meta_entry, dict) else {}
+            raw_cls = row.get("Asset Class")
+            if raw_cls is None or pd.isna(raw_cls) or not str(raw_cls).strip() or str(raw_cls).strip().lower() == "none":
+                fallback_cls = meta_entry.get("asset_class")
+                a_cls = (
+                    str(fallback_cls).strip()
+                    if fallback_cls is not None and not pd.isna(fallback_cls) and str(fallback_cls).strip()
+                    else "Other"
                 )
-            )
+            else:
+                a_cls = str(raw_cls).strip() or "Other"
             class_totals[a_cls] = class_totals.get(a_cls, 0.0) + val
 
-            native_ccy = str(
-                asset_metadata.get(tkr, {}).get("native_currency", "USD") or "USD"
-            ).upper()
+            raw_ccy = meta_entry.get("native_currency")
+            if raw_ccy is None or pd.isna(raw_ccy) or not str(raw_ccy).strip() or str(raw_ccy).strip().lower() in ("none", "multi"):
+                native_ccy = "USD"
+            else:
+                native_ccy = str(raw_ccy).strip().upper()
             if native_ccy not in curr_totals:
                 curr_totals[native_ccy] = 0.0
             curr_totals[native_ccy] += val

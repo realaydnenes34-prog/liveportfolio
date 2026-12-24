@@ -504,7 +504,10 @@ def compute_trade_scorecard(
         first_buy_dt = None
         for tx in txs:
             action = str(tx.get("Action", "")).upper()
-            dt = datetime.strptime(tx["Date"], "%Y-%m-%d").date()
+            try:
+                dt = datetime.strptime(str(tx["Date"]).strip(), "%Y-%m-%d").date()
+            except ValueError:
+                dt = pd.to_datetime(tx["Date"]).date()
 
             if action in ("BUY", "DRIP") and first_buy_dt is None:
                 first_buy_dt = dt
@@ -572,7 +575,12 @@ def compute_trade_scorecard(
     avg_loss_pct = (
         (sum(t["roi_pct"] for t in losses) / len(losses)) if losses else 0.0
     )
-    payoff_ratio = (avg_win_usd / avg_loss_usd) if avg_loss_usd > 1e-9 else 0.0
+    if avg_loss_usd > 1e-9:
+        payoff_ratio = avg_win_usd / avg_loss_usd
+    elif avg_win_usd > 1e-9:
+        payoff_ratio = float("inf")
+    else:
+        payoff_ratio = 0.0
     avg_holding_days = sum(t["holding_days"] for t in trades) / total_sells
 
     best_trade = max(trades, key=lambda t: t["pnl_usd"])
@@ -639,7 +647,12 @@ def build_ta_trade_markers(
     if not tx_list or ta_index is None or len(ta_index) == 0:
         return []
 
-    min_dt = ta_index.min()
+    idx_norm = pd.DatetimeIndex(ta_index)
+    if idx_norm.tz is not None:
+        idx_norm = idx_norm.tz_localize(None)
+    idx_norm = idx_norm.normalize().sort_values()
+
+    min_dt = idx_norm[0]
     marker_buckets: dict[tuple[str, str], int] = {}
 
     for tx in tx_list:
@@ -667,8 +680,10 @@ def build_ta_trade_markers(
         else:
             continue
 
-        closest_idx = int(ta_index.get_indexer([tx_dt], method="nearest")[0])
-        snap_str = ta_index[closest_idx].strftime("%Y-%m-%d")
+        pos = int(idx_norm.searchsorted(tx_dt, side="left"))
+        if pos >= len(idx_norm):
+            pos = len(idx_norm) - 1
+        snap_str = idx_norm[pos].strftime("%Y-%m-%d")
         key = (snap_str, side)
         marker_buckets[key] = marker_buckets.get(key, 0) + 1
 

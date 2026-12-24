@@ -51,11 +51,30 @@ ASSET_METADATA = {
         "asset_class": "TEFAS Fund",
         "native_currency": "TRY",
     },
+    "SPY": {
+        "name": "SPY • SPDR S&P 500 ETF Trust",
+        "short": "SPY",
+        "asset_class": "US ETF",
+        "native_currency": "USD",
+    },
+    "VOO": {
+        "name": "VOO • Vanguard S&P 500 ETF",
+        "short": "VOO",
+        "asset_class": "US ETF",
+        "native_currency": "USD",
+    },
+    "AAPL": {
+        "name": "AAPL • Apple Inc.",
+        "short": "AAPL",
+        "asset_class": "US Equity",
+        "native_currency": "USD",
+    },
     "USD_NEMA": {
         "name": "YIELD • Brokerage Cash Yield (USD & TRY)",
         "short": "YIELD",
         "asset_class": "Cash Yield",
-        "native_currency": "USD",
+        "native_currency": "MULTI",
+        "supported_currencies": ("USD", "TRY"),
     },
 }
 
@@ -63,7 +82,14 @@ ASSET_NAMES = {k: v["name"] for k, v in ASSET_METADATA.items()}
 ASSET_CLASSES = {k: v["asset_class"] for k, v in ASSET_METADATA.items()}
 
 NON_YF_TICKERS = {"IOG", "USD_NEMA"}
-US_STOCK_TICKERS = {"GRID", "QQQ", "MSFT", "NVDA", "SPY", "VOO", "AAPL"}
+US_STOCK_TICKERS = {
+    "GRID", "QQQ", "MSFT", "NVDA", "SPY", "VOO", "AAPL",
+    "AMZN", "GOOGL", "GOOG", "META", "TSLA", "AMD", "ARM",
+    "AVGO", "NFLX", "JPM", "BRK-B", "V", "MA", "UNH", "JNJ",
+    "XOM", "WMT", "COST", "PLTR", "COIN", "MSTR", "VTI", "VGT",
+    "SCHD", "IVV", "IWM", "DIA", "XLK", "SMH", "SOXX", "ARKK",
+    "TLT", "GLD", "SLV",
+}
 TA_SUPPORTED_TICKERS = ["QQQ", "MSFT", "GRID", "GC=F", "ASELS.IS", "THYAO.IS"]
 US_DEFAULT_FEE = 1.50
 DEFAULT_USD_TRY_FALLBACK = 46.85

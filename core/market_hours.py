@@ -180,19 +180,38 @@ def get_market_statuses(now_utc: datetime | None = None) -> dict:
         else:
             bist_status = {"label": "CLOSED", "state": "closed"}
 
-    return {"US": us_status, "BIST": bist_status}
+    # CME Globex / FX (Sunday 18:00 ET -> Friday 17:00 ET, daily break 17:00-18:00 ET)
+    us_wd = us_now.weekday()
+    us_t_cme = us_now.time()
+    if (
+        (us_wd == 4 and us_t_cme >= time(17, 0))
+        or us_wd == 5
+        or (us_wd == 6 and us_t_cme < time(18, 0))
+        or (us_wd in (0, 1, 2, 3) and time(17, 0) <= us_t_cme < time(18, 0))
+    ):
+        cme_status = {"label": "CLOSED", "state": "closed"}
+    else:
+        cme_status = {"label": "OPEN", "state": "open"}
+
+    return {"US": us_status, "BIST": bist_status, "CME": cme_status}
 
 
 def is_market_active_for_ticker(
-    ticker: str, market_statuses: dict | None = None
+    ticker: str,
+    market_statuses: dict | None = None,
+    now_utc: datetime | None = None,
 ) -> bool:
     """Return True if the exchange/venue for ticker is currently open or extended-hours active."""
-    statuses = market_statuses or get_market_statuses()
+    statuses = market_statuses or get_market_statuses(now_utc)
     tkr = str(ticker or "").strip().upper()
     if tkr.endswith(".IS"):
         return statuses.get("BIST", {}).get("state") in ("open", "extended")
-    if "=F" in tkr or "=X" in tkr or tkr.endswith("-USD"):
+    if tkr.endswith("-USD"):
         return True
+    if "=F" in tkr or "=X" in tkr:
+        if "CME" in statuses and isinstance(statuses["CME"], dict):
+            return statuses["CME"].get("state") in ("open", "extended")
+        return get_market_statuses(now_utc)["CME"]["state"] in ("open", "extended")
     return statuses.get("US", {}).get("state") in ("open", "extended")
 
 
