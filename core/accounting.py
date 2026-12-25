@@ -634,17 +634,7 @@ def run_try_accounting_engine(
                 if abs_try is not None:
                     proc_try = abs_try
                 else:
-                    if "Gross_Proceeds" in tx and tx["Gross_Proceeds"] is not None:
-                        proc_usd = max(0.0, _safe_finite_float(tx.get("Gross_Proceeds"), 0.0))
-                    elif "Net_Proceeds" in tx and tx["Net_Proceeds"] is not None:
-                        proc_usd = max(0.0, _safe_finite_float(tx.get("Net_Proceeds"), 0.0) + fee_usd)
-                    else:
-                        proc_usd = max(
-                            0.0,
-                            abs(_safe_finite_float(tx.get("Total_Cost"), 0.0))
-                            + _safe_finite_float(tx.get("Realized_Profit"), 0.0)
-                            + fee_usd,
-                        )
+                    proc_usd = tx_sell_gross_proceeds(tx, fee_override=fee_usd)
                     proc_try = round(proc_usd * fx_dt, 4)
                 try_tx["Gross_Proceeds"] = proc_try
                 try_tx["TRY_Amount"] = proc_try
@@ -679,3 +669,421 @@ def run_try_accounting_engine(
         try_raw_dict[ticker] = try_list
 
     return run_accounting_engine(try_raw_dict, method=cost_method)
+
+
+# ---------------------------------------------------------------------------
+# Canonical single-source-of-truth accounting primitives (Phase 15)
+# ---------------------------------------------------------------------------
+
+
+def tx_buy_cost(tx: dict) -> float:
+    """Return canonical positive BUY total cost (Total_Cost if present, else Gross_Amount + Fee)."""
+    if "Total_Cost" in tx:
+        tc_opt = _safe_optional_float(tx.get("Total_Cost"))
+        if tc_opt is not None:
+            return abs(tc_opt)
+    gross = max(0.0, _safe_finite_float(tx.get("Gross_Amount"), 0.0, allow_negative=False))
+    fee = max(0.0, _safe_finite_float(tx.get("Fee"), 0.0, allow_negative=False))
+    return gross + fee
+
+
+def tx_sell_net_proceeds(tx: dict) -> float:
+    """Return canonical SELL net proceeds (Net_Proceeds -> Gross_Proceeds - Fee -> |Total_Cost| + Realized_Profit)."""
+    if "Net_Proceeds" in tx:
+        np_opt = _safe_optional_float(tx.get("Net_Proceeds"))
+        if np_opt is not None:
+            return np_opt
+    if "Gross_Proceeds" in tx:
+        gp_opt = _safe_optional_float(tx.get("Gross_Proceeds"))
+        if gp_opt is not None:
+            fee = max(0.0, _safe_finite_float(tx.get("Fee"), 0.0, allow_negative=False))
+            return gp_opt - fee
+    return abs(_safe_finite_float(tx.get("Total_Cost"), 0.0)) + _safe_finite_float(
+        tx.get("Realized_Profit"), 0.0
+    )
+
+
+def tx_sell_gross_proceeds(tx: dict, fee_override: float | None = None) -> float:
+    """Return canonical non-negative SELL gross proceeds (Gross_Proceeds -> Net_Proceeds + Fee -> |Total_Cost| + Realized + Fee)."""
+    fee = max(
+        0.0,
+        _safe_finite_float(
+            fee_override if fee_override is not None else tx.get("Fee"),
+            0.0,
+            allow_negative=False,
+        ),
+    )
+    if "Gross_Proceeds" in tx:
+        gp_opt = _safe_optional_float(tx.get("Gross_Proceeds"))
+        if gp_opt is not None:
+            return max(0.0, gp_opt)
+    if "Net_Proceeds" in tx:
+        np_opt = _safe_optional_float(tx.get("Net_Proceeds"))
+        if np_opt is not None:
+            return max(0.0, np_opt + fee)
+    return max(
+        0.0,
+        abs(_safe_finite_float(tx.get("Total_Cost"), 0.0))
+        + _safe_finite_float(tx.get("Realized_Profit"), 0.0)
+        + fee,
+    )
+
+
+def tx_cash_dividend(tx: dict) -> float:
+    """Return net cash dividend for zero-quantity DIVIDEND rows; 0.0 for DRIP or other actions."""
+    action = str(tx.get("Action", "")).strip().upper()
+    if action == "DIVIDEND" and abs(_safe_finite_float(tx.get("Quantity"), 0.0)) < QTY_ZERO_EPS:
+        return _safe_finite_float(tx.get("Dividend"), 0.0)
+    return 0.0
+
+
+def tx_external_cash_flow(tx: dict) -> float:
+    """Return signed investor cash flow (-buy_cost, +sell_net_proceeds, +cash_dividend, else 0.0)."""
+    action = str(tx.get("Action", "BUY")).strip().upper()
+    if action == "BUY":
+        return -tx_buy_cost(tx)
+    if action == "SELL":
+        return tx_sell_net_proceeds(tx)
+    if action == "DIVIDEND":
+        return tx_cash_dividend(tx)
+    return 0.0
+
+
+def summarize_ticker_ledger(txs: list[dict] | None) -> dict:
+    """Aggregate canonical per-ticker position and lifetime P/L totals from ledger rows."""
+    tx_list = list(txs or [])
+    if not tx_list:
+        return {
+            "quantity": 0.0,
+            "cost_basis": 0.0,
+            "avg_cost": 0.0,
+            "total_invested_ever": 0.0,
+            "realized_profit": 0.0,
+            "dividends": 0.0,
+            "cash_dividends": 0.0,
+            "fees": 0.0,
+            "is_closed": True,
+        }
+
+    if "Running_Qty" in tx_list[-1] and "Running_Cost" in tx_list[-1]:
+        quantity = _safe_finite_float(tx_list[-1].get("Running_Qty"), 0.0)
+        cost_basis = _safe_finite_float(tx_list[-1].get("Running_Cost"), 0.0)
+    else:
+        quantity = sum(_safe_finite_float(tx.get("Quantity"), 0.0) for tx in tx_list)
+        cost_basis = sum(_safe_finite_float(tx.get("Total_Cost"), 0.0) for tx in tx_list)
+
+    total_invested_buy = sum(
+        _safe_finite_float(tx.get("Total_Cost"), 0.0)
+        for tx in tx_list
+        if str(tx.get("Action", "")).strip().upper() == "BUY"
+        and _safe_finite_float(tx.get("Total_Cost"), 0.0) > 0
+    )
+    total_invested_ever = (
+        total_invested_buy
+        if total_invested_buy > 0
+        else sum(
+            _safe_finite_float(tx.get("Total_Cost"), 0.0)
+            for tx in tx_list
+            if _safe_finite_float(tx.get("Total_Cost"), 0.0) > 0
+        )
+    )
+    realized_profit = sum(_safe_finite_float(tx.get("Realized_Profit"), 0.0) for tx in tx_list)
+    dividends = sum(_safe_finite_float(tx.get("Dividend"), 0.0) for tx in tx_list)
+    cash_dividends = sum(
+        _safe_finite_float(tx.get("Dividend"), 0.0)
+        for tx in tx_list
+        if abs(_safe_finite_float(tx.get("Quantity"), 0.0)) < QTY_ZERO_EPS
+    )
+    fees = sum(_safe_finite_float(tx.get("Fee"), 0.0) for tx in tx_list)
+
+    is_closed = abs(quantity) <= QTY_ZERO_EPS
+    if is_closed:
+        quantity = 0.0
+        cost_basis = 0.0
+        avg_cost = 0.0
+    else:
+        avg_cost = cost_basis / quantity if quantity > 0 else 0.0
+
+    return {
+        "quantity": quantity,
+        "cost_basis": cost_basis,
+        "avg_cost": avg_cost,
+        "total_invested_ever": total_invested_ever,
+        "realized_profit": realized_profit,
+        "dividends": dividends,
+        "cash_dividends": cash_dividends,
+        "fees": fees,
+        "is_closed": is_closed,
+    }
+
+
+def compute_position_valuation(
+    summary: dict,
+    current_value: float,
+    *,
+    is_open: bool | None = None,
+) -> dict:
+    """Compute canonical unrealized P/L, total net return, and ROI % from a ledger summary."""
+    open_flag = (not bool(summary.get("is_closed", False))) if is_open is None else bool(is_open)
+    cost_basis = float(summary.get("cost_basis", 0.0) or 0.0)
+    realized = float(summary.get("realized_profit", 0.0) or 0.0)
+    dividends = float(summary.get("dividends", 0.0) or 0.0)
+    invested_ever = float(summary.get("total_invested_ever", 0.0) or 0.0)
+
+    if not open_flag:
+        unrealized_pnl = 0.0
+        unrealized_pct = 0.0
+        total_net_return = clean_zero(realized + dividends)
+    else:
+        cur_val = _safe_finite_float(current_value, 0.0)
+        unrealized_pnl = clean_zero(cur_val - cost_basis)
+        unrealized_pct = clean_zero(
+            (unrealized_pnl / cost_basis) * 100.0 if cost_basis > 0 else 0.0
+        )
+        total_net_return = clean_zero(unrealized_pnl + realized + dividends)
+
+    total_roi_pct = clean_zero(
+        (total_net_return / invested_ever) * 100.0 if invested_ever > 0 else 0.0
+    )
+    return {
+        "unrealized_pnl": unrealized_pnl,
+        "unrealized_pct": unrealized_pct,
+        "total_net_return": total_net_return,
+        "total_roi_pct": total_roi_pct,
+    }
+
+
+def resolve_tx_display_fee(
+    tx: dict,
+    try_tx: dict | None = None,
+    *,
+    is_try_mode: bool = False,
+    fx_multiplier: float = 1.0,
+    usd_try_rate: float = DEFAULT_USD_TRY_FALLBACK,
+) -> dict:
+    """Resolve canonical fee amounts and category for USD/TRY reports, tax tab, and ledger UI."""
+    eff_fx = _safe_optional_float(usd_try_rate)
+    if eff_fx is None or eff_fx <= 0:
+        eff_fx = DEFAULT_USD_TRY_FALLBACK
+    eff_mult = _safe_finite_float(fx_multiplier, 1.0)
+
+    fee_usd = max(0.0, _safe_finite_float(tx.get("Fee"), 0.0, allow_negative=False))
+    fee_try_orig = max(0.0, _safe_finite_float(tx.get("Fee_TRY"), 0.0, allow_negative=False))
+    fee_usd_eff = (
+        fee_usd
+        if fee_usd > 0
+        else (fee_try_orig / eff_fx if fee_try_orig > 0 else 0.0)
+    )
+
+    if is_try_mode:
+        if try_tx is not None:
+            fee_disp = max(0.0, _safe_finite_float(try_tx.get("Fee"), 0.0, allow_negative=False))
+        elif fee_try_orig > 0:
+            fee_disp = fee_try_orig
+        else:
+            fee_disp = fee_usd * eff_mult
+    else:
+        fee_disp = fee_usd_eff * eff_mult
+
+    fee_disp_rounded = round(fee_disp, 4) if 0 < fee_disp < 0.01 else round(fee_disp, 2)
+    fee_disp_ledger = round(fee_disp, 4) if 0 < fee_disp < 0.01 else clean_zero(fee_disp)
+    fee_type = (
+        tx.get("Fee_Type")
+        or (try_tx.get("Fee_Type") if try_tx is not None else None)
+        or "Commission / Tax"
+    )
+    has_fee = (fee_usd > 0) or (fee_try_orig > 0) or (fee_disp > 0)
+
+    return {
+        "fee_usd": fee_usd,
+        "fee_try_original": fee_try_orig,
+        "fee_usd_effective": fee_usd_eff,
+        "fee_display": fee_disp,
+        "fee_display_rounded": fee_disp_rounded,
+        "fee_display_ledger": fee_disp_ledger,
+        "fee_type": fee_type,
+        "has_fee": has_fee,
+    }
+
+
+def compute_pre_fee_metrics(
+    portfolio_transactions: dict | None,
+    all_time_net_profit: float,
+    *,
+    is_try_mode: bool,
+    total_fees_display: float,
+    fx_multiplier: float = 1.0,
+) -> tuple[float, float, float]:
+    """Return (deducted_fees, gross_profit_before_fees, fee_drag_pct) matching P/L deductions."""
+    eff_mult = _safe_finite_float(fx_multiplier, 1.0)
+    if is_try_mode:
+        deducted_fees = max(0.0, _safe_finite_float(total_fees_display, 0.0, allow_negative=False))
+    else:
+        deducted_fees = (
+            sum(
+                max(0.0, _safe_finite_float(tx.get("Fee"), 0.0, allow_negative=False))
+                for txs in (portfolio_transactions or {}).values()
+                for tx in txs
+            )
+            * eff_mult
+        )
+    net_p = _safe_finite_float(all_time_net_profit, 0.0)
+    gross_before_fees = net_p + deducted_fees
+    fee_drag_pct = (
+        (deducted_fees / gross_before_fees * 100.0) if gross_before_fees > 0 else 0.0
+    )
+    return deducted_fees, gross_before_fees, fee_drag_pct
+
+
+def verify_ledger_invariants(processed_txs: dict | None) -> list[str]:
+    """Verify mathematical and accounting conservation laws across processed ticker ledgers."""
+    violations: list[str] = []
+
+    for ticker, txs in (processed_txs or {}).items():
+        if not txs:
+            continue
+
+        prev_qty = 0.0
+        prev_cost = 0.0
+        sum_cost_in = 0.0
+        sum_cost_removed = 0.0
+        sum_buy_cost = 0.0
+        sum_sell_net = 0.0
+        sum_cash_div = 0.0
+        sum_drip_div = 0.0
+        sum_realized = 0.0
+        has_oversell = False
+        has_unsupported = False
+
+        for idx, row in enumerate(txs):
+            action = str(row.get("Action", "")).strip().upper()
+            rq = _safe_optional_float(row.get("Running_Qty"))
+            rc = _safe_optional_float(row.get("Running_Cost"))
+            ravg = _safe_optional_float(row.get("Running_Avg_Cost"))
+            tc = _safe_finite_float(row.get("Total_Cost"), 0.0)
+            qty = _safe_finite_float(row.get("Quantity"), 0.0)
+            div = _safe_finite_float(row.get("Dividend"), 0.0)
+            fee = _safe_finite_float(row.get("Fee"), 0.0)
+            rp = _safe_finite_float(row.get("Realized_Profit"), 0.0)
+            label = f"{ticker}[{idx}:{row.get('Date', '?')}:{action}]"
+
+            if rq is None or rc is None or ravg is None:
+                violations.append(f"{label}: non-finite running state (qty={rq}, cost={rc}, avg={ravg})")
+                continue
+
+            if rq < -QTY_ZERO_EPS:
+                violations.append(f"{label}: negative Running_Qty={rq}")
+            if rc < -MONEY_ZERO_EPS:
+                violations.append(f"{label}: negative Running_Cost={rc}")
+
+            if rq <= QTY_ZERO_EPS:
+                if rq != 0.0:
+                    violations.append(f"{label}: Running_Qty={rq} not cleaned to 0.0")
+                if abs(rc) > MONEY_ZERO_EPS:
+                    violations.append(f"{label}: non-zero Running_Cost={rc} when Running_Qty==0")
+            else:
+                expected_avg = rc / rq
+                if abs(ravg - expected_avg) > max(1e-4, 1e-6 * abs(expected_avg)):
+                    violations.append(
+                        f"{label}: Running_Avg_Cost={ravg} != Running_Cost/Running_Qty={expected_avg}"
+                    )
+
+            if row.get("Unsupported_Action"):
+                has_unsupported = True
+
+            if action == "BUY":
+                if tc < -MONEY_ZERO_EPS:
+                    violations.append(f"{label}: negative BUY Total_Cost={tc}")
+                if abs((prev_cost + tc) - rc) > 1e-3:
+                    violations.append(f"{label}: cost mismatch prev({prev_cost})+tc({tc}) != rc({rc})")
+                qty_tol = max(1e-6, 1e-6 * max(1.0, rq))
+                if abs((prev_qty + qty) - rq) > qty_tol:
+                    violations.append(f"{label}: qty mismatch prev({prev_qty})+q({qty}) != rq({rq})")
+                sum_cost_in += tc
+                sum_buy_cost += tc
+
+            elif action == "DRIP":
+                if abs(tc - div) > 1e-4:
+                    violations.append(f"{label}: DRIP Total_Cost({tc}) != Dividend({div})")
+                if abs((prev_cost + tc) - rc) > 1e-3:
+                    violations.append(f"{label}: cost mismatch prev({prev_cost})+tc({tc}) != rc({rc})")
+                qty_tol = max(1e-6, 1e-6 * max(1.0, rq))
+                if abs((prev_qty + qty) - rq) > qty_tol:
+                    violations.append(f"{label}: qty mismatch prev({prev_qty})+q({qty}) != rq({rq})")
+                sum_cost_in += tc
+                sum_drip_div += div
+
+            elif action == "SPLIT":
+                ratio = _safe_finite_float(row.get("Ratio"), 0.0)
+                if ratio <= 0:
+                    violations.append(f"{label}: non-positive SPLIT Ratio={ratio}")
+                if abs(rc - prev_cost) > 1e-3:
+                    violations.append(f"{label}: SPLIT changed Running_Cost {prev_cost} -> {rc}")
+                qty_tol = max(1e-6, 1e-6 * max(1.0, rq))
+                if abs(rq - prev_qty * ratio) > qty_tol:
+                    violations.append(
+                        f"{label}: SPLIT qty mismatch prev({prev_qty})*ratio({ratio}) != rq({rq})"
+                    )
+
+            elif action == "DIVIDEND":
+                if abs(rq - prev_qty) > QTY_ZERO_EPS:
+                    violations.append(f"{label}: DIVIDEND changed Running_Qty {prev_qty} -> {rq}")
+                if abs(rc - prev_cost) > 1e-3:
+                    violations.append(f"{label}: DIVIDEND changed Running_Cost {prev_cost} -> {rc}")
+                sum_cash_div += div
+
+            elif action == "SELL":
+                cost_removed = -tc
+                gp = _safe_finite_float(row.get("Gross_Proceeds"), 0.0)
+                np_val = _safe_finite_float(row.get("Net_Proceeds"), 0.0)
+                if cost_removed < -MONEY_ZERO_EPS:
+                    violations.append(f"{label}: negative SELL cost_removed={cost_removed}")
+                if abs((prev_cost - cost_removed) - rc) > 1e-3:
+                    violations.append(
+                        f"{label}: cost mismatch prev({prev_cost})-removed({cost_removed}) != rc({rc})"
+                    )
+                if abs(rp - (np_val - cost_removed)) > 1e-3:
+                    violations.append(
+                        f"{label}: Realized_Profit({rp}) != Net_Proceeds({np_val})-cost_removed({cost_removed})"
+                    )
+                if row.get("Oversell_Warning"):
+                    has_oversell = True
+                    if prev_qty <= QTY_ZERO_EPS:
+                        if np_val != 0.0 or rp != 0.0 or cost_removed != 0.0:
+                            violations.append(
+                                f"{label}: zero-holding oversell must have 0 Net_Proceeds/Realized_Profit/cost_removed"
+                            )
+                else:
+                    if abs(np_val - (gp - fee)) > 1e-3:
+                        violations.append(
+                            f"{label}: Net_Proceeds({np_val}) != Gross_Proceeds({gp})-Fee({fee})"
+                        )
+                    qty_tol = max(1e-6, 1e-6 * max(1.0, prev_qty))
+                    if abs((prev_qty - abs(qty)) - rq) > qty_tol:
+                        violations.append(
+                            f"{label}: qty mismatch prev({prev_qty})-abs(q)({abs(qty)}) != rq({rq})"
+                        )
+                sum_cost_removed += cost_removed
+                sum_sell_net += np_val
+                sum_realized += rp
+
+            prev_qty = rq
+            prev_cost = rc
+
+        end_tol = max(1e-2, 1e-3 * len(txs))
+        if abs((sum_cost_in - sum_cost_removed) - prev_cost) > end_tol:
+            violations.append(
+                f"{ticker}: cost-basis conservation failed: "
+                f"in({sum_cost_in})-removed({sum_cost_removed})={sum_cost_in - sum_cost_removed} != final({prev_cost})"
+            )
+
+        if prev_qty <= QTY_ZERO_EPS and not has_oversell and not has_unsupported:
+            economic_profit = sum_sell_net + sum_cash_div - sum_buy_cost
+            accounting_profit = sum_realized + sum_cash_div + sum_drip_div
+            if abs(economic_profit - accounting_profit) > end_tol:
+                violations.append(
+                    f"{ticker}: closed profit conservation failed: "
+                    f"economic({economic_profit}) != accounting({accounting_profit})"
+                )
+
+    return violations

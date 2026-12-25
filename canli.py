@@ -110,8 +110,13 @@ with _get_reload_lock():
             )
             from core.accounting import (
                 clean_zero,
+                compute_position_valuation,
                 run_accounting_engine,
                 run_try_accounting_engine,
+                summarize_ticker_ledger,
+                tx_buy_cost,
+                tx_cash_dividend,
+                tx_sell_net_proceeds,
             )
             from core.analytics import compute_trade_scorecard, compute_twr_and_risk, compute_xirr
             from core.market_hours import get_market_statuses
@@ -371,18 +376,13 @@ def _build_display_df(
                             continue
                         act_tr = str(tx_tr.get("Action", "")).strip().upper()
                         if act_tr == "BUY":
-                            b_ex += abs(float(tx_tr.get("Total_Cost", 0.0) or 0.0))
+                            b_ex += tx_buy_cost(tx_tr)
                             matched_try_today = True
                         elif act_tr == "SELL":
-                            if tx_tr.get("Net_Proceeds") is not None:
-                                s_ex += float(tx_tr["Net_Proceeds"])
-                            else:
-                                s_ex += abs(float(tx_tr.get("Total_Cost", 0.0) or 0.0)) + float(
-                                    tx_tr.get("Realized_Profit", 0.0) or 0.0
-                                )
+                            s_ex += tx_sell_net_proceeds(tx_tr)
                             matched_try_today = True
                         elif act_tr == "DIVIDEND":
-                            d_ex += float(tx_tr.get("Dividend", 0.0) or 0.0)
+                            d_ex += tx_cash_dividend(tx_tr)
                             matched_try_today = True
                         elif act_tr == "DRIP":
                             matched_try_today = True
@@ -480,69 +480,35 @@ def _build_display_df(
             try_txs = portfolio_transactions_try.get(tkr)
             if not try_txs:
                 continue
-            if "Running_Qty" in try_txs[-1] and "Running_Cost" in try_txs[-1]:
-                total_qty = float(try_txs[-1]["Running_Qty"])
-                total_cost_try = float(try_txs[-1]["Running_Cost"])
-            else:
-                total_qty = sum(float(tx.get("Quantity", 0.0) or 0.0) for tx in try_txs)
-                total_cost_try = sum(float(tx.get("Total_Cost", 0.0) or 0.0) for tx in try_txs)
-
-            total_invested_buy_try = sum(
-                float(tx.get("Total_Cost", 0.0) or 0.0)
-                for tx in try_txs
-                if str(tx.get("Action", "")).upper() == "BUY"
-                and float(tx.get("Total_Cost", 0.0) or 0.0) > 0
-            )
-            total_invested_try = (
-                total_invested_buy_try
-                if total_invested_buy_try > 0
-                else sum(
-                    float(tx.get("Total_Cost", 0.0) or 0.0)
-                    for tx in try_txs
-                    if float(tx.get("Total_Cost", 0.0) or 0.0) > 0
-                )
-            )
-            realized_try = sum(
-                float(tx.get("Realized_Profit", 0.0) or 0.0) for tx in try_txs
-            )
-            dividends_try = sum(
-                float(tx.get("Dividend", 0.0) or 0.0) for tx in try_txs
-            )
-            fees_try = sum(float(tx.get("Fee", 0.0) or 0.0) for tx in try_txs)
+            try_sum = summarize_ticker_ledger(try_txs)
+            total_qty = try_sum["quantity"]
+            total_cost_try = try_sum["cost_basis"]
+            realized_try = try_sum["realized_profit"]
+            dividends_try = try_sum["dividends"]
+            fees_try = try_sum["fees"]
 
             is_open = str(row.get("Status", "")) == "OPEN" and abs(total_qty) > 1e-9
             if not is_open:
                 total_cost_try = 0.0
                 avg_cost_try = 0.0
-                unreal_try = 0.0
-                unreal_pct_try = 0.0
-                net_ret_try = clean_zero(realized_try + dividends_try)
+                val_try = compute_position_valuation(try_sum, 0.0, is_open=False)
+            elif avg_cost_fallback_flags.get(row_idx, False):
+                avg_cost_try = try_sum["avg_cost"]
+                df_out.at[row_idx, "Current Price"] = clean_zero(avg_cost_try)
+                df_out.at[row_idx, "Current Value"] = clean_zero(total_cost_try)
+                df_out.at[row_idx, "Daily P/L"] = 0.0
+                df_out.at[row_idx, "Daily Change (%)"] = 0.0
+                val_try = compute_position_valuation(try_sum, total_cost_try, is_open=True)
+                adjusted_current_val = True
             else:
-                avg_cost_try = total_cost_try / total_qty if total_qty > 0 else 0.0
-                if avg_cost_fallback_flags.get(row_idx, False):
-                    df_out.at[row_idx, "Current Price"] = clean_zero(avg_cost_try)
-                    df_out.at[row_idx, "Current Value"] = clean_zero(total_cost_try)
-                    df_out.at[row_idx, "Daily P/L"] = 0.0
-                    df_out.at[row_idx, "Daily Change (%)"] = 0.0
-                    unreal_try = 0.0
-                    unreal_pct_try = 0.0
-                    net_ret_try = clean_zero(realized_try + dividends_try)
-                    adjusted_current_val = True
-                else:
-                    cur_val_try = float(df_out.at[row_idx, "Current Value"])
-                    unreal_try = clean_zero(cur_val_try - total_cost_try)
-                    unreal_pct_try = clean_zero(
-                        (unreal_try / total_cost_try) * 100.0
-                        if total_cost_try > 0
-                        else 0.0
-                    )
-                    net_ret_try = clean_zero(unreal_try + realized_try + dividends_try)
+                avg_cost_try = try_sum["avg_cost"]
+                cur_val_try = float(df_out.at[row_idx, "Current Value"])
+                val_try = compute_position_valuation(try_sum, cur_val_try, is_open=True)
 
-            roi_pct_try = clean_zero(
-                (net_ret_try / total_invested_try) * 100.0
-                if total_invested_try > 0
-                else 0.0
-            )
+            unreal_try = val_try["unrealized_pnl"]
+            unreal_pct_try = val_try["unrealized_pct"]
+            net_ret_try = val_try["total_net_return"]
+            roi_pct_try = val_try["total_roi_pct"]
 
             df_out.at[row_idx, "Avg. Cost"] = clean_zero(avg_cost_try)
             df_out.at[row_idx, "Total Cost"] = clean_zero(total_cost_try)

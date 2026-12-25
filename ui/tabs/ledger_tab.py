@@ -4,7 +4,12 @@ import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
-from core.accounting import QTY_ZERO_EPS, clean_zero, run_try_accounting_engine
+from core.accounting import (
+    QTY_ZERO_EPS,
+    clean_zero,
+    resolve_tx_display_fee,
+    run_try_accounting_engine,
+)
 from core.analytics import compute_trade_scorecard, compute_xirr
 from core.formatters import (
     PRIVACY_MASK,
@@ -122,26 +127,14 @@ def render_ledger_tab(
             c = clean_zero(float(src.get("Total_Cost", 0.0) or 0.0) * disp_mult)
             r = clean_zero(float(src.get("Realized_Profit", 0.0) or 0.0) * disp_mult)
             d = clean_zero(float(src.get("Dividend", 0.0) or 0.0) * disp_mult)
-            if curr_symbol != "₺" and not use_try_txs:
-                f_usd = float(tx.get("Fee", 0.0) or 0.0)
-                f_try_raw = tx.get("Fee_TRY", None)
-                try:
-                    f_try_val = (
-                        float(f_try_raw)
-                        if f_try_raw is not None and not isinstance(f_try_raw, bool)
-                        else 0.0
-                    )
-                except (TypeError, ValueError):
-                    f_try_val = 0.0
-                if f_usd > 0:
-                    fee = clean_zero(f_usd * disp_mult)
-                elif f_try_val > 0 and usd_try_rate and float(usd_try_rate) > 0:
-                    fee_est = (f_try_val / float(usd_try_rate)) * disp_mult
-                    fee = round(fee_est, 4) if 0 < fee_est < 0.01 else clean_zero(fee_est)
-                else:
-                    fee = 0.0
-            else:
-                fee = clean_zero(float(src.get("Fee", 0.0) or 0.0) * disp_mult)
+            fee_info = resolve_tx_display_fee(
+                tx,
+                src_tx,
+                is_try_mode=(curr_symbol == "₺"),
+                fx_multiplier=disp_mult,
+                usd_try_rate=usd_try_rate,
+            )
+            fee = fee_info["fee_display_ledger"]
             sell_ratio = tx.get("Sell_Ratio_Pct", 0.0)
             running_avg = clean_zero(
                 float(src.get("Running_Avg_Cost", 0.0) or 0.0) * disp_mult

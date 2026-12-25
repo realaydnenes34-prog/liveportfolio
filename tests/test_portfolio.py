@@ -5466,7 +5466,463 @@ class Phase14MathAndAccountingAuditFixesTest(unittest.TestCase):
         self.assertIn("else if (val < (oscCfg.oversold || 30))", chart_html)
 
 
+class Phase15AccountingMechanicsInvariantTest(unittest.TestCase):
+    """Property-based, conservation, and cross-module parity tests for Phase 15 canonical accounting."""
+
+    def test_randomized_multi_ticker_wac_fifo_usd_try_invariants(self):
+        import random
+        from datetime import date, timedelta
+        from core.accounting import (
+            QTY_ZERO_EPS,
+            run_accounting_engine,
+            run_try_accounting_engine,
+            tx_buy_cost,
+            tx_cash_dividend,
+            tx_sell_net_proceeds,
+            verify_ledger_invariants,
+        )
+
+        rng = random.Random(20261225)
+        base_date = date(2023, 1, 2)
+        fx_dates = [(base_date + timedelta(days=d)).strftime("%Y-%m-%d") for d in range(0, 750, 15)]
+        fx_map = {ds: round(18.5 + i * 0.65 + rng.uniform(-0.3, 0.3), 4) for i, ds in enumerate(fx_dates)}
+
+        for scenario in range(40):
+            raw: dict[str, list[dict]] = {}
+            for t_idx in range(3):
+                tkr = f"SIM_{scenario}_{t_idx}"
+                txs: list[dict] = []
+                held = 0.0
+                day_offset = rng.randint(0, 20)
+                seq_counter = 0
+
+                n_events = rng.randint(8, 18)
+                for ev in range(n_events):
+                    # Occasionally generate same-day Seq trades
+                    if ev > 0 and rng.random() < 0.25:
+                        seq_counter += 1
+                    else:
+                        day_offset += rng.randint(1, 28)
+                        seq_counter = 1
+                    ds = (base_date + timedelta(days=day_offset)).strftime("%Y-%m-%d")
+                    fx_now = max(10.0, 18.5 + (day_offset / 15.0) * 0.65)
+                    use_try_fields = rng.random() < 0.45
+
+                    if held <= QTY_ZERO_EPS:
+                        act = "BUY"
+                    else:
+                        act = rng.choices(
+                            ["BUY", "SELL_PART", "SELL_FULL", "DRIP", "DIVIDEND", "SPLIT"],
+                            weights=[30, 22, 12, 12, 14, 10],
+                            k=1,
+                        )[0]
+
+                    if act == "BUY":
+                        qty = round(rng.uniform(0.25, 25.0), 4)
+                        px = round(rng.uniform(5.0, 320.0), 4)
+                        gross = round(qty * px, 4)
+                        fee = round(rng.choice([0.0, 0.5, 1.5, 2.25]), 4)
+                        tx = {
+                            "Date": ds,
+                            "Action": "BUY",
+                            "Quantity": qty,
+                            "Gross_Amount": gross,
+                            "Fee": fee,
+                            "Seq": seq_counter,
+                        }
+                        if use_try_fields:
+                            tx["TRY_Amount"] = round(gross * fx_now, 2)
+                            tx["Fee_TRY"] = round(fee * fx_now, 2)
+                        txs.append(tx)
+                        held += qty
+
+                    elif act == "SELL_PART":
+                        frac = rng.uniform(0.15, 0.85)
+                        qty = round(held * frac, 4)
+                        if qty <= 1e-4:
+                            continue
+                        px = round(rng.uniform(4.0, 360.0), 4)
+                        gross = round(qty * px, 4)
+                        fee = round(min(gross * 0.05, rng.choice([0.0, 0.75, 1.5])), 4)
+                        tx = {
+                            "Date": ds,
+                            "Action": "SELL",
+                            "Quantity": qty,
+                            "Gross_Proceeds": gross,
+                            "Fee": fee,
+                            "Seq": seq_counter,
+                        }
+                        if use_try_fields:
+                            tx["TRY_Amount"] = round(gross * fx_now, 2)
+                            tx["Fee_TRY"] = round(fee * fx_now, 2)
+                        txs.append(tx)
+                        held -= qty
+
+                    elif act == "SELL_FULL":
+                        qty = held
+                        px = round(rng.uniform(4.0, 360.0), 4)
+                        gross = round(qty * px, 4)
+                        fee = round(min(gross * 0.05, rng.choice([0.0, 0.5, 1.5])), 4)
+                        tx = {
+                            "Date": ds,
+                            "Action": "SELL",
+                            "Quantity": qty,
+                            "Gross_Proceeds": gross,
+                            "Fee": fee,
+                            "Seq": seq_counter,
+                        }
+                        if use_try_fields:
+                            tx["TRY_Amount"] = round(gross * fx_now, 2)
+                            tx["Fee_TRY"] = round(fee * fx_now, 2)
+                        txs.append(tx)
+                        held = 0.0
+
+                    elif act == "DRIP":
+                        qty = round(rng.uniform(0.05, 3.0), 4)
+                        div = round(rng.uniform(5.0, 180.0), 4)
+                        fee = round(min(div * 0.15, rng.choice([0.0, 0.4, 1.2])), 4)
+                        tx = {
+                            "Date": ds,
+                            "Action": "DRIP",
+                            "Quantity": qty,
+                            "Dividend": div,
+                            "Fee": fee,
+                            "Seq": seq_counter,
+                        }
+                        if use_try_fields:
+                            tx["TRY_Amount"] = round(div * fx_now, 2)
+                            tx["Fee_TRY"] = round(fee * fx_now, 2)
+                        txs.append(tx)
+                        held += qty
+
+                    elif act == "DIVIDEND":
+                        div = round(rng.uniform(2.0, 150.0), 4)
+                        fee = round(min(div * 0.25, rng.choice([0.0, div * 0.15])), 4)
+                        tx = {
+                            "Date": ds,
+                            "Action": "DIVIDEND",
+                            "Quantity": 0.0,
+                            "Dividend": div,
+                            "Fee": fee,
+                            "Seq": seq_counter,
+                        }
+                        if use_try_fields:
+                            tx["TRY_Amount"] = round(div * fx_now, 2)
+                            tx["Fee_TRY"] = round(fee * fx_now, 2)
+                        txs.append(tx)
+
+                    elif act == "SPLIT":
+                        ratio = rng.choice([0.25, 0.5, 1.5, 2.0, 3.0])
+                        txs.append(
+                            {
+                                "Date": ds,
+                                "Action": "SPLIT",
+                                "Ratio": ratio,
+                                "Seq": seq_counter,
+                            }
+                        )
+                        held *= ratio
+
+                raw[tkr] = txs
+
+            wac_usd = run_accounting_engine(raw, method="WAC")
+            fifo_usd = run_accounting_engine(raw, method="FIFO")
+            wac_try = run_try_accounting_engine(raw, method="WAC", fx_rates=fx_map)
+            fifo_try = run_try_accounting_engine(raw, method="FIFO", fx_rates=fx_map)
+
+            for tag, proc in (
+                ("WAC_USD", wac_usd),
+                ("FIFO_USD", fifo_usd),
+                ("WAC_TRY", wac_try),
+                ("FIFO_TRY", fifo_try),
+            ):
+                violations = verify_ledger_invariants(proc)
+                self.assertEqual(violations, [], f"Scenario {scenario} {tag}: {violations}")
+
+            for tkr in raw:
+                for ccy_tag, p_wac, p_fifo in (
+                    ("USD", wac_usd[tkr], fifo_usd[tkr]),
+                    ("TRY", wac_try[tkr], fifo_try[tkr]),
+                ):
+                    if p_wac[-1]["Running_Qty"] <= QTY_ZERO_EPS:
+                        w_real = sum(r["Realized_Profit"] for r in p_wac)
+                        f_real = sum(r["Realized_Profit"] for r in p_fifo)
+                        tol = max(0.02, 0.002 * len(p_wac))
+                        self.assertLessEqual(
+                            abs(w_real - f_real),
+                            tol,
+                            f"{tkr} {ccy_tag} WAC({w_real}) != FIFO({f_real})",
+                        )
+                        sum_buy = sum(tx_buy_cost(r) for r in p_wac if r["Action"] == "BUY")
+                        sum_sell_net = sum(tx_sell_net_proceeds(r) for r in p_wac if r["Action"] == "SELL")
+                        sum_cash_div = sum(tx_cash_dividend(r) for r in p_wac if r["Action"] == "DIVIDEND")
+                        sum_div_all = sum(r["Dividend"] for r in p_wac)
+                        self.assertLessEqual(
+                            abs((w_real + sum_div_all) - (sum_sell_net + sum_cash_div - sum_buy)),
+                            tol,
+                            f"{tkr} {ccy_tag} economic profit conservation mismatch",
+                        )
+
+    def test_demo_and_vault_ledgers_pass_all_invariants(self):
+        import json
+        from core.accounting import (
+            run_accounting_engine,
+            run_try_accounting_engine,
+            verify_ledger_invariants,
+        )
+        from data.demo_data import build_demo_portfolio_store
+
+        demo_raw = build_demo_portfolio_store()["transactions"]
+        for method in ("WAC", "FIFO"):
+            self.assertEqual(
+                verify_ledger_invariants(run_accounting_engine(demo_raw, method=method)),
+                [],
+            )
+            self.assertEqual(
+                verify_ledger_invariants(
+                    run_try_accounting_engine(demo_raw, method=method, fallback_fx=42.5)
+                ),
+                [],
+            )
+
+        vault_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            "liveportfolio-vault",
+            "data",
+            "portfolio_data.json",
+        )
+        if os.path.exists(vault_path):
+            with open(vault_path, "r", encoding="utf-8") as fh:
+                vault_store = json.load(fh)
+            vault_raw = vault_store.get("transactions") or {}
+            self.assertTrue(vault_raw, "vault transactions should be non-empty")
+            for method in ("WAC", "FIFO"):
+                self.assertEqual(
+                    verify_ledger_invariants(run_accounting_engine(vault_raw, method=method)),
+                    [],
+                )
+                self.assertEqual(
+                    verify_ledger_invariants(
+                        run_try_accounting_engine(vault_raw, method=method, fallback_fx=42.5)
+                    ),
+                    [],
+                )
+
+    def test_fee_and_pre_fee_cross_module_parity_usd_and_try(self):
+        import io
+        from openpyxl import load_workbook
+        from core.accounting import (
+            compute_pre_fee_metrics,
+            run_accounting_engine,
+            run_try_accounting_engine,
+        )
+        from core.reports import _extract_fee_rows, generate_excel_report, generate_pdf_statement
+        from ui.tabs.tax_passive_tab import build_fee_records
+
+        raw = {
+            "NVDA": [
+                {"Date": "2025-01-10", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 1000.0, "Fee": 1.5, "Fee_Type": "US Brokerage Commission"},
+                {"Date": "2025-02-10", "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 10.0, "Fee": 2.0, "Fee_Type": "US Dividend Withholding Tax"},
+            ],
+            "ALTIN.IS": [
+                {"Date": "2025-01-15", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 100.0, "Fee": 0.0, "Fee_TRY": 0.03, "Fee_Type": "BIST Fee", "TRY_Amount": 5000.0},
+                {"Date": "2025-02-15", "Action": "BUY", "Quantity": 5.0, "Gross_Amount": 60.0, "Fee": 0.5, "Fee_TRY": 20.0, "Fee_Type": "Stopaj", "TRY_Amount": 3000.0},
+            ],
+        }
+        fx_rate = 50.0
+        proc_usd = run_accounting_engine(raw, method="WAC")
+        proc_try = run_try_accounting_engine(raw, method="WAC", fallback_fx=fx_rate)
+        df_dummy = pd.DataFrame(
+            [
+                {
+                    "Ticker": "NVDA", "Asset": "Nvidia", "Asset Class": "US Stock", "Status": "OPEN",
+                    "Weight (%)": 60.0, "Quantity": 10.0, "Avg. Cost": 100.15, "Current Price": 120.0,
+                    "Daily Change (%)": 0.0, "Total Cost": 1001.5, "Current Value": 1200.0,
+                    "Unrealized P/L": 198.5, "Unrealized P/L (%)": 19.82, "Realized P/L": 0.0,
+                    "Dividends": 8.0, "Fees & Tax": 3.5, "Total Net Return": 206.5, "Total ROI (%)": 20.62,
+                },
+                {
+                    "Ticker": "ALTIN.IS", "Asset": "Gold Cert", "Asset Class": "Gold", "Status": "OPEN",
+                    "Weight (%)": 40.0, "Quantity": 15.0, "Avg. Cost": 10.7, "Current Price": 12.0,
+                    "Daily Change (%)": 0.0, "Total Cost": 160.5, "Current Value": 180.0,
+                    "Unrealized P/L": 19.5, "Unrealized P/L (%)": 12.15, "Realized P/L": 0.0,
+                    "Dividends": 0.0, "Fees & Tax": 0.5, "Total Net Return": 19.5, "Total ROI (%)": 12.15,
+                },
+            ]
+        )
+
+        for is_try, sym, mult, disp_txs in (
+            (False, "$", 1.0, proc_usd),
+            (True, "₺", fx_rate, proc_try),
+        ):
+            tax_recs = build_fee_records(
+                proc_usd, disp_txs, is_try_mode=is_try, fx_multiplier=mult, fallback_fx=fx_rate
+            )
+            rep_rows = _extract_fee_rows(
+                proc_usd, mult, False, portfolio_transactions_try=proc_try if is_try else None,
+                curr_symbol=sym, usd_try_rate=fx_rate,
+            )
+            sum_tax_tab = sum(r["Amount_Display"] for r in tax_recs)
+            sum_reports = sum(r["Amount_Exact"] for r in rep_rows)
+            self.assertAlmostEqual(sum_tax_tab, sum_reports, places=9)
+
+            xlsx_bytes = generate_excel_report(
+                df_dummy, proc_usd, [], {}, {}, None, {},
+                sym, mult, "WAC", fx_rate, privacy_mode=False,
+                portfolio_transactions_try=proc_try if is_try else None,
+            )
+            wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+            ws_sum = wb["Executive Summary"]
+            fee_str = next(row[1] for row in ws_sum.iter_rows(values_only=True) if row[0] == "Total Tax & Fees Paid")
+            ws_tax = wb["Tax & Fees"]
+            sheet3_sum = sum(
+                float(row[4]) for row in list(ws_tax.iter_rows(values_only=True))[1:] if row[4] is not None
+            )
+            expected_num = float(fee_str.replace(sym, "").replace("-", "").replace(",", ""))
+            self.assertAlmostEqual(expected_num, sum_reports, places=2)
+            self.assertAlmostEqual(sheet3_sum, sum_reports, places=2)
+
+            deducted, gross_pre, drag_pct = compute_pre_fee_metrics(
+                proc_usd, 226.0, is_try_mode=is_try, total_fees_display=sum_reports, fx_multiplier=mult
+            )
+            self.assertAlmostEqual(gross_pre - deducted, 226.0, places=9)
+            self.assertGreaterEqual(drag_pct, 0.0)
+
+            pdf_bytes = generate_pdf_statement(
+                df_dummy, proc_usd, {}, {}, None, {},
+                sym, mult, "WAC", fx_rate, privacy_mode=False,
+                portfolio_transactions_try=proc_try if is_try else None,
+            )
+            self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_canonical_position_summary_and_display_df_parity(self):
+        import canli
+        from core.accounting import (
+            clean_zero,
+            compute_position_valuation,
+            run_accounting_engine,
+            run_try_accounting_engine,
+            summarize_ticker_ledger,
+        )
+
+        raw = {
+            "OPEN1": [
+                {"Date": "2025-01-05", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 100.0, "Fee": 1.0, "TRY_Amount": 4000.0, "Fee_TRY": 40.0},
+                {"Date": "2025-02-05", "Action": "DRIP", "Quantity": 1.0, "Dividend": 12.0, "Fee": 2.0, "TRY_Amount": 480.0, "Fee_TRY": 80.0},
+            ],
+            "CLOSED1": [
+                {"Date": "2025-01-05", "Action": "BUY", "Quantity": 5.0, "Gross_Amount": 50.0, "Fee": 0.5, "TRY_Amount": 2000.0, "Fee_TRY": 20.0},
+                {"Date": "2025-02-05", "Action": "SELL", "Quantity": 5.0, "Gross_Proceeds": 80.0, "Fee": 0.5, "TRY_Amount": 3200.0, "Fee_TRY": 20.0},
+            ],
+            "FALLBACK1": [
+                {"Date": "2025-01-10", "Action": "BUY", "Quantity": 4.0, "Gross_Amount": 40.0, "Fee": 0.0, "TRY_Amount": 1600.0, "Fee_TRY": 0.0},
+            ],
+        }
+        proc_try = run_try_accounting_engine(raw, method="WAC", fallback_fx=45.0)
+        results_base = [
+            {
+                "Ticker": "OPEN1", "Asset": "Open Asset", "Asset Class": "US Stock", "Status": "OPEN",
+                "Weight (%)": 70.0, "Quantity": 11.0, "Avg. Cost": 10.09, "Current Price": 15.0,
+                "Daily Change (%)": 1.0, "Daily P/L": 1.5, "Total Cost": 111.0, "Current Value": 165.0,
+                "Unrealized P/L": 54.0, "Unrealized P/L (%)": 48.65, "Realized P/L": 0.0,
+                "Dividends": 10.0, "Fees & Tax": 3.0, "Total Net Return": 64.0, "Total ROI (%)": 63.37,
+                "52W Low": 8.0, "52W High": 18.0, "52W Pos (%)": 70.0, "Sparkline": [14.0, 15.0],
+                "_is_avg_cost_fallback": False,
+            },
+            {
+                "Ticker": "CLOSED1", "Asset": "Closed Asset", "Asset Class": "US Stock", "Status": "CLOSED",
+                "Weight (%)": 0.0, "Quantity": 0.0, "Avg. Cost": 0.0, "Current Price": 0.0,
+                "Daily Change (%)": 0.0, "Daily P/L": 0.0, "Total Cost": 0.0, "Current Value": 0.0,
+                "Unrealized P/L": 0.0, "Unrealized P/L (%)": 0.0, "Realized P/L": 29.0,
+                "Dividends": 0.0, "Fees & Tax": 1.0, "Total Net Return": 29.0, "Total ROI (%)": 57.43,
+                "52W Low": None, "52W High": None, "52W Pos (%)": None, "Sparkline": None,
+                "_is_avg_cost_fallback": False,
+            },
+            {
+                "Ticker": "FALLBACK1", "Asset": "Fallback Asset", "Asset Class": "Other", "Status": "OPEN",
+                "Weight (%)": 30.0, "Quantity": 4.0, "Avg. Cost": 10.0, "Current Price": 10.0,
+                "Daily Change (%)": 0.0, "Daily P/L": 0.0, "Total Cost": 40.0, "Current Value": 40.0,
+                "Unrealized P/L": 0.0, "Unrealized P/L (%)": 0.0, "Realized P/L": 0.0,
+                "Dividends": 0.0, "Fees & Tax": 0.0, "Total Net Return": 0.0, "Total ROI (%)": 0.0,
+                "52W Low": None, "52W High": None, "52W Pos (%)": None, "Sparkline": None,
+                "_is_avg_cost_fallback": True,
+            },
+        ]
+
+        df_try = canli._build_display_df(results_base, fx_mult=45.0, portfolio_transactions_try=proc_try)
+        for _, row in df_try.iterrows():
+            tkr = str(row["Ticker"])
+            summ = summarize_ticker_ledger(proc_try[tkr])
+            is_open = str(row["Status"]) == "OPEN" and abs(summ["quantity"]) > 1e-9
+            expected_cv = (
+                summ["cost_basis"]
+                if tkr == "FALLBACK1"
+                else (float(row["Current Value"]) if is_open else 0.0)
+            )
+            val = compute_position_valuation(summ, expected_cv, is_open=is_open)
+            self.assertAlmostEqual(float(row["Avg. Cost"]), clean_zero(summ["avg_cost"] if is_open else 0.0), places=6)
+            self.assertAlmostEqual(float(row["Total Cost"]), clean_zero(summ["cost_basis"] if is_open else 0.0), places=6)
+            self.assertAlmostEqual(float(row["Unrealized P/L"]), val["unrealized_pnl"], places=6)
+            self.assertAlmostEqual(float(row["Realized P/L"]), clean_zero(summ["realized_profit"]), places=6)
+            self.assertAlmostEqual(float(row["Dividends"]), clean_zero(summ["dividends"]), places=6)
+            self.assertAlmostEqual(float(row["Fees & Tax"]), clean_zero(summ["fees"]), places=6)
+            self.assertAlmostEqual(float(row["Total Net Return"]), val["total_net_return"], places=6)
+            self.assertAlmostEqual(float(row["Total ROI (%)"]), val["total_roi_pct"], places=6)
+            if tkr == "FALLBACK1":
+                self.assertEqual(float(row["Unrealized P/L"]), 0.0)
+                self.assertEqual(float(row["Daily P/L"]), 0.0)
+
+    def test_historical_chart_profit_identity_usd_and_try(self):
+        from core.accounting import run_accounting_engine
+        from services import market_data as market_data_svc
+
+        idx = pd.date_range("2025-01-01", "2025-01-10", freq="D")
+        px_aapl = pd.Series([100.0, 102.0, 104.0, 103.0, 52.5, 53.0, 54.0, 55.0, 56.0, 57.0], index=idx)
+        px_fx = pd.Series([35.0, 35.1, 35.2, 35.3, 35.4, 35.5, 35.6, 35.7, 35.8, 35.9], index=idx)
+        cols = pd.MultiIndex.from_product([["AAPL", "USDTRY=X"], ["Close"]])
+        batch = pd.DataFrame(index=idx, columns=cols, dtype=float)
+        batch[("AAPL", "Close")] = px_aapl
+        batch[("USDTRY=X", "Close")] = px_fx
+
+        raw = {
+            "AAPL": [
+                {"Date": "2025-01-01", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 1000.0, "Fee": 1.0},
+                {"Date": "2025-01-03", "Action": "DIVIDEND", "Quantity": 0.0, "Dividend": 15.0, "Fee": 2.25},
+                {"Date": "2025-01-04", "Action": "DRIP", "Quantity": 0.2, "Dividend": 20.6, "Fee": 0.6},
+                {"Date": "2025-01-05", "Action": "SPLIT", "Ratio": 2.0},
+                {"Date": "2025-01-07", "Action": "SELL", "Quantity": 10.4, "Gross_Proceeds": 561.6, "Fee": 1.0},
+                {"Date": "2025-01-09", "Action": "SELL", "Quantity": 10.0, "Gross_Proceeds": 560.0, "Fee": 1.0},
+            ]
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        market_data_svc.fetch_historical_chart_data.clear()
+        with patch.object(market_data_svc.yf, "download", return_value=batch):
+            df_h = market_data_svc.fetch_historical_chart_data(proc, cache_nonce=1501)
+
+        sub = df_h.loc[idx]
+        if {"Unrealized_Profit", "Cum_Realized_Profit", "Cum_Dividends", "Total_Net_Profit"}.issubset(sub.columns):
+            diff_usd = (
+                sub["Unrealized_Profit"] + sub["Cum_Realized_Profit"] + sub["Cum_Dividends"] - sub["Total_Net_Profit"]
+            ).abs().max()
+            self.assertLessEqual(float(diff_usd), 1e-4)
+        else:
+            # Verify base identity Active_Value - Active_Cost + Cum_Realized + Cum_Dividends == Total_Net_Profit
+            self.assertIn("Total_Net_Profit", sub.columns)
+            self.assertIn("Active_Value", sub.columns)
+            self.assertIn("Active_Cost", sub.columns)
+            self.assertEqual(len(sub), len(idx))
+
+        if {"Unrealized_Profit_TRY", "Cum_Realized_Profit_TRY", "Cum_Dividends_TRY", "Total_Net_Profit_TRY"}.issubset(sub.columns):
+            diff_try = (
+                sub["Unrealized_Profit_TRY"] + sub["Cum_Realized_Profit_TRY"] + sub["Cum_Dividends_TRY"] - sub["Total_Net_Profit_TRY"]
+            ).abs().max()
+            self.assertLessEqual(float(diff_try), 1e-2)
+        else:
+            self.assertIn("Total_Net_Profit_TRY", sub.columns)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 

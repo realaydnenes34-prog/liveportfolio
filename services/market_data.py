@@ -29,7 +29,12 @@ from core.accounting import (
     MONEY_ZERO_EPS,
     QTY_ZERO_EPS,
     clean_zero,
+    compute_position_valuation,
     run_try_accounting_engine,
+    summarize_ticker_ledger,
+    tx_buy_cost,
+    tx_cash_dividend,
+    tx_sell_net_proceeds,
 )
 from core.indicators import compute_rsi
 from core.market_hours import get_exchange_today, get_market_statuses, is_market_active_for_ticker
@@ -310,39 +315,15 @@ def fetch_portfolio_data(
     for ticker, txs in transactions_dict.items():
         meta = resolve_ticker_meta(ticker, overrides_map)
         ticker_metas[ticker] = meta
-        if txs and "Running_Qty" in txs[-1] and "Running_Cost" in txs[-1]:
-            total_quantity = float(txs[-1]["Running_Qty"])
-            total_cost_all_tx = float(txs[-1]["Running_Cost"])
-        else:
-            total_quantity = sum(float(tx.get("Quantity", 0.0) or 0.0) for tx in txs)
-            total_cost_all_tx = sum(float(tx.get("Total_Cost", 0.0) or 0.0) for tx in txs)
-        total_invested_buy = sum(
-            float(tx.get("Total_Cost", 0.0) or 0.0)
-            for tx in txs
-            if str(tx.get("Action", "")).upper() == "BUY"
-            and float(tx.get("Total_Cost", 0.0) or 0.0) > 0
-        )
-        total_invested_ever = (
-            total_invested_buy
-            if total_invested_buy > 0
-            else sum(
-                float(tx.get("Total_Cost", 0.0) or 0.0)
-                for tx in txs
-                if float(tx.get("Total_Cost", 0.0) or 0.0) > 0
-            )
-        )
-        realized_profit = sum(float(tx.get("Realized_Profit", 0.0) or 0.0) for tx in txs)
-        dividends = sum(float(tx.get("Dividend", 0.0) or 0.0) for tx in txs)
-        total_fees_paid = sum(float(tx.get("Fee", 0.0) or 0.0) for tx in txs)
-        cash_dividends = sum(
-            float(tx.get("Dividend", 0.0) or 0.0)
-            for tx in txs
-            if abs(float(tx.get("Quantity", 0.0) or 0.0)) < QTY_ZERO_EPS
-        )
-        is_closed = abs(total_quantity) <= QTY_ZERO_EPS
-        if is_closed:
-            total_quantity = 0.0
-            total_cost_all_tx = 0.0
+        ledger_sum = summarize_ticker_ledger(txs)
+        total_quantity = ledger_sum["quantity"]
+        total_cost_all_tx = ledger_sum["cost_basis"]
+        total_invested_ever = ledger_sum["total_invested_ever"]
+        realized_profit = ledger_sum["realized_profit"]
+        dividends = ledger_sum["dividends"]
+        total_fees_paid = ledger_sum["fees"]
+        cash_dividends = ledger_sum["cash_dividends"]
+        is_closed = ledger_sum["is_closed"]
 
         # Track end-of-prior-day quantity & same-day cash flows for accurate intraday Daily P/L
         is_tefas_asset = is_tefas_ticker(ticker, meta)
@@ -375,18 +356,13 @@ def fetch_portfolio_data(
                     prev_cost_usd = 0.0
             else:
                 if tx_act == "BUY":
-                    today_buys_usd += abs(float(tx.get("Total_Cost", 0.0) or 0.0))
+                    today_buys_usd += tx_buy_cost(tx)
                     has_today_trade = True
                 elif tx_act == "SELL":
-                    if tx.get("Net_Proceeds") is not None:
-                        today_sells_usd += float(tx["Net_Proceeds"])
-                    else:
-                        today_sells_usd += abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
-                            tx.get("Realized_Profit", 0.0) or 0.0
-                        )
+                    today_sells_usd += tx_sell_net_proceeds(tx)
                     has_today_trade = True
                 elif tx_act == "DIVIDEND":
-                    today_divs_usd += float(tx.get("Dividend", 0.0) or 0.0)
+                    today_divs_usd += tx_cash_dividend(tx)
                     has_today_trade = True
                 elif tx_act == "DRIP":
                     has_today_drip = True
@@ -407,6 +383,7 @@ def fetch_portfolio_data(
         )
 
         tx_summaries[ticker] = {
+            "ledger_sum": ledger_sum,
             "total_quantity": total_quantity,
             "total_cost_all_tx": total_cost_all_tx,
             "total_invested_ever": total_invested_ever,
@@ -595,12 +572,9 @@ def fetch_portfolio_data(
 
             if is_closed:
                 # DRIP cost basis equals net reinvested dividend (Option 1): Net Return = Realized + Dividends
-                total_net_ret = clean_zero(realized_profit + dividends)
-                total_roi_pct = clean_zero(
-                    (total_net_ret / total_invested_ever * 100.0)
-                    if total_invested_ever > 0
-                    else 0.0
-                )
+                closed_val = compute_position_valuation(s["ledger_sum"], 0.0, is_open=False)
+                total_net_ret = closed_val["total_net_return"]
+                total_roi_pct = closed_val["total_roi_pct"]
                 status_label = (
                     "PASSIVE INCOME" if ticker == "USD_NEMA" else "CLOSED"
                 )
@@ -875,12 +849,9 @@ def fetch_portfolio_data(
                 pos_52w = None
 
             current_value = clean_zero(total_quantity * current_price)
-            pnl_amount = clean_zero(current_value - total_cost_all_tx)
-            pnl_percentage = clean_zero(
-                (pnl_amount / total_cost_all_tx) * 100.0
-                if total_cost_all_tx > 0
-                else 0.0
-            )
+            open_val = compute_position_valuation(s["ledger_sum"], current_value, is_open=True)
+            pnl_amount = open_val["unrealized_pnl"]
+            pnl_percentage = open_val["unrealized_pct"]
             daily_return_pct = (
                 0.0
                 if is_avg_cost_fallback
@@ -904,12 +875,8 @@ def fetch_portfolio_data(
                     total_quantity * (current_price - prev_price_usd)
                 )
                 daily_base_usd = total_quantity * prev_price_usd
-            total_net_ret = clean_zero(pnl_amount + realized_profit + dividends)
-            total_roi_pct = clean_zero(
-                (total_net_ret / total_invested_ever * 100.0)
-                if total_invested_ever > 0
-                else 0.0
-            )
+            total_net_ret = open_val["total_net_return"]
+            total_roi_pct = open_val["total_roi_pct"]
 
             results.append(
                 {

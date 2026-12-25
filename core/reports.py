@@ -8,7 +8,12 @@ from openpyxl.utils import get_column_letter
 import pandas as pd
 
 from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
-from core.accounting import QTY_ZERO_EPS, clean_zero
+from core.accounting import (
+    QTY_ZERO_EPS,
+    clean_zero,
+    compute_pre_fee_metrics,
+    resolve_tx_display_fee,
+)
 from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money, fmt_qty
 
 
@@ -81,37 +86,24 @@ def _extract_fee_rows(
         )
         for idx_tx, tx in enumerate(txs):
             src_tx = try_list[idx_tx] if idx_tx < len(try_list) else None
-            f_usd = _safe_num(tx.get("Fee"), 0.0)
-            f_try_val = _safe_num(tx.get("Fee_TRY"), 0.0)
-            if curr_symbol == "₺":
-                if src_tx is not None:
-                    f_disp = _safe_num(src_tx.get("Fee"), 0.0)
-                elif f_try_val > 0:
-                    f_disp = f_try_val
-                else:
-                    f_disp = f_usd * eff_mult
-            else:
-                if f_usd > 0:
-                    f_disp = f_usd
-                elif f_try_val > 0:
-                    f_disp = f_try_val / eff_fx
-                else:
-                    f_disp = 0.0
-
-            if f_usd > 0 or f_try_val > 0 or f_disp > 0:
-                cat = (
-                    tx.get("Fee_Type")
-                    or (src_tx.get("Fee_Type") if src_tx is not None else None)
-                    or "Commission / Tax"
-                )
-                amt_rounded = round(f_disp, 4) if 0 < f_disp < 0.01 else round(f_disp, 2)
+            is_try = curr_symbol == "₺"
+            fee_info = resolve_tx_display_fee(
+                tx,
+                src_tx,
+                is_try_mode=is_try,
+                fx_multiplier=(eff_mult if is_try else 1.0),
+                usd_try_rate=eff_fx,
+            )
+            if fee_info["has_fee"]:
+                f_disp = fee_info["fee_display"]
+                f_try_val = fee_info["fee_try_original"]
                 rows.append(
                     {
                         "Date": str(tx.get("Date", "")),
                         "Ticker": ticker,
                         "Asset": asset,
-                        "Category": cat,
-                        "Amount": PRIVACY_MASK if privacy_mode else amt_rounded,
+                        "Category": fee_info["fee_type"],
+                        "Amount": PRIVACY_MASK if privacy_mode else fee_info["fee_display_rounded"],
                         "Amount_Exact": 0.0 if privacy_mode else f_disp,
                         "Original_TRY": PRIVACY_MASK
                         if privacy_mode
@@ -371,26 +363,15 @@ def generate_excel_report(
             if raw_act == "SPLIT"
             else tx.get("Action", "")
         )
-        f_usd = _safe_num(tx.get("Fee"), 0.0)
-        f_try_val = _safe_num(tx.get("Fee_TRY"), 0.0)
-        eff_fx_row = _safe_num(usd_try_rate, DEFAULT_USD_TRY_FALLBACK)
-        if eff_fx_row <= 0:
-            eff_fx_row = DEFAULT_USD_TRY_FALLBACK
-        if curr_symbol == "₺":
-            if src_tx is not None:
-                fee_disp = _safe_num(src_tx.get("Fee"), 0.0)
-            elif f_try_val > 0:
-                fee_disp = f_try_val
-            else:
-                fee_disp = f_usd * disp_mult
-        else:
-            if f_usd > 0:
-                fee_disp = f_usd
-            elif f_try_val > 0:
-                fee_disp = f_try_val / eff_fx_row
-            else:
-                fee_disp = 0.0
-        fee_out = round(fee_disp, 4) if 0 < fee_disp < 0.01 else clean_zero(fee_disp)
+        is_try_row = curr_symbol == "₺"
+        fee_info_row = resolve_tx_display_fee(
+            tx,
+            src_tx,
+            is_try_mode=is_try_row,
+            fx_multiplier=(disp_mult if is_try_row else 1.0),
+            usd_try_rate=usd_try_rate,
+        )
+        fee_out = fee_info_row["fee_display_ledger"]
         ws_tx.append(
             [
                 str(tx.get("Date", "")),
@@ -604,22 +585,12 @@ def generate_pdf_statement(
             by_cat[cat] = by_cat.get(cat, 0.0) + f_disp
 
     total_fees_disp = sum(by_cat.values())
-    if curr_symbol == "₺":
-        deducted_fees_disp = total_fees_disp
-    else:
-        deducted_fees_disp = (
-            sum(
-                _safe_num(tx.get("Fee"), 0.0)
-                for txs in portfolio_transactions.values()
-                for tx in txs
-            )
-            * _safe_num(fx_multiplier, 1.0)
-        )
-    gross_before_fees = total_net + deducted_fees_disp
-    fee_drag = (
-        (deducted_fees_disp / gross_before_fees * 100.0)
-        if gross_before_fees > 0
-        else 0.0
+    deducted_fees_disp, gross_before_fees, fee_drag = compute_pre_fee_metrics(
+        portfolio_transactions,
+        total_net,
+        is_try_mode=(curr_symbol == "₺"),
+        total_fees_display=total_fees_disp,
+        fx_multiplier=fx_multiplier,
     )
 
     pdf.set_font("Helvetica", "", 8.5)

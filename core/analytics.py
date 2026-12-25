@@ -5,7 +5,13 @@ import numpy as np
 import pandas as pd
 
 from config.settings import RISK_FREE_RATE, RISK_FREE_RATE_TRY
-from core.accounting import QTY_ZERO_EPS
+from core.accounting import (
+    QTY_ZERO_EPS,
+    tx_buy_cost,
+    tx_cash_dividend,
+    tx_external_cash_flow,
+    tx_sell_net_proceeds,
+)
 
 
 def compute_xirr(
@@ -46,22 +52,7 @@ def compute_xirr(
             dt = datetime.strptime(str(tx["Date"]).strip(), "%Y-%m-%d").date()
             if max_tx_dt is None or dt > max_tx_dt:
                 max_tx_dt = dt
-            action = str(tx.get("Action", "BUY")).strip().upper()
-
-            if action == "BUY":
-                cf = -float(tx.get("Total_Cost", 0.0) or 0.0)
-            elif action == "SELL":
-                if "Net_Proceeds" in tx and tx["Net_Proceeds"] is not None:
-                    cf = float(tx["Net_Proceeds"])
-                else:
-                    cf = abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
-                        tx.get("Realized_Profit", 0.0) or 0.0
-                    )
-            elif action == "DIVIDEND" and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9:
-                cf = float(tx.get("Dividend", 0.0) or 0.0)
-            else:
-                # DRIP and SPLIT stay internal and are reflected in terminal value
-                cf = 0.0
+            cf = tx_external_cash_flow(tx)
 
             if math.isfinite(cf) and abs(cf) > 1e-9:
                 by_day[dt] = by_day.get(dt, 0.0) + (cf * _fx_at(dt))
@@ -270,31 +261,13 @@ def compute_twr_and_risk(
                     continue
 
                 if action == "BUY":
-                    if "Total_Cost" in tx and tx.get("Total_Cost") is not None:
-                        buy_amt = abs(float(tx.get("Total_Cost", 0.0) or 0.0))
-                    else:
-                        buy_amt = float(tx.get("Gross_Amount", 0.0) or 0.0) + float(
-                            tx.get("Fee", 0.0) or 0.0
-                        )
+                    buy_amt = tx_buy_cost(tx)
                     d_buys.iloc[pos] += buy_amt
                     d_net_cf.iloc[pos] += buy_amt
                 elif action == "SELL":
-                    if "Net_Proceeds" in tx and tx.get("Net_Proceeds") is not None:
-                        sell_proc = float(tx["Net_Proceeds"])
-                    elif "Gross_Proceeds" in tx and tx.get("Gross_Proceeds") is not None:
-                        sell_proc = float(tx["Gross_Proceeds"]) - float(
-                            tx.get("Fee", 0.0) or 0.0
-                        )
-                    else:
-                        sell_proc = abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
-                            tx.get("Realized_Profit", 0.0) or 0.0
-                        )
-                    d_net_cf.iloc[pos] -= sell_proc
-                elif (
-                    action == "DIVIDEND"
-                    and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
-                ):
-                    d_net_cf.iloc[pos] -= float(tx.get("Dividend", 0.0) or 0.0)
+                    d_net_cf.iloc[pos] -= tx_sell_net_proceeds(tx)
+                elif action == "DIVIDEND":
+                    d_net_cf.iloc[pos] -= tx_cash_dividend(tx)
                 # DRIP and SPLIT remain internal portfolio movements (not external cash flows)
         return d_buys, d_net_cf, d_nema
 

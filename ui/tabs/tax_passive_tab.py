@@ -8,7 +8,12 @@ from config.settings import (
     PLOTLY_CONFIG,
     TAX_COLORS,
 )
-from core.accounting import run_accounting_engine, run_try_accounting_engine
+from core.accounting import (
+    compute_pre_fee_metrics,
+    resolve_tx_display_fee,
+    run_accounting_engine,
+    run_try_accounting_engine,
+)
 from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money
 from ui.charts import (
     apply_dark_plotly_theme,
@@ -39,45 +44,23 @@ def build_fee_records(
         asset_label = names_map.get(ticker, ticker)
         disp_list = disp_map.get(ticker, [])
         for idx_tx, tx in enumerate(txs):
-            f_usd = float(tx.get("Fee", 0.0) or 0.0)
-            f_try = tx.get("Fee_TRY", None)
-            f_try_val = float(f_try) if f_try is not None else 0.0
             d_tx = disp_list[idx_tx] if idx_tx < len(disp_list) else None
-            f_type = (
-                tx.get("Fee_Type")
-                or (d_tx.get("Fee_Type") if d_tx is not None else None)
-                or "Commission / Tax"
+            fee_info = resolve_tx_display_fee(
+                tx,
+                d_tx,
+                is_try_mode=is_try_mode,
+                fx_multiplier=fx_multiplier,
+                usd_try_rate=eff_fx,
             )
-
-            if is_try_mode:
-                if d_tx is not None:
-                    f_disp = float(d_tx.get("Fee", 0.0) or 0.0)
-                elif f_try_val > 0:
-                    f_disp = f_try_val
-                else:
-                    f_disp = f_usd * fx_multiplier
-            else:
-                f_usd_eff = (
-                    f_usd
-                    if f_usd > 0
-                    else (f_try_val / eff_fx if f_try_val > 0 else 0.0)
-                )
-                f_disp = f_usd_eff * fx_multiplier
-
-            if f_usd > 0 or f_try_val > 0 or f_disp > 0:
-                amt_usd_eff = (
-                    f_usd
-                    if f_usd > 0
-                    else (f_try_val / eff_fx if f_try_val > 0 else 0.0)
-                )
+            if fee_info["has_fee"]:
                 records.append(
                     {
                         "Date": tx["Date"],
                         "Asset": asset_label,
-                        "Category": f_type,
-                        "Amount_USD": amt_usd_eff,
-                        "Amount_Display": f_disp,
-                        "Original_TRY": f_try_val,
+                        "Category": fee_info["fee_type"],
+                        "Amount_USD": fee_info["fee_usd_effective"],
+                        "Amount_Display": fee_info["fee_display"],
+                        "Original_TRY": fee_info["fee_try_original"],
                         "Details": tx.get("Note", ""),
                     }
                 )
@@ -182,28 +165,23 @@ def render_tax_passive_tab(
     else:
         wh_try, wh_usd_only, other_try, other_usd_only = 0.0, 0.0, 0.0, 0.0
 
-    if is_try_mode:
-        deducted_fees_val = total_fees_val
-    else:
-        deducted_fees_val = (
-            sum(
-                float(tx.get("Fee", 0.0) or 0.0)
-                for txs in portfolio_transactions.values()
-                for tx in txs
-            )
-            * fx_multiplier
-        )
-
-    gross_profit_before_fees = all_time_net_profit + deducted_fees_val
-    fee_drag_pct = (
-        (deducted_fees_val / gross_profit_before_fees * 100.0)
-        if gross_profit_before_fees > 0
-        else 0.0
+    deducted_fees_val, gross_profit_before_fees, fee_drag_pct = compute_pre_fee_metrics(
+        portfolio_transactions,
+        all_time_net_profit,
+        is_try_mode=is_try_mode,
+        total_fees_display=total_fees_val,
+        fx_multiplier=fx_multiplier,
     )
 
     gross_str = fmt_money(gross_profit_before_fees, curr_symbol, privacy_mode)
     fees_str = (
-        PRIVACY_MASK if privacy_mode else f"-{curr_symbol}{total_fees_val:,.2f}"
+        PRIVACY_MASK
+        if privacy_mode
+        else (
+            f"-{curr_symbol}{total_fees_val:,.4f}"
+            if 0 < total_fees_val < 0.01
+            else f"-{curr_symbol}{total_fees_val:,.2f}"
+        )
     )
 
     if privacy_mode:
