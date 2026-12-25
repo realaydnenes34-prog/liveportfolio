@@ -1,3 +1,4 @@
+from collections import deque
 from datetime import date, datetime
 import math
 import numpy as np
@@ -206,6 +207,7 @@ def compute_twr_and_risk(
     portfolio_transactions: dict,
     risk_free_rate: float | None = None,
     currency_mode: str = "USD",
+    portfolio_transactions_try: dict | None = None,
 ) -> dict:
     """Compute cash-flow-adjusted daily TWR series, drawdown, Sharpe, Sortino, and Benchmark Alpha/Beta."""
     c_mode = str(currency_mode or "USD").strip().upper()
@@ -247,82 +249,56 @@ def compute_twr_and_risk(
     idx = idx.normalize()
     df_hist = df_history.copy()
     df_hist.index = idx
-    daily_buys = pd.Series(0.0, index=idx)
-    daily_net_cf = pd.Series(0.0, index=idx)
-    nema_daily_div = pd.Series(0.0, index=idx)
-    for ticker, txs in portfolio_transactions.items():
-        if str(ticker).strip().upper() == "USD_NEMA":
+
+    def _build_daily_flows(tx_map: dict) -> tuple[pd.Series, pd.Series, pd.Series]:
+        d_buys = pd.Series(0.0, index=idx)
+        d_net_cf = pd.Series(0.0, index=idx)
+        d_nema = pd.Series(0.0, index=idx)
+        for ticker, txs in (tx_map or {}).items():
+            if str(ticker).strip().upper() == "USD_NEMA":
+                for tx in txs:
+                    tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
+                    pos = int(idx.searchsorted(tx_dt))
+                    if pos < len(idx) and str(tx.get("Action", "")).strip().upper() == "DIVIDEND":
+                        d_nema.iloc[pos] += float(tx.get("Dividend", 0.0) or 0.0)
+                continue
             for tx in txs:
+                action = str(tx.get("Action", "")).upper()
                 tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
                 pos = int(idx.searchsorted(tx_dt))
-                if pos < len(idx) and str(tx.get("Action", "")).strip().upper() == "DIVIDEND":
-                    nema_daily_div.iloc[pos] += float(tx.get("Dividend", 0.0) or 0.0)
-            continue
-        for tx in txs:
-            action = str(tx.get("Action", "")).upper()
-            tx_dt = pd.to_datetime(tx["Date"]).tz_localize(None).normalize()
-            pos = int(idx.searchsorted(tx_dt))
-            if pos >= len(idx):
-                continue
+                if pos >= len(idx):
+                    continue
 
-            if action == "BUY":
-                if "Total_Cost" in tx and tx.get("Total_Cost") is not None:
-                    buy_amt = abs(float(tx.get("Total_Cost", 0.0) or 0.0))
-                else:
-                    buy_amt = float(tx.get("Gross_Amount", 0.0) or 0.0) + float(
-                        tx.get("Fee", 0.0) or 0.0
-                    )
-                daily_buys.iloc[pos] += buy_amt
-                daily_net_cf.iloc[pos] += buy_amt
-            elif action == "SELL":
-                if "Net_Proceeds" in tx and tx.get("Net_Proceeds") is not None:
-                    sell_proc = float(tx["Net_Proceeds"])
-                elif "Gross_Proceeds" in tx and tx.get("Gross_Proceeds") is not None:
-                    sell_proc = float(tx["Gross_Proceeds"]) - float(
-                        tx.get("Fee", 0.0) or 0.0
-                    )
-                else:
-                    sell_proc = abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
-                        tx.get("Realized_Profit", 0.0) or 0.0
-                    )
-                daily_net_cf.iloc[pos] -= sell_proc
-            elif (
-                action == "DIVIDEND"
-                and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
-            ):
-                daily_net_cf.iloc[pos] -= float(tx.get("Dividend", 0.0) or 0.0)
-            # DRIP and SPLIT remain internal portfolio movements (not external cash flows)
-
-    total_net = df_hist["Total_Net_Profit"].astype(float)
-    delta_pnl = total_net.diff()
-    delta_pnl.iloc[0] = total_net.iloc[0]
-    delta_pnl = delta_pnl.fillna(0.0) - nema_daily_div
+                if action == "BUY":
+                    if "Total_Cost" in tx and tx.get("Total_Cost") is not None:
+                        buy_amt = abs(float(tx.get("Total_Cost", 0.0) or 0.0))
+                    else:
+                        buy_amt = float(tx.get("Gross_Amount", 0.0) or 0.0) + float(
+                            tx.get("Fee", 0.0) or 0.0
+                        )
+                    d_buys.iloc[pos] += buy_amt
+                    d_net_cf.iloc[pos] += buy_amt
+                elif action == "SELL":
+                    if "Net_Proceeds" in tx and tx.get("Net_Proceeds") is not None:
+                        sell_proc = float(tx["Net_Proceeds"])
+                    elif "Gross_Proceeds" in tx and tx.get("Gross_Proceeds") is not None:
+                        sell_proc = float(tx["Gross_Proceeds"]) - float(
+                            tx.get("Fee", 0.0) or 0.0
+                        )
+                    else:
+                        sell_proc = abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
+                            tx.get("Realized_Profit", 0.0) or 0.0
+                        )
+                    d_net_cf.iloc[pos] -= sell_proc
+                elif (
+                    action == "DIVIDEND"
+                    and abs(float(tx.get("Quantity", 0.0) or 0.0)) < 1e-9
+                ):
+                    d_net_cf.iloc[pos] -= float(tx.get("Dividend", 0.0) or 0.0)
+                # DRIP and SPLIT remain internal portfolio movements (not external cash flows)
+        return d_buys, d_net_cf, d_nema
 
     cap_base_eps = 1e-4
-    prev_val = df_hist["Active_Value"].astype(float).shift(1).fillna(0.0)
-    active_cost = df_hist["Active_Cost"].astype(float)
-    net_inflow = np.maximum(daily_net_cf.to_numpy(), 0.0)
-    flow_base = np.maximum(prev_val.to_numpy() + net_inflow, daily_buys.to_numpy())
-    cap_base = np.where(
-        flow_base >= cap_base_eps,
-        flow_base,
-        np.where(
-            active_cost.to_numpy() >= cap_base_eps,
-            active_cost.to_numpy(),
-            daily_buys.to_numpy(),
-        ),
-    )
-
-    raw_r = np.divide(
-        delta_pnl.to_numpy(),
-        cap_base,
-        out=np.zeros(len(idx), dtype=float),
-        where=cap_base >= cap_base_eps,
-    )
-    r = np.clip(np.where(np.isfinite(raw_r), raw_r, 0.0), -0.9999, 100.0)
-
-    active_mask = cap_base >= cap_base_eps
-    has_prev_exposure = prev_val.to_numpy() >= cap_base_eps
     use_try = c_mode == "TRY" and "USDTRY" in df_hist.columns
     fx_s = None
     if use_try:
@@ -330,13 +306,105 @@ def compute_twr_and_risk(
         cand_fx = cand_fx.where(cand_fx > 0, np.nan).ffill().bfill()
         if not cand_fx.isna().any() and len(cand_fx) == len(idx):
             fx_s = cand_fx.astype(float)
-            fx_r = fx_s.pct_change().fillna(0.0).to_numpy()
-            r_try = np.where(
-                active_mask & has_prev_exposure,
-                (1.0 + r) * (1.0 + fx_r) - 1.0,
-                np.where(active_mask, r, 0.0),
+
+    use_native_try = (
+        use_try
+        and portfolio_transactions_try is not None
+        and {"Total_Net_Profit_TRY", "Active_Value_TRY", "Active_Cost_TRY"}.issubset(
+            df_hist.columns
+        )
+    )
+
+    if use_native_try:
+        daily_buys_try, daily_net_cf_try, nema_daily_div_try = _build_daily_flows(
+            portfolio_transactions_try
+        )
+        total_net_try = df_hist["Total_Net_Profit_TRY"].astype(float)
+        delta_pnl_try = total_net_try.diff()
+        delta_pnl_try.iloc[0] = total_net_try.iloc[0]
+        delta_pnl_try = delta_pnl_try.fillna(0.0) - nema_daily_div_try
+
+        prev_val = df_hist["Active_Value_TRY"].astype(float).shift(1).fillna(0.0)
+        active_cost_try = df_hist["Active_Cost_TRY"].astype(float)
+        net_inflow_try = np.maximum(daily_net_cf_try.to_numpy(), 0.0)
+        flow_base_try = np.maximum(prev_val.to_numpy() + net_inflow_try, daily_buys_try.to_numpy())
+        cap_base = np.where(
+            flow_base_try >= cap_base_eps,
+            flow_base_try,
+            np.where(
+                active_cost_try.to_numpy() >= cap_base_eps,
+                active_cost_try.to_numpy(),
+                daily_buys_try.to_numpy(),
+            ),
+        )
+        raw_r = np.divide(
+            delta_pnl_try.to_numpy(),
+            cap_base,
+            out=np.zeros(len(idx), dtype=float),
+            where=cap_base >= cap_base_eps,
+        )
+        r = np.clip(np.where(np.isfinite(raw_r), raw_r, 0.0), -0.9999, 100.0)
+        active_mask = cap_base >= cap_base_eps
+    else:
+        daily_buys, daily_net_cf, nema_daily_div = _build_daily_flows(
+            portfolio_transactions
+        )
+        total_net = df_hist["Total_Net_Profit"].astype(float)
+        delta_pnl = total_net.diff()
+        delta_pnl.iloc[0] = total_net.iloc[0]
+        delta_pnl = delta_pnl.fillna(0.0) - nema_daily_div
+
+        prev_val = df_hist["Active_Value"].astype(float).shift(1).fillna(0.0)
+        active_cost = df_hist["Active_Cost"].astype(float)
+        net_inflow = np.maximum(daily_net_cf.to_numpy(), 0.0)
+        flow_base = np.maximum(prev_val.to_numpy() + net_inflow, daily_buys.to_numpy())
+        cap_base = np.where(
+            flow_base >= cap_base_eps,
+            flow_base,
+            np.where(
+                active_cost.to_numpy() >= cap_base_eps,
+                active_cost.to_numpy(),
+                daily_buys.to_numpy(),
+            ),
+        )
+
+        raw_r = np.divide(
+            delta_pnl.to_numpy(),
+            cap_base,
+            out=np.zeros(len(idx), dtype=float),
+            where=cap_base >= cap_base_eps,
+        )
+        r = np.clip(np.where(np.isfinite(raw_r), raw_r, 0.0), -0.9999, 100.0)
+
+        active_mask = cap_base >= cap_base_eps
+        has_prev_exposure = prev_val.to_numpy() >= cap_base_eps
+        if fx_s is not None:
+            fx_cur = fx_s.to_numpy()
+            fx_prev = fx_s.shift(1).bfill().to_numpy()
+            prev_eff = np.where(has_prev_exposure, prev_val.to_numpy(), 0.0)
+            delta_pnl_try_est = delta_pnl.to_numpy() * fx_cur + prev_eff * (
+                fx_cur - fx_prev
             )
-            r = np.clip(np.where(np.isfinite(r_try), r_try, 0.0), -0.9999, 100.0)
+            flow_base_try_est = np.maximum(
+                prev_eff * fx_prev + net_inflow * fx_cur,
+                daily_buys.to_numpy() * fx_cur,
+            )
+            cap_base_try_est = np.where(
+                flow_base_try_est >= cap_base_eps,
+                flow_base_try_est,
+                np.where(
+                    active_cost.to_numpy() * fx_cur >= cap_base_eps,
+                    active_cost.to_numpy() * fx_cur,
+                    daily_buys.to_numpy() * fx_cur,
+                ),
+            )
+            raw_r_try = np.divide(
+                delta_pnl_try_est,
+                cap_base_try_est,
+                out=np.zeros(len(idx), dtype=float),
+                where=active_mask & (cap_base_try_est >= cap_base_eps),
+            )
+            r = np.clip(np.where(np.isfinite(raw_r_try), raw_r_try, 0.0), -0.9999, 100.0)
     if c_mode == "TRY" and fx_s is None and risk_free_rate is None:
         eff_rf = RISK_FREE_RATE
 
@@ -361,7 +429,7 @@ def compute_twr_and_risk(
     obs_per_year = 252.0
     if is_annualized and n_full >= 20 and years > 0:
         density = float(n_full) / years
-        obs_per_year = min(261.0, max(252.0, density))
+        obs_per_year = min(365.25, max(252.0, density))
 
     max_dd_pct = float(drawdown_pct.min())
     current_dd_pct = float(drawdown_pct.iloc[-1])
@@ -517,6 +585,7 @@ def compute_trade_scorecard(
 
     for ticker, txs in portfolio_transactions.items():
         first_buy_dt = None
+        lots: deque[dict] = deque()
         for tx in txs:
             action = str(tx.get("Action", "")).upper()
             try:
@@ -524,13 +593,70 @@ def compute_trade_scorecard(
             except ValueError:
                 dt = pd.to_datetime(tx["Date"]).date()
 
-            if action in ("BUY", "DRIP") and first_buy_dt is None:
-                first_buy_dt = dt
+            if action in ("BUY", "DRIP"):
+                if first_buy_dt is None:
+                    first_buy_dt = dt
+                lot_qty = abs(float(tx.get("Quantity") or 0.0))
+                if lot_qty > 0.0:
+                    lots.append({"qty": lot_qty, "date": dt})
+            elif action == "SPLIT":
+                try:
+                    ratio = float(tx.get("Ratio") or 1.0)
+                except (TypeError, ValueError):
+                    ratio = 1.0
+                if ratio > 0.0:
+                    for lot in lots:
+                        lot["qty"] *= ratio
             elif action == "SELL":
                 cost_removed = abs(float(tx.get("Total_Cost") or 0.0))
                 pnl_usd = float(tx.get("Realized_Profit") or 0.0)
                 roi_pct = (pnl_usd / cost_removed * 100.0) if cost_removed > 0 else 0.0
-                hold_days = (dt - first_buy_dt).days if first_buy_dt is not None else 0
+                is_fifo = str(tx.get("Cost_Method") or "").strip().upper() == "FIFO"
+                sell_qty = abs(float(tx.get("Quantity") or 0.0))
+                raw_sell_ratio_pct = tx.get("Sell_Ratio_Pct")
+                if is_fifo and lots and sell_qty > 0.0:
+                    rem = sell_qty
+                    weighted_days = 0.0
+                    consumed = 0.0
+                    while rem > 1e-12 and lots:
+                        head = lots[0]
+                        age_days = max(0, (dt - head["date"]).days)
+                        if head["qty"] <= rem + 1e-12:
+                            take = head["qty"]
+                            rem -= take
+                            lots.popleft()
+                        else:
+                            take = rem
+                            head["qty"] -= take
+                            rem = 0.0
+                        weighted_days += take * age_days
+                        consumed += take
+                    hold_days = (
+                        int(round(weighted_days / consumed))
+                        if consumed > 0.0
+                        else ((dt - first_buy_dt).days if first_buy_dt is not None else 0)
+                    )
+                elif lots:
+                    total_lot_qty = sum(lot["qty"] for lot in lots)
+                    if total_lot_qty > 0.0:
+                        weighted_days = sum(
+                            lot["qty"] * max(0, (dt - lot["date"]).days)
+                            for lot in lots
+                        )
+                        hold_days = int(round(weighted_days / total_lot_qty))
+                        if raw_sell_ratio_pct is not None:
+                            sr = max(0.0, min(1.0, float(raw_sell_ratio_pct) / 100.0))
+                        elif sell_qty > 0.0:
+                            sr = max(0.0, min(1.0, sell_qty / total_lot_qty))
+                        else:
+                            sr = 0.0
+                        keep_frac = max(0.0, 1.0 - sr)
+                        for lot in lots:
+                            lot["qty"] *= keep_frac
+                    else:
+                        hold_days = (dt - first_buy_dt).days if first_buy_dt is not None else 0
+                else:
+                    hold_days = (dt - first_buy_dt).days if first_buy_dt is not None else 0
                 trades.append(
                     {
                         "ticker": ticker,
@@ -540,11 +666,12 @@ def compute_trade_scorecard(
                         "cost_removed_usd": cost_removed,
                         "roi_pct": roi_pct,
                         "holding_days": max(0, hold_days),
-                        "sell_ratio_pct": float(tx.get("Sell_Ratio_Pct") if tx.get("Sell_Ratio_Pct") is not None else 100.0),
+                        "sell_ratio_pct": float(raw_sell_ratio_pct if raw_sell_ratio_pct is not None else 100.0),
                     }
                 )
                 if float(tx.get("Running_Qty") or 0.0) <= QTY_ZERO_EPS:
                     first_buy_dt = None
+                    lots.clear()
 
     total_sells = len(trades)
     if total_sells == 0:

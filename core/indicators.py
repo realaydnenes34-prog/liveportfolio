@@ -8,9 +8,31 @@ def compute_sma(series: pd.Series, window: int) -> pd.Series:
     return series.astype(float).rolling(window=window, min_periods=window).mean()
 
 
+def _sma_seeded_ema(values: np.ndarray, window: int) -> np.ndarray:
+    """Compute EMA seeded with the SMA of the first `window` finite observations."""
+    n = len(values)
+    out = np.full(n, np.nan, dtype=float)
+    if window <= 0 or n == 0:
+        return out
+    finite_idxs = [i for i in range(n) if np.isfinite(values[i])]
+    if len(finite_idxs) < window:
+        return out
+    seed_idxs = finite_idxs[:window]
+    seed_pos = seed_idxs[-1]
+    prev = float(np.mean(values[seed_idxs]))
+    out[seed_pos] = prev
+    alpha = 2.0 / (window + 1.0)
+    for i in finite_idxs[window:]:
+        prev = alpha * float(values[i]) + (1.0 - alpha) * prev
+        out[i] = prev
+    return out
+
+
 def compute_ema(series: pd.Series, window: int) -> pd.Series:
-    """Exponential Moving Average."""
-    return series.astype(float).ewm(span=window, min_periods=window, adjust=False).mean()
+    """Exponential Moving Average seeded with initial window SMA."""
+    s = series.astype(float)
+    out = _sma_seeded_ema(s.to_numpy(dtype=float), window)
+    return pd.Series(out, index=s.index, dtype=float)
 
 
 def compute_bollinger_bands(
@@ -76,14 +98,12 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
 def compute_macd(
     series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """Return (macd_line, signal_line, histogram)."""
+    """Return (macd_line, signal_line, histogram) using SMA-seeded EMAs."""
     s = series.astype(float)
-    ema_fast = s.ewm(span=fast, min_periods=fast, adjust=False).mean()
-    ema_slow = s.ewm(span=slow, min_periods=slow, adjust=False).mean()
+    ema_fast = compute_ema(s, fast)
+    ema_slow = compute_ema(s, slow)
     macd_line = ema_fast - ema_slow
-    signal_line = macd_line.ewm(
-        span=signal, min_periods=signal, adjust=False
-    ).mean()
+    signal_line = compute_ema(macd_line, signal)
     histogram = macd_line - signal_line
     return macd_line, signal_line, histogram
 

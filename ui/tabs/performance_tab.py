@@ -75,37 +75,41 @@ def render_performance_tab(
         st.info("No historical performance data available.")
         return
 
+    try_txs_fb = None
+    if c_mode == "TRY" and (twr_res is None or analytics_bundle is None):
+        fx_map = (
+            {
+                dt.strftime("%Y-%m-%d"): float(v)
+                for dt, v in df_history["USDTRY"].items()
+                if pd.notna(v) and float(v) > 0
+            }
+            if "USDTRY" in df_history.columns
+            else {}
+        )
+        hist_method = "WAC"
+        for _tx_lst in portfolio_transactions.values():
+            if _tx_lst and _tx_lst[0].get("Cost_Method"):
+                hist_method = str(_tx_lst[0]["Cost_Method"])
+                break
+        try_txs_fb = run_try_accounting_engine(
+            portfolio_transactions,
+            method=hist_method,
+            fx_rates=fx_map,
+            fallback_fx=fx_multiplier,
+        )
+
     if twr_res is None:
         twr_res = compute_twr_and_risk(
             df_history,
             portfolio_transactions,
             risk_free_rate=eff_rf,
             currency_mode=c_mode,
+            portfolio_transactions_try=try_txs_fb if c_mode == "TRY" else None,
         )
     series_df = twr_res["series"]
     m = twr_res["metrics"]
     if analytics_bundle is None:
         if c_mode == "TRY":
-            fx_map = (
-                {
-                    dt.strftime("%Y-%m-%d"): float(v)
-                    for dt, v in df_history["USDTRY"].items()
-                    if pd.notna(v) and float(v) > 0
-                }
-                if "USDTRY" in df_history.columns
-                else {}
-            )
-            hist_method = "WAC"
-            for _tx_lst in portfolio_transactions.values():
-                if _tx_lst and _tx_lst[0].get("Cost_Method"):
-                    hist_method = str(_tx_lst[0]["Cost_Method"])
-                    break
-            try_txs_fb = run_try_accounting_engine(
-                portfolio_transactions,
-                method=hist_method,
-                fx_rates=fx_map,
-                fallback_fx=fx_multiplier,
-            )
             active_value_try = (
                 float(df["Current Value"].sum()) if (df is not None and not df.empty) else 0.0
             )
@@ -129,7 +133,9 @@ def render_performance_tab(
                 )
     if scorecard is None:
         scorecard = compute_trade_scorecard(
-            portfolio_transactions, names_map, currency="USD"
+            try_txs_fb if (c_mode == "TRY" and try_txs_fb is not None) else portfolio_transactions,
+            names_map,
+            currency=c_mode,
         )
 
     # 1. Institutional Performance & Risk KPI Strip

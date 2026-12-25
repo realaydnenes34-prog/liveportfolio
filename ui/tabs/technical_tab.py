@@ -345,10 +345,26 @@ def render_technical_tab(
                         or 0.0
                     )
                 elif tkr_txs:
+                    from services.market_data import fetch_usdtry_history_map
+
                     ta_method = str(tkr_txs[0].get("Cost_Method", "WAC"))
+                    earliest_dt = min(
+                        (
+                            str(tx.get("Date", "")).strip()
+                            for tx in tkr_txs
+                            if tx.get("Date")
+                        ),
+                        default="",
+                    )
+                    fx_hist_ta = (
+                        fetch_usdtry_history_map(earliest_dt, cache_nonce=cache_nonce)
+                        if earliest_dt
+                        else {}
+                    )
                     ta_try_fb = run_try_accounting_engine(
                         {selected_ta_ticker: tkr_txs},
                         method=ta_method,
+                        fx_rates=fx_hist_ta,
                         fallback_fx=safe_usd_try,
                     ).get(selected_ta_ticker, [])
                     ta_avg_cost = (
@@ -364,7 +380,15 @@ def render_technical_tab(
                     ta_avg_cost = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
                 else:
                     ta_avg_cost = float(pos_row["Avg. Cost"]) / safe_fx_mult
-            unreal_pct = float(pos_row["Unrealized P/L (%)"])
+            if (
+                ta_avg_cost_line_compatible
+                and ta_avg_cost is not None
+                and ta_avg_cost > 0
+                and last_close > 0
+            ):
+                unreal_pct = ((last_close - ta_avg_cost) / ta_avg_cost) * 100.0
+            else:
+                unreal_pct = float(pos_row["Unrealized P/L (%)"])
             pos_cls = "pos" if unreal_pct > 1e-4 else ("neg" if unreal_pct < -1e-4 else "")
             if privacy_mode:
                 pos_val_str = f"OPEN • {unreal_pct:+.2f}%"

@@ -182,9 +182,21 @@ def render_tax_passive_tab(
     else:
         wh_try, wh_usd_only, other_try, other_usd_only = 0.0, 0.0, 0.0, 0.0
 
-    gross_profit_before_fees = all_time_net_profit + total_fees_val
+    if is_try_mode:
+        deducted_fees_val = total_fees_val
+    else:
+        deducted_fees_val = (
+            sum(
+                float(tx.get("Fee", 0.0) or 0.0)
+                for txs in portfolio_transactions.values()
+                for tx in txs
+            )
+            * fx_multiplier
+        )
+
+    gross_profit_before_fees = all_time_net_profit + deducted_fees_val
     fee_drag_pct = (
-        (total_fees_val / gross_profit_before_fees * 100.0)
+        (deducted_fees_val / gross_profit_before_fees * 100.0)
         if gross_profit_before_fees > 0
         else 0.0
     )

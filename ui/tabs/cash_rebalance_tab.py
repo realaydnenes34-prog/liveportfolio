@@ -113,11 +113,16 @@ def render_cash_rebalance_tab(
         else f"${cash_summary['usd_cash']:,.2f} + ₺{cash_summary['try_cash']:,.0f}"
     )
 
+    kpi_cash_sub = (
+        "Negative Cash (Margin/Unfunded)"
+        if idle_cash_disp < -1e-4
+        else f"{cash_share_pct:.1f}% Cash Weight"
+    )
     kpi_html = "".join(
         [
             '<div class="kpi-grid">',
             f'<div class="kpi-card"><div class="kpi-title">Total Account Value</div><div class="kpi-value">{tot_acct_str}</div><div class="kpi-sub pos-badge">Holdings + Idle Cash</div></div>',
-            f'<div class="kpi-card"><div class="kpi-title">Idle Cash Balance</div><div class="kpi-value">{idle_cash_str}</div><div class="kpi-sub neu-badge">{cash_share_pct:.1f}% Cash Weight</div></div>',
+            f'<div class="kpi-card"><div class="kpi-title">Idle Cash Balance</div><div class="kpi-value">{idle_cash_str}</div><div class="kpi-sub {"neg-badge" if idle_cash_disp < -1e-4 else "neu-badge"}">{kpi_cash_sub}</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">USD / TRY Cash Split</div><div class="kpi-value">{split_str}</div><div class="kpi-sub neu-badge">{len(cash_ledger)} cash ledger entries</div></div>',
             f'<div class="kpi-card"><div class="kpi-title">Currency Exposure (FX)</div><div class="kpi-value">{usd_fx_pct:.1f}% / {try_fx_pct:.1f}%</div><div class="kpi-sub neu-badge">USD vs. TRY Underlying</div></div>',
             "</div>",
@@ -145,12 +150,15 @@ def render_cash_rebalance_tab(
                     if privacy_mode
                     else f"{curr_symbol}{df_class['Value'].sum():,.2f}"
                 )
+                donut_cls_lbl = (
+                    "GROSS HOLDINGS" if idle_cash_disp < -1e-4 else "ACCOUNT"
+                )
                 render_donut_chart(
                     df_pie=df_class,
                     values_col="Value",
                     names_col="Asset Class",
                     center_value=center_cls,
-                    center_label="ACCOUNT",
+                    center_label=donut_cls_lbl,
                     hover_template=hover_cls,
                     colors=ALLOCATION_COLORS,
                     height=350,

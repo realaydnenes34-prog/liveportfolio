@@ -2873,7 +2873,7 @@ class Phase9HighSeverityAuditFixesTest(unittest.TestCase):
                 "Active_Cost": [100.0, 0.0, 0.0, 100.0, 100.0],
                 "Active_Value": [100.0, 0.0, 0.0, 100.0, 100.0],
                 "Total_Net_Profit": [0.0, 0.0, 0.0, 0.0, 0.0],
-                "USD_TRY": [40.0, 40.0, 40.0, 48.0, 48.0],
+                "USDTRY": [40.0, 40.0, 40.0, 48.0, 48.0],
                 "Benchmark (%)": [0.0] * 5,
             },
             index=idx,
@@ -2895,7 +2895,7 @@ class Phase9HighSeverityAuditFixesTest(unittest.TestCase):
                 "Active_Cost": [100.0, 100.0],
                 "Active_Value": [100.0, 180.0],
                 "Total_Net_Profit": [0.0, 80.0],
-                "USD_TRY": [40.0, 40.0],
+                "USDTRY": [40.0, 40.0],
                 "Benchmark (%)": [0.0, 0.0],
             },
             index=idx_jump,
@@ -5187,6 +5187,286 @@ class Phase13FinalZeroBugAuditTest(unittest.TestCase):
         self.assertEqual(len(set(sc_x)), 2)
 
 
+class Phase14MathAndAccountingAuditFixesTest(unittest.TestCase):
+    def test_try_twr_flow_weighted_fallback_native_path_and_obs_per_year(self):
+        # 1. Fallback FX-weighted TRY path preserves negative sign on large same-day inflow
+        idx = pd.to_datetime(["2026-01-01", "2026-01-02"])
+        txs = {
+            "QQQ": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 1.0, "Total_Cost": 100.0, "Running_Qty": 1.0, "Running_Cost": 100.0},
+                {"Date": "2026-01-02", "Action": "BUY", "Quantity": 105.2631579, "Total_Cost": 10000.0, "Running_Qty": 106.2631579, "Running_Cost": 10100.0},
+            ]
+        }
+        df_hist = pd.DataFrame(
+            {
+                "Active_Value": [100.0, 10095.0],
+                "Active_Cost": [100.0, 10100.0],
+                "Total_Net_Profit": [0.0, -5.0],
+                "USDTRY": [40.0, 42.0],
+            },
+            index=idx,
+        )
+        res_try_fb = compute_twr_and_risk(df_hist, txs, currency_mode="TRY")
+        self.assertLess(res_try_fb["metrics"]["twr_total_pct"], 0.0)
+        self.assertAlmostEqual(
+            res_try_fb["metrics"]["twr_total_pct"], (-10.0 / 424000.0) * 100.0, places=4
+        )
+
+        # 2. Native TRY path uses portfolio_transactions_try + Total_Net_Profit_TRY directly
+        df_hist_native = df_hist.copy()
+        df_hist_native["Active_Value_TRY"] = [4000.0, 423990.0]
+        df_hist_native["Active_Cost_TRY"] = [4000.0, 424000.0]
+        df_hist_native["Total_Net_Profit_TRY"] = [0.0, -10.0]
+        txs_try = run_try_accounting_engine(
+            txs, method="WAC", fx_rates={"2026-01-01": 40.0, "2026-01-02": 42.0}
+        )
+        res_try_nat = compute_twr_and_risk(
+            df_hist_native, txs, currency_mode="TRY", portfolio_transactions_try=txs_try
+        )
+        self.assertAlmostEqual(
+            res_try_nat["metrics"]["twr_total_pct"], (-10.0 / 424000.0) * 100.0, places=4
+        )
+
+        # 3. 7-day calendar series allows obs_per_year > 261 (up to 365.25)
+        idx_crypto = pd.date_range("2025-01-01", periods=366, freq="D")
+        vals = [100.0 * (1.01 if i % 2 == 0 else 0.99) for i in range(len(idx_crypto))]
+        df_c = pd.DataFrame(
+            {
+                "Active_Value": vals,
+                "Active_Cost": [100.0] * len(idx_crypto),
+                "Total_Net_Profit": [v - 100.0 for v in vals],
+            },
+            index=idx_crypto,
+        )
+        tx_c = run_accounting_engine(
+            {"BTC-USD": [{"Date": "2025-01-01", "Action": "BUY", "Quantity": 1.0, "Gross_Amount": 100.0, "Fee": 0.0}]}
+        )
+        import numpy as np
+
+        daily_r = np.diff(np.array(vals)) / np.array(vals)[:-1]
+        r_full = np.concatenate([[0.0], daily_r])
+        expected_vol_365 = float(np.std(r_full, ddof=1) * np.sqrt(365.25) * 100.0)
+        expected_vol_261 = float(np.std(r_full, ddof=1) * np.sqrt(261.0) * 100.0)
+        res_c = compute_twr_and_risk(df_c, tx_c, currency_mode="USD")
+        self.assertGreater(res_c["metrics"]["ann_vol_pct"], expected_vol_261 * 1.1)
+        self.assertAlmostEqual(res_c["metrics"]["ann_vol_pct"], expected_vol_365, delta=1.5)
+
+    def test_try_avg_cost_fallback_zero_phantom_profit_and_daily_pnl(self):
+        import canli as canli_mod
+
+        raw_try = {
+            "TLY": [
+                {"Date": "2025-01-10", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 100.0, "Fee": 0.0, "TRY_Amount": 3500.0}
+            ]
+        }
+        proc_try = run_try_accounting_engine(raw_try, fx_rates={"2025-01-10": 35.0}, fallback_fx=46.85)
+        rows = [
+            {
+                "Ticker": "TLY",
+                "Asset": "TLY Fund",
+                "Asset Class": "TEFAS Fund",
+                "Status": "OPEN",
+                "Weight (%)": 100.0,
+                "Quantity": 10.0,
+                "Avg. Cost": 10.0,
+                "Current Price": 10.0,
+                "Daily Change (%)": 0.0,
+                "Daily P/L": 0.0,
+                "_prev_price_usd": 10.0,
+                "_prev_qty": 10.0,
+                "_today_buys_usd": 0.0,
+                "_today_sells_usd": 0.0,
+                "_today_divs_usd": 0.0,
+                "_daily_base_usd": 100.0,
+                "_has_same_day_activity": False,
+                "_is_avg_cost_fallback": True,
+                "_exchange_today": "2026-12-25",
+                "Total Cost": 100.0,
+                "Current Value": 100.0,
+                "Unrealized P/L": 0.0,
+                "Unrealized P/L (%)": 0.0,
+                "Realized P/L": 0.0,
+                "Dividends": 0.0,
+                "Fees & Tax": 0.0,
+                "Total Net Return": 0.0,
+                "Total ROI (%)": 0.0,
+                "52W Low": None,
+                "52W High": None,
+                "52W Pos (%)": None,
+                "Sparkline": None,
+            }
+        ]
+        df_disp = canli_mod._build_display_df(
+            rows, fx_mult=46.85, portfolio_transactions_try=proc_try, prev_fx_mult=45.0
+        )
+        self.assertAlmostEqual(float(df_disp.loc[0, "Current Value"]), 3500.0, places=2)
+        self.assertAlmostEqual(float(df_disp.loc[0, "Unrealized P/L"]), 0.0, places=4)
+        self.assertAlmostEqual(float(df_disp.loc[0, "Unrealized P/L (%)"]), 0.0, places=4)
+        self.assertAlmostEqual(float(df_disp.loc[0, "Daily P/L"]), 0.0, places=4)
+        self.assertAlmostEqual(float(df_disp.loc[0, "Daily Change (%)"]), 0.0, places=4)
+        self.assertAlmostEqual(float(df_disp.loc[0, "Weight (%)"]), 100.0, places=4)
+
+    def test_csv_decimal_comma_tefas_num_and_fee_dedup(self):
+        # 1. Turkish semicolon CSV with 3-decimal numbers does NOT blow up 1000x
+        csv_tr = (
+            "Tarih;Sembol;Islem;Adet;Para_Birimi;Kur;Tutar;Komisyon\n"
+            "2026-01-10;ASELS.IS;ALIM;1,250;TRY;46,850;1000,00;1,500\n"
+        )
+        parsed_tr, warns_tr = parse_csv_transactions(csv_tr)
+        self.assertEqual(warns_tr, [])
+        tx_tr = parsed_tr["ASELS.IS"][0]
+        self.assertAlmostEqual(tx_tr["Quantity"], 1.25, places=6)
+        self.assertAlmostEqual(tx_tr["TRY_Amount"], 1000.0, places=2)
+        self.assertAlmostEqual(tx_tr["Fee_TRY"], 1.5, places=4)
+        self.assertAlmostEqual(tx_tr["Gross_Amount"], round(1000.0 / 46.85, 4), places=4)
+
+        # 2. TEFAS unit NAV/return parser does NOT blow up 3-decimal prices
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("5.412", allow_thousands_dot=False), 5.412, places=6)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("1.234", allow_thousands_dot=False), 1.234, places=6)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("1.234.567", allow_thousands_dot=False), 1234567.0, places=2)
+        self.assertAlmostEqual(tefas_svc._parse_tefas_num("1.234", allow_thousands_dot=True), 1234.0, places=2)
+
+        # 3. TRY CSV row with identical Fee & Fee_TRY or FX-equivalent USD Fee & Fee_TRY does NOT double-count
+        csv_same = (
+            "Date,Ticker,Action,Quantity,Currency,FX_Rate,Gross_Amount,Fee,Fee_TRY\n"
+            "2026-01-10,ASELS.IS,BUY,10,TRY,45.00,1350.00,19.50,19.50\n"
+        )
+        p_same, w_same = parse_csv_transactions(csv_same)
+        self.assertEqual(w_same, [])
+        self.assertAlmostEqual(p_same["ASELS.IS"][0]["Fee_TRY"], 19.5, places=2)
+
+        csv_fx_eq = (
+            "Date,Ticker,Action,Quantity,Currency,FX_Rate,Gross_Amount,Fee,Fee_TRY\n"
+            "2026-01-10,ASELS.IS,BUY,10,TRY,45.00,1350.00,0.4333,19.50\n"
+        )
+        p_fx, w_fx = parse_csv_transactions(csv_fx_eq)
+        self.assertEqual(w_fx, [])
+        self.assertAlmostEqual(p_fx["ASELS.IS"][0]["Fee_TRY"], 19.5, places=2)
+
+    def test_excel_fee_consistency_and_oversell_net_proceeds(self):
+        # 1. Excel Executive Summary total fees matches Tax & Fees sheet even when Fee == 0, Fee_TRY > 0
+        raw = {
+            "CGCAM.IS": [
+                {"Date": "2024-12-12", "Action": "BUY", "Quantity": 4.0, "Gross_Amount": 2.29, "Fee": 0.0, "Fee_TRY": 0.03, "Fee_Type": "BIST Commission & Tax", "TRY_Amount": 80.04},
+                {"Date": "2024-12-30", "Action": "SELL", "Quantity": 4.0, "Gross_Proceeds": 3.26, "Fee": 0.0, "Fee_TRY": 0.18, "Fee_Type": "Instant Cash & Commission", "TRY_Amount": 114.0},
+            ]
+        }
+        proc = run_accounting_engine(raw, method="WAC")
+        df_dummy = pd.DataFrame(
+            [{"Ticker": "CGCAM.IS", "Asset": "CGCAM", "Asset Class": "BIST Equity", "Status": "CLOSED", "Weight (%)": 0.0, "Quantity": 0.0, "Avg. Cost": 0.0, "Current Price": 0.0, "Daily Change (%)": 0.0, "Total Cost": 0.0, "Current Value": 0.0, "Unrealized P/L": 0.0, "Unrealized P/L (%)": 0.0, "Realized P/L": 0.97, "Dividends": 0.0, "Fees & Tax": 0.0, "Total Net Return": 0.97, "Total ROI (%)": 42.36}]
+        )
+        xls = generate_excel_report(df_dummy, proc, [], {"total_cash_usd": 0.0}, {}, None, {}, "$", 1.0, "WAC", 42.0)
+        wb = load_workbook(io.BytesIO(xls))
+        ws_sum = wb["Executive Summary"]
+        ws_tax = wb["Tax & Fees"]
+        sum_fee_str = next(
+            row[1].value for row in ws_sum.iter_rows(min_row=2) if row[0].value == "Total Tax & Fees Paid"
+        )
+        sum_fee_val = abs(float(str(sum_fee_str).replace("$", "").replace(",", "")))
+        sheet_fee_sum = sum(float(row[4].value) for row in ws_tax.iter_rows(min_row=2))
+        self.assertAlmostEqual(sum_fee_val, sheet_fee_sum, places=2)
+        self.assertGreater(sum_fee_val, 0.0)
+
+        # 2. Oversell Net_Proceeds is 0.0 on zero balance and prorated on partial oversell
+        ovs_zero = run_accounting_engine(
+            {"Z": [{"Date": "2026-01-05", "Action": "SELL", "Quantity": 5.0, "Gross_Proceeds": 50.0, "Fee": 0.0}]}
+        )["Z"][0]
+        self.assertEqual(ovs_zero["Net_Proceeds"], 0.0)
+        ovs_part = run_accounting_engine(
+            {
+                "P": [
+                    {"Date": "2026-01-02", "Action": "BUY", "Quantity": 2.0, "Gross_Amount": 100.0, "Fee": 0.0},
+                    {"Date": "2026-01-05", "Action": "SELL", "Quantity": 3.0, "Gross_Proceeds": 180.0, "Fee": 0.0},
+                ]
+            }
+        )["P"][1]
+        self.assertAlmostEqual(ovs_part["Net_Proceeds"], 120.0, places=4)
+        self.assertAlmostEqual(ovs_part["Realized_Profit"], 20.0, places=4)
+
+    def test_rebalance_on_target_zero_delta_undeployed_cash_and_fifo_holding_days(self):
+        # 1. Full rebalance ON TARGET rows always have Trade Delta == 0.0
+        reb = compute_rebalance_plan(
+            {"US ETF": 50000.0, "BIST Equity": 50000.0},
+            {"US ETF": 50.0, "BIST Equity": 50.0},
+            new_cash_amount=1000.0,
+            buy_only=False,
+            drift_threshold_pct=1.0,
+        )
+        for r in reb["rows"]:
+            if r["Action"] == "ON TARGET":
+                self.assertEqual(r["Trade Delta"], 0.0)
+
+        # 2. Buy-only undeployed cash reported with warning
+        reb_bo = compute_rebalance_plan(
+            {"US ETF": 5000.0, "BIST Equity": 2100.0, "Commodity": 2900.0},
+            {"US ETF": 50.0, "BIST Equity": 20.0, "Commodity": 30.0},
+            new_cash_amount=1000.0,
+            buy_only=True,
+            drift_threshold_pct=1.0,
+        )
+        self.assertGreater(reb_bo["undeployed_cash"], 0.0)
+        self.assertIn("warning", reb_bo)
+
+        # 3. FIFO scorecard tracks per-lot holding_days accurately
+        fifo_txs = run_accounting_engine(
+            {
+                "AAPL": [
+                    {"Date": "2025-01-01", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 1000.0, "Fee": 0.0},
+                    {"Date": "2026-01-01", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 1500.0, "Fee": 0.0},
+                    {"Date": "2026-01-02", "Action": "SELL", "Quantity": 10.0, "Gross_Proceeds": 1600.0, "Fee": 0.0},
+                    {"Date": "2026-01-03", "Action": "SELL", "Quantity": 10.0, "Gross_Proceeds": 1650.0, "Fee": 0.0},
+                ]
+            },
+            method="FIFO",
+        )
+        sc = compute_trade_scorecard(fifo_txs, {"AAPL": "AAPL"})
+        self.assertEqual(sc["trades"][0]["holding_days"], 366)
+        self.assertEqual(sc["trades"][1]["holding_days"], 2)
+
+    def test_manual_try_history_no_phantom_fx_gain_and_sma_seeded_ema_macd(self):
+        # 1. Unquoted TRY manual asset has flat Active_Value_TRY when USD/TRY rises
+        idx = pd.date_range("2026-01-01", periods=5, freq="B")
+        fx_rise = pd.DataFrame({"Close": [40.0, 42.0, 44.0, 46.0, 48.0]}, index=idx)
+        batch_fx = pd.concat({"USDTRY=X": fx_rise}, axis=1)
+        raw_m = {
+            "MANTRY": [
+                {"Date": "2026-01-01", "Action": "BUY", "Quantity": 10.0, "Gross_Amount": 25.0, "Fee": 0.0, "TRY_Amount": 1000.0}
+            ]
+        }
+        proc_m = run_accounting_engine(raw_m)
+        ov = {"MANTRY": {"asset_class": "Other", "native_currency": "TRY", "is_manual": True}}
+        market_data_svc.fetch_historical_chart_data.clear()
+        with patch.object(market_data_svc.yf, "download", return_value=batch_fx), patch.object(
+            market_data_svc.yf, "Ticker", side_effect=RuntimeError("offline")
+        ):
+            df_h = market_data_svc.fetch_historical_chart_data(
+                proc_m, asset_overrides=ov, cache_nonce=1401
+            )
+        sub_h = df_h.loc[idx]
+        self.assertAlmostEqual(float(sub_h["Active_Value_TRY"].iloc[0]), 1000.0, places=2)
+        self.assertAlmostEqual(float(sub_h["Active_Value_TRY"].iloc[-1]), 1000.0, places=2)
+        self.assertAlmostEqual(float(sub_h["Total_Net_Profit_TRY"].iloc[-1]), 0.0, places=2)
+
+        # 2. SMA-seeded EMA matches SMA exactly at bar window - 1; MACD identity holds
+        s = pd.Series([float(i * i) for i in range(1, 60)])
+        ema10 = compute_ema(s, 10)
+        sma10 = compute_sma(s, 10)
+        self.assertTrue(ema10.iloc[:9].isna().all())
+        self.assertAlmostEqual(float(ema10.iloc[9]), float(sma10.iloc[9]), places=9)
+        macd_l, sig_l, hist_l = compute_macd(s)
+        valid = macd_l.notna() & sig_l.notna() & hist_l.notna()
+        self.assertTrue(valid.any())
+        self.assertLess(float((macd_l[valid] - sig_l[valid] - hist_l[valid]).abs().max()), 1e-9)
+
+        # 3. RSI thresholds in timeseries_chart.html strictly use > / <
+        html_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "ui", "templates", "timeseries_chart.html")
+        with open(html_path, "r", encoding="utf-8") as fh:
+            chart_html = fh.read()
+        self.assertIn("if (val > (oscCfg.overbought || 70))", chart_html)
+        self.assertIn("else if (val < (oscCfg.oversold || 30))", chart_html)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -413,8 +413,16 @@ def _render_add_trade_view(
                 {active_ticker: existing_raw + [dict(tx_payload, __sim__=True)]},
                 method=cost_method,
             )[active_ticker]
-            sim_row = next(
-                (r for r in reversed(sim_rows) if r.get("__sim__")), sim_rows[-1]
+            sim_idx = next(
+                (i for i in range(len(sim_rows) - 1, -1, -1) if sim_rows[i].get("__sim__")),
+                len(sim_rows) - 1,
+            )
+            sim_row = sim_rows[sim_idx]
+            prev_qty_sim = (
+                float(sim_rows[sim_idx - 1]["Running_Qty"]) if sim_idx > 0 else 0.0
+            )
+            prev_avg_sim = (
+                float(sim_rows[sim_idx - 1]["Running_Avg_Cost"]) if sim_idx > 0 else 0.0
             )
             total_added = float(sim_row["Total_Cost"])
             new_qty = float(sim_row["Running_Qty"])
@@ -431,8 +439,8 @@ def _render_add_trade_view(
                 st.info(
                     f"**Buy Simulation Summary ({active_ticker} • AUTO-{cost_method}):**\n"
                     f"- **Cost Added (USD Eq.):** `+${total_added:,.2f}`\n"
-                    f"- **Previous Qty:** `{fmt_qty(cur_qty)}` -> **Post-Trade Qty:** `{fmt_qty(new_qty)}`\n"
-                    f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Post-Trade Avg. Cost:** **`${new_avg:,.2f}`**"
+                    f"- **Previous Qty:** `{fmt_qty(prev_qty_sim)}` -> **Post-Trade Qty:** `{fmt_qty(new_qty)}`\n"
+                    f"- **Previous Avg. Cost:** `${prev_avg_sim:,.2f}` -> **Post-Trade Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
 
         elif "SELL" in sim_action:
@@ -641,8 +649,16 @@ def _render_add_trade_view(
                 {active_ticker: existing_raw + [dict(tx_payload, __sim__=True)]},
                 method=cost_method,
             )[active_ticker]
-            sim_row = next(
-                (r for r in reversed(sim_rows) if r.get("__sim__")), sim_rows[-1]
+            sim_idx = next(
+                (i for i in range(len(sim_rows) - 1, -1, -1) if sim_rows[i].get("__sim__")),
+                len(sim_rows) - 1,
+            )
+            sim_row = sim_rows[sim_idx]
+            prev_qty_sim = (
+                float(sim_rows[sim_idx - 1]["Running_Qty"]) if sim_idx > 0 else 0.0
+            )
+            prev_avg_sim = (
+                float(sim_rows[sim_idx - 1]["Running_Avg_Cost"]) if sim_idx > 0 else 0.0
             )
             new_qty = float(sim_row["Running_Qty"])
             new_avg = float(sim_row["Running_Avg_Cost"])
@@ -662,8 +678,8 @@ def _render_add_trade_view(
             else:
                 st.info(
                     f"**DRIP Simulation Summary ({active_ticker} • {fee_lbl}):**\n"
-                    f"- **Total Shares:** `{fmt_qty(cur_qty)}` -> `{fmt_qty(new_qty)}`\n"
-                    f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Post-DRIP Avg. Cost:** **`${new_avg:,.2f}`**"
+                    f"- **Total Shares:** `{fmt_qty(prev_qty_sim)}` -> `{fmt_qty(new_qty)}`\n"
+                    f"- **Previous Avg. Cost:** `${prev_avg_sim:,.2f}` -> **Post-DRIP Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
 
         elif is_split_action:
@@ -695,8 +711,16 @@ def _render_add_trade_view(
                 {active_ticker: existing_raw + [dict(tx_payload, __sim__=True)]},
                 method=cost_method,
             )[active_ticker]
-            sim_row = next(
-                (r for r in reversed(sim_rows) if r.get("__sim__")), sim_rows[-1]
+            sim_idx = next(
+                (i for i in range(len(sim_rows) - 1, -1, -1) if sim_rows[i].get("__sim__")),
+                len(sim_rows) - 1,
+            )
+            sim_row = sim_rows[sim_idx]
+            prev_qty_sim = (
+                float(sim_rows[sim_idx - 1]["Running_Qty"]) if sim_idx > 0 else 0.0
+            )
+            prev_avg_sim = (
+                float(sim_rows[sim_idx - 1]["Running_Avg_Cost"]) if sim_idx > 0 else 0.0
             )
             new_qty = float(sim_row["Running_Qty"])
             new_avg = float(sim_row["Running_Avg_Cost"])
@@ -709,8 +733,8 @@ def _render_add_trade_view(
             else:
                 st.info(
                     f"**Split Simulation Summary ({active_ticker} • {split_ratio:g}x):**\n"
-                    f"- **Shares:** `{cur_qty:.4f}` -> **`{new_qty:.4f}`**\n"
-                    f"- **Adjusted Avg. Cost:** `${cur_avg_usd:,.2f}` -> **`${new_avg:,.2f}`** (Total cost unchanged)"
+                    f"- **Shares:** `{prev_qty_sim:.4f}` -> **`{new_qty:.4f}`**\n"
+                    f"- **Adjusted Avg. Cost:** `${prev_avg_sim:,.2f}` -> **`${new_avg:,.2f}`** (Total cost unchanged)"
                 )
 
         else:
@@ -1152,8 +1176,12 @@ def _render_edit_delete_trade_view(
                 0.0
                 if ed_action == "SPLIT"
                 else (
-                    _resolve_edit_usd_from_try(ed_fee_try, ed_fx_rate, ed_fee, ed_sync_try)
-                    if (ed_sync_try and float(ed_fee_try or 0.0) > 0)
+                    (
+                        _resolve_edit_usd_from_try(ed_fee_try, ed_fx_rate, 0.0, True)
+                        if float(ed_fee_try or 0.0) > 0
+                        else 0.0
+                    )
+                    if ed_sync_try
                     else round(float(ed_fee), 4)
                 )
             )

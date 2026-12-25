@@ -60,7 +60,7 @@ def _set_last_good_info(key: str, info: dict) -> None:
         _LAST_GOOD_TEFAS_INFO[key] = copy.deepcopy(info)
 
 
-def _parse_tefas_num(val) -> float | None:
+def _parse_tefas_num(val, *, allow_thousands_dot: bool = True) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
@@ -83,7 +83,12 @@ def _parse_tefas_num(val) -> float | None:
             s = s.replace(",", "")
     elif "." in s and "," not in s:
         # Handle Turkish thousands grouping like "1.234" or "1.234.567"
-        if re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:\.\d{3})+", s):
+        thousands_pat = (
+            r"[+-]?[1-9]\d{0,2}(?:\.\d{3})+"
+            if allow_thousands_dot
+            else r"[+-]?[1-9]\d{0,2}(?:\.\d{3}){2,}"
+        )
+        if re.fullmatch(thousands_pat, s):
             s = s.replace(".", "")
     try:
         f = float(s)
@@ -251,7 +256,7 @@ def fetch_tefas_history(
     for row in rows:
         raw_dt = row.get("tarih")
         raw_px = row.get("fiyat")
-        px = _parse_tefas_num(raw_px)
+        px = _parse_tefas_num(raw_px, allow_thousands_dot=False)
         if not raw_dt or px is None or px <= 0:
             continue
         norm_ts = _parse_tefas_date(raw_dt)
@@ -285,8 +290,8 @@ def fetch_tefas_fund_info(fund_code: str, cache_nonce: int = 0) -> dict | None:
     )
     if rows:
         row = rows[0]
-        last_price = _parse_tefas_num(row.get("sonFiyat"))
-        daily_ret = _parse_tefas_num(row.get("gunlukGetiri"))
+        last_price = _parse_tefas_num(row.get("sonFiyat"), allow_thousands_dot=False)
+        daily_ret = _parse_tefas_num(row.get("gunlukGetiri"), allow_thousands_dot=False)
         info = {
             "code": str(row.get("fonKodu") or code).strip().upper(),
             "name": str(row.get("fonUnvan") or code).strip(),
@@ -295,7 +300,7 @@ def fetch_tefas_fund_info(fund_code: str, cache_nonce: int = 0) -> dict | None:
             "category": row.get("fonKategori"),
             "total_value": _parse_tefas_num(row.get("portBuyukluk")),
             "investor_count": _parse_tefas_num(row.get("yatirimciSayi")),
-            "market_share": _parse_tefas_num(row.get("pazarPayi")),
+            "market_share": _parse_tefas_num(row.get("pazarPayi"), allow_thousands_dot=False),
         }
         if last_price is not None and last_price > 0:
             _set_last_good_info(code, info)

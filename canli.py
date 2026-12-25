@@ -270,10 +270,19 @@ def _build_display_df(
     has_activity_flags: dict = {}
     avg_cost_fallback_flags: dict = {}
     exchange_todays: dict = {}
+    low_52w_try_map: dict = {}
+    high_52w_try_map: dict = {}
+    spark_try_map: dict = {}
     for r_idx, r_data in df_out.iterrows():
         st_lbl = str(r_data.get("Status", ""))
         avg_cost_fallback_flags[r_idx] = bool(r_data.get("_is_avg_cost_fallback", False))
         exchange_todays[r_idx] = str(r_data.get("_exchange_today", "") or "").strip()
+        if "_low_52w_try" in df_out.columns and pd.notna(r_data.get("_low_52w_try")):
+            low_52w_try_map[r_idx] = float(r_data.get("_low_52w_try"))
+        if "_high_52w_try" in df_out.columns and pd.notna(r_data.get("_high_52w_try")):
+            high_52w_try_map[r_idx] = float(r_data.get("_high_52w_try"))
+        if "_sparkline_try" in df_out.columns and isinstance(r_data.get("_sparkline_try"), list):
+            spark_try_map[r_idx] = list(r_data.get("_sparkline_try"))
         if has_daily_meta:
             p_qty = float(r_data.get("_prev_qty", 0.0) or 0.0)
             p_px = float(r_data.get("_prev_price_usd", 0.0) or 0.0)
@@ -397,6 +406,10 @@ def _build_display_df(
                         else 0.0
                     )
             elif row_status == "OPEN":
+                if avg_cost_fallback_flags.get(r_idx, False):
+                    df_out.at[r_idx, "Daily P/L"] = 0.0
+                    df_out.at[r_idx, "Daily Change (%)"] = 0.0
+                    continue
                 daily_pnl_try = clean_zero(cur_val_try - prev_val_try)
                 daily_chg_try = (
                     clean_zero(((cur_val_try - prev_val_try) / prev_val_try) * 100.0)
@@ -427,8 +440,41 @@ def _build_display_df(
             if isinstance(arr, list)
             else None
         )
+        for r_idx in df_out.index:
+            has_try_range = False
+            if r_idx in low_52w_try_map:
+                df_out.at[r_idx, "52W Low"] = clean_zero(low_52w_try_map[r_idx])
+                has_try_range = True
+            if r_idx in high_52w_try_map:
+                df_out.at[r_idx, "52W High"] = clean_zero(high_52w_try_map[r_idx])
+                has_try_range = True
+            if r_idx in spark_try_map:
+                df_out.at[r_idx, "Sparkline"] = spark_try_map[r_idx]
+            if has_try_range:
+                lo_t = df_out.at[r_idx, "52W Low"]
+                hi_t = df_out.at[r_idx, "52W High"]
+                px_t = float(df_out.at[r_idx, "Current Price"] or 0.0)
+                if (
+                    lo_t is not None
+                    and hi_t is not None
+                    and pd.notna(lo_t)
+                    and pd.notna(hi_t)
+                    and float(hi_t) > float(lo_t)
+                ):
+                    df_out.at[r_idx, "52W Pos (%)"] = round(
+                        max(
+                            0.0,
+                            min(
+                                100.0,
+                                ((px_t - float(lo_t)) / (float(hi_t) - float(lo_t)))
+                                * 100.0,
+                            ),
+                        ),
+                        2,
+                    )
 
     if portfolio_transactions_try is not None:
+        adjusted_current_val = False
         for row_idx, row in df_out.iterrows():
             tkr = str(row["Ticker"])
             try_txs = portfolio_transactions_try.get(tkr)
@@ -473,14 +519,24 @@ def _build_display_df(
                 net_ret_try = clean_zero(realized_try + dividends_try)
             else:
                 avg_cost_try = total_cost_try / total_qty if total_qty > 0 else 0.0
-                cur_val_try = float(df_out.at[row_idx, "Current Value"])
-                unreal_try = clean_zero(cur_val_try - total_cost_try)
-                unreal_pct_try = clean_zero(
-                    (unreal_try / total_cost_try) * 100.0
-                    if total_cost_try > 0
-                    else 0.0
-                )
-                net_ret_try = clean_zero(unreal_try + realized_try + dividends_try)
+                if avg_cost_fallback_flags.get(row_idx, False):
+                    df_out.at[row_idx, "Current Price"] = clean_zero(avg_cost_try)
+                    df_out.at[row_idx, "Current Value"] = clean_zero(total_cost_try)
+                    df_out.at[row_idx, "Daily P/L"] = 0.0
+                    df_out.at[row_idx, "Daily Change (%)"] = 0.0
+                    unreal_try = 0.0
+                    unreal_pct_try = 0.0
+                    net_ret_try = clean_zero(realized_try + dividends_try)
+                    adjusted_current_val = True
+                else:
+                    cur_val_try = float(df_out.at[row_idx, "Current Value"])
+                    unreal_try = clean_zero(cur_val_try - total_cost_try)
+                    unreal_pct_try = clean_zero(
+                        (unreal_try / total_cost_try) * 100.0
+                        if total_cost_try > 0
+                        else 0.0
+                    )
+                    net_ret_try = clean_zero(unreal_try + realized_try + dividends_try)
 
             roi_pct_try = clean_zero(
                 (net_ret_try / total_invested_try) * 100.0
@@ -497,6 +553,16 @@ def _build_display_df(
             df_out.at[row_idx, "Fees & Tax"] = clean_zero(fees_try)
             df_out.at[row_idx, "Total Net Return"] = net_ret_try
             df_out.at[row_idx, "Total ROI (%)"] = roi_pct_try
+
+        if adjusted_current_val and "Weight (%)" in df_out.columns:
+            total_cv = float(df_out.loc[df_out["Current Value"] > 0, "Current Value"].sum())
+            for row_idx in df_out.index:
+                cv = float(df_out.at[row_idx, "Current Value"] or 0.0)
+                df_out.at[row_idx, "Weight (%)"] = (
+                    clean_zero((cv / total_cv) * 100.0)
+                    if (total_cv > 0 and cv > 0)
+                    else 0.0
+                )
 
     df_out.attrs["daily_base_value"] = float(total_daily_base_disp)
     return df_out
@@ -530,12 +596,7 @@ def _build_analytics_bundle(
         if risk_free_rate is not None
         else (RISK_FREE_RATE_TRY if c_mode == "TRY" else RISK_FREE_RATE)
     )
-    twr_res = compute_twr_and_risk(
-        df_history,
-        portfolio_transactions,
-        risk_free_rate=eff_rf,
-        currency_mode=c_mode,
-    )
+    try_txs_eff = None
     if c_mode == "TRY":
         if portfolio_transactions_try is not None:
             try_txs_eff = portfolio_transactions_try
@@ -558,6 +619,14 @@ def _build_analytics_bundle(
                 fx_rates=fx_map,
                 fallback_fx=fx_multiplier,
             )
+    twr_res = compute_twr_and_risk(
+        df_history,
+        portfolio_transactions,
+        risk_free_rate=eff_rf,
+        currency_mode=c_mode,
+        portfolio_transactions_try=try_txs_eff if c_mode == "TRY" else None,
+    )
+    if c_mode == "TRY":
         active_value_try = (
             float(df["Current Value"].sum()) if (df is not None and not df.empty) else 0.0
         )

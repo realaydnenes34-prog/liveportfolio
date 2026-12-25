@@ -4,7 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
-from core.accounting import QTY_ZERO_EPS, clean_zero
+from core.accounting import QTY_ZERO_EPS, clean_zero, run_try_accounting_engine
 from core.analytics import compute_trade_scorecard, compute_xirr
 from core.formatters import (
     PRIVACY_MASK,
@@ -122,7 +122,26 @@ def render_ledger_tab(
             c = clean_zero(float(src.get("Total_Cost", 0.0) or 0.0) * disp_mult)
             r = clean_zero(float(src.get("Realized_Profit", 0.0) or 0.0) * disp_mult)
             d = clean_zero(float(src.get("Dividend", 0.0) or 0.0) * disp_mult)
-            fee = clean_zero(float(src.get("Fee", 0.0) or 0.0) * disp_mult)
+            if curr_symbol != "₺" and not use_try_txs:
+                f_usd = float(tx.get("Fee", 0.0) or 0.0)
+                f_try_raw = tx.get("Fee_TRY", None)
+                try:
+                    f_try_val = (
+                        float(f_try_raw)
+                        if f_try_raw is not None and not isinstance(f_try_raw, bool)
+                        else 0.0
+                    )
+                except (TypeError, ValueError):
+                    f_try_val = 0.0
+                if f_usd > 0:
+                    fee = clean_zero(f_usd * disp_mult)
+                elif f_try_val > 0 and usd_try_rate and float(usd_try_rate) > 0:
+                    fee_est = (f_try_val / float(usd_try_rate)) * disp_mult
+                    fee = round(fee_est, 4) if 0 < fee_est < 0.01 else clean_zero(fee_est)
+                else:
+                    fee = 0.0
+            else:
+                fee = clean_zero(float(src.get("Fee", 0.0) or 0.0) * disp_mult)
             sell_ratio = tx.get("Sell_Ratio_Pct", 0.0)
             running_avg = clean_zero(
                 float(src.get("Running_Avg_Cost", 0.0) or 0.0) * disp_mult
@@ -185,7 +204,31 @@ def render_ledger_tab(
                 loaded.get("risk_metrics") or {},
                 loaded.get("xirr_pct"),
                 loaded.get("scorecard")
-                or compute_trade_scorecard(portfolio_transactions, names_map),
+                or compute_trade_scorecard(
+                    portfolio_transactions_try if use_try_txs else portfolio_transactions,
+                    names_map,
+                    currency="TRY" if use_try_txs else "USD",
+                ),
+            )
+        elif curr_symbol == "₺":
+            try_txs_eff = (
+                portfolio_transactions_try
+                if portfolio_transactions_try is not None
+                else run_try_accounting_engine(
+                    portfolio_transactions,
+                    method=cost_method,
+                    fallback_fx=usd_try_rate,
+                )
+            )
+            active_val_try = (
+                float(df["Current Value"].sum()) if (df is not None and not df.empty) else 0.0
+            )
+            resolved = (
+                risk_metrics or {},
+                xirr_pct
+                if xirr_pct is not None
+                else compute_xirr(try_txs_eff, active_val_try),
+                scorecard or compute_trade_scorecard(try_txs_eff, names_map, currency="TRY"),
             )
         else:
             active_val_usd = (

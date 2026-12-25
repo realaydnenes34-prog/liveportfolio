@@ -182,7 +182,23 @@ def generate_excel_report(
     total_realized = float(df["Realized P/L"].sum()) if has_df else 0.0
     total_div = float(df["Dividends"].sum()) if has_df else 0.0
     total_net = float(df["Total Net Return"].sum()) if has_df else 0.0
-    total_fees = float(df["Fees & Tax"].sum()) if has_df else 0.0
+    fee_rows_unmasked = _extract_fee_rows(
+        portfolio_transactions,
+        fx_multiplier,
+        False,
+        asset_names=asset_names,
+        portfolio_transactions_try=portfolio_transactions_try,
+        curr_symbol=curr_symbol,
+        usd_try_rate=usd_try_rate,
+    )
+    total_fees_extracted = sum(
+        float(fr.get("Amount_Exact", 0.0) or 0.0) for fr in fee_rows_unmasked
+    )
+    total_fees = (
+        total_fees_extracted
+        if portfolio_transactions
+        else (float(df["Fees & Tax"].sum()) if has_df else 0.0)
+    )
     if curr_symbol == "₺":
         raw_try_cash = cash_summary.get("total_cash_try")
         if (
@@ -219,7 +235,7 @@ def generate_excel_report(
         ("Open P/L", fmt_currency(total_unreal, curr_symbol, privacy_mode), f"{(total_unreal / total_invested * 100.0) if total_invested > 0 else 0.0:+.2f}%"),
         ("Realized P/L (Net)", fmt_currency(total_realized, curr_symbol, privacy_mode), "After withholding tax & commissions"),
         ("Dividends & Yield", fmt_money(total_div, curr_symbol, privacy_mode), "Cash dividends, yield & DRIP"),
-        ("Total Tax & Fees Paid", PRIVACY_MASK if privacy_mode else f"-{curr_symbol}{total_fees:,.2f}", "Withholding tax + brokerage commissions"),
+        ("Total Tax & Fees Paid", PRIVACY_MASK if privacy_mode else (f"-{curr_symbol}{total_fees:,.4f}" if 0 < total_fees < 0.01 else f"-{curr_symbol}{total_fees:,.2f}"), "Withholding tax + brokerage commissions"),
         ("All-Time Net Profit", fmt_currency(total_net, curr_symbol, privacy_mode), "Cumulative net profit"),
         ("Idle Cash Balance", fmt_money(idle_cash_disp, curr_symbol, privacy_mode), f"USD ${cash_summary.get('usd_cash', 0.0):,.2f} / TRY {cash_summary.get('try_cash', 0.0):,.2f}" if not privacy_mode else PRIVACY_MASK),
         ("Time-Weighted Return (TWR)", f"{risk_metrics.get('twr_total_pct', 0.0):+.2f}%", f"Annualized: {risk_metrics.get('twr_ann_pct', 0.0):+.2f}%"),
@@ -588,8 +604,23 @@ def generate_pdf_statement(
             by_cat[cat] = by_cat.get(cat, 0.0) + f_disp
 
     total_fees_disp = sum(by_cat.values())
-    gross_before_fees = total_net + total_fees_disp
-    fee_drag = (total_fees_disp / gross_before_fees * 100.0) if gross_before_fees > 0 else 0.0
+    if curr_symbol == "₺":
+        deducted_fees_disp = total_fees_disp
+    else:
+        deducted_fees_disp = (
+            sum(
+                _safe_num(tx.get("Fee"), 0.0)
+                for txs in portfolio_transactions.values()
+                for tx in txs
+            )
+            * _safe_num(fx_multiplier, 1.0)
+        )
+    gross_before_fees = total_net + deducted_fees_disp
+    fee_drag = (
+        (deducted_fees_disp / gross_before_fees * 100.0)
+        if gross_before_fees > 0
+        else 0.0
+    )
 
     pdf.set_font("Helvetica", "", 8.5)
     for cat, amt in sorted(by_cat.items(), key=lambda kv: -kv[1]):

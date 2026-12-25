@@ -453,6 +453,12 @@ def fetch_portfolio_data(
             sub = _fetch_single_history_fallback(sym, period="1y")
         symbol_frames[sym] = sub
 
+    fx_1y_series = _clean_close_series(symbol_frames.get("USDTRY=X"))
+    if fx_1y_series is not None:
+        fx_1y_series = fx_1y_series.where(fx_1y_series > 0, np.nan).dropna().sort_index()
+        if fx_1y_series.empty:
+            fx_1y_series = None
+
     usd_quote = _pulse_from_df(
         "USDTRY=X", symbol_frames.get("USDTRY=X"), 1.0, DEFAULT_USD_TRY_FALLBACK
     )
@@ -661,6 +667,9 @@ def fetch_portfolio_data(
             spark_raw = [] if (is_manual_asset or has_manual_override) else (snap.get("sparkline_30d") or [])
             is_avg_cost_fallback = False
 
+            low_52w_try = None
+            high_52w_try = None
+            sparkline_try = None
             if price_data is None or pd.isna(price_data):
                 manual_entry = (
                     manual_prices_map.get(ticker)
@@ -699,22 +708,54 @@ def fetch_portfolio_data(
                     t_prev = float(tefas_snap.get("prev_close") or t_last)
                     current_price = t_last / div_fx
                     prev_price_usd = t_prev / prev_div_fx
-                    low_52w_usd = (
-                        (float(tefas_snap["low_52w"]) / div_fx)
+                    low_52w_try = (
+                        float(tefas_snap["low_52w"])
                         if tefas_snap.get("low_52w") is not None
                         else None
                     )
-                    high_52w_usd = (
-                        (float(tefas_snap["high_52w"]) / div_fx)
+                    high_52w_try = (
+                        float(tefas_snap["high_52w"])
                         if tefas_snap.get("high_52w") is not None
                         else None
                     )
                     t_spark = tefas_snap.get("sparkline_30d") or []
+                    sparkline_try = (
+                        [round(float(v), 4) for v in t_spark] if t_spark else None
+                    )
+                    low_52w_usd = (
+                        (low_52w_try / div_fx) if low_52w_try is not None else None
+                    )
+                    high_52w_usd = (
+                        (high_52w_try / div_fx) if high_52w_try is not None else None
+                    )
                     sparkline_usd = (
                         [round(float(v) / div_fx, 4) for v in t_spark]
                         if t_spark
                         else None
                     )
+                    if fx_1y_series is not None:
+                        try:
+                            t_hist_1y = fetch_tefas_history(
+                                ticker, period_months="12", cache_nonce=cache_nonce
+                            )
+                        except Exception:
+                            t_hist_1y = pd.Series(dtype=float)
+                        if t_hist_1y is not None and not t_hist_1y.empty:
+                            t_idx = pd.to_datetime(t_hist_1y.index).tz_localize(None).normalize()
+                            t_s = pd.Series(t_hist_1y.to_numpy(dtype=float), index=t_idx)
+                            t_s = t_s[~t_s.index.duplicated(keep="last")].sort_index()
+                            fx_al = (
+                                fx_1y_series.reindex(t_s.index.union(fx_1y_series.index))
+                                .sort_index()
+                                .ffill()
+                                .bfill()
+                                .reindex(t_s.index)
+                            )
+                            t_usd_s = (t_s / fx_al).replace([np.inf, -np.inf], np.nan).dropna()
+                            if not t_usd_s.empty:
+                                low_52w_usd = float(t_usd_s.min())
+                                high_52w_usd = float(t_usd_s.max())
+                                sparkline_usd = [round(float(v), 4) for v in t_usd_s.tail(30).tolist()]
                 else:
                     is_avg_cost_fallback = True
                     current_price = avg_cost if avg_cost > 0 else 0.0
@@ -740,10 +781,11 @@ def fetch_portfolio_data(
                 if prev_close is None or pd.isna(prev_close):
                     prev_close = price_data
 
+                is_try_quoted = ticker.endswith(".IS") or native_ccy == "TRY"
                 if ticker == "GC=F":
                     divisor = TROY_OUNCE_TO_GRAM
                     prev_divisor = TROY_OUNCE_TO_GRAM
-                elif ticker.endswith(".IS") or native_ccy == "TRY":
+                elif is_try_quoted:
                     divisor = usd_try_rate
                     prev_divisor = (
                         prev_usd_try_rate if prev_usd_try_rate > 0 else usd_try_rate
@@ -763,6 +805,58 @@ def fetch_portfolio_data(
                 sparkline_usd = (
                     [round(v / divisor, 4) for v in spark_raw] if spark_raw else None
                 )
+                if is_try_quoted:
+                    low_52w_try = float(low_52w_raw) if low_52w_raw is not None else None
+                    high_52w_try = float(high_52w_raw) if high_52w_raw is not None else None
+                    sparkline_try = (
+                        [round(float(v), 4) for v in spark_raw] if spark_raw else None
+                    )
+                    sub_tkr = symbol_frames.get(ticker)
+                    if fx_1y_series is not None and sub_tkr is not None and not sub_tkr.empty:
+                        c_s = _clean_close_series(sub_tkr)
+                        if c_s is not None and not c_s.empty:
+                            fx_al_c = (
+                                fx_1y_series.reindex(c_s.index.union(fx_1y_series.index))
+                                .sort_index()
+                                .ffill()
+                                .bfill()
+                                .reindex(c_s.index)
+                            )
+                            c_usd = (c_s / fx_al_c).replace([np.inf, -np.inf], np.nan).dropna()
+                            if not c_usd.empty:
+                                sparkline_usd = [round(float(v), 4) for v in c_usd.tail(30).tolist()]
+                            if "Low" in sub_tkr.columns and not sub_tkr["Low"].dropna().empty:
+                                l_s = sub_tkr["Low"].dropna().copy()
+                                l_s.index = pd.to_datetime(l_s.index).tz_localize(None).normalize()
+                                l_s = l_s[~l_s.index.duplicated(keep="last")].sort_index()
+                                fx_al_l = (
+                                    fx_1y_series.reindex(l_s.index.union(fx_1y_series.index))
+                                    .sort_index()
+                                    .ffill()
+                                    .bfill()
+                                    .reindex(l_s.index)
+                                )
+                                l_usd = (l_s / fx_al_l).replace([np.inf, -np.inf], np.nan).dropna()
+                                if not l_usd.empty:
+                                    low_52w_usd = float(l_usd.min())
+                            elif not c_usd.empty:
+                                low_52w_usd = float(c_usd.min())
+                            if "High" in sub_tkr.columns and not sub_tkr["High"].dropna().empty:
+                                h_s = sub_tkr["High"].dropna().copy()
+                                h_s.index = pd.to_datetime(h_s.index).tz_localize(None).normalize()
+                                h_s = h_s[~h_s.index.duplicated(keep="last")].sort_index()
+                                fx_al_h = (
+                                    fx_1y_series.reindex(h_s.index.union(fx_1y_series.index))
+                                    .sort_index()
+                                    .ffill()
+                                    .bfill()
+                                    .reindex(h_s.index)
+                                )
+                                h_usd = (h_s / fx_al_h).replace([np.inf, -np.inf], np.nan).dropna()
+                                if not h_usd.empty:
+                                    high_52w_usd = float(h_usd.max())
+                            elif not c_usd.empty:
+                                high_52w_usd = float(c_usd.max())
 
             if (
                 low_52w_usd is not None
@@ -838,6 +932,9 @@ def fetch_portfolio_data(
                     "_has_same_day_activity": bool(has_same_day_activity),
                     "_is_avg_cost_fallback": bool(is_avg_cost_fallback),
                     "_exchange_today": str(s.get("today_str", "")),
+                    "_low_52w_try": low_52w_try,
+                    "_high_52w_try": high_52w_try,
+                    "_sparkline_try": sparkline_try,
                     "Total Cost": clean_zero(total_cost_all_tx),
                     "Current Value": current_value,
                     "Unrealized P/L": pnl_amount,
@@ -1176,6 +1273,11 @@ def fetch_historical_chart_data(
                 fetched_yf = True
 
         if not fetched_yf:
+            is_try_native_fb = (
+                native_ccy == "TRY"
+                or ticker.endswith(".IS")
+                or is_tefas_ticker(ticker, t_meta)
+            )
             pts: dict[pd.Timestamp, float] = {}
             net_qty = 0.0
             last_px: float | None = None
@@ -1197,8 +1299,29 @@ def fetch_historical_chart_data(
                 c = float(tx.get("Total_Cost", 0.0) or 0.0)
                 r = float(tx.get("Realized_Profit", 0.0) or 0.0)
                 net_qty += q
-                if q > 0 and c > 0:
-                    px = c / q
+                fx_at_d = (
+                    float(aligned_usd_fx.asof(d))
+                    if len(aligned_usd_fx) > 0 and pd.notna(aligned_usd_fx.asof(d))
+                    else DEFAULT_USD_TRY_FALLBACK
+                )
+                if fx_at_d <= 0:
+                    fx_at_d = DEFAULT_USD_TRY_FALLBACK
+                raw_try_amt = tx.get("TRY_Amount")
+                try:
+                    try_amt_f = (
+                        abs(float(raw_try_amt))
+                        if raw_try_amt is not None and not isinstance(raw_try_amt, bool)
+                        else None
+                    )
+                except (TypeError, ValueError):
+                    try_amt_f = None
+                if is_try_native_fb and try_amt_f is not None and try_amt_f > 0 and abs(q) > 0:
+                    px = try_amt_f / abs(q)
+                    pts[d] = px
+                    last_px = px
+                elif q > 0 and c > 0:
+                    px_usd = c / q
+                    px = (px_usd * fx_at_d) if is_try_native_fb else px_usd
                     pts[d] = px
                     last_px = px
                 elif q < 0:
@@ -1210,13 +1333,14 @@ def fetch_historical_chart_data(
                         except (TypeError, ValueError):
                             gp_f = -1.0
                     if gp_f >= 0:
-                        px = gp_f / abs(q)
+                        px_usd = gp_f / abs(q)
                     else:
-                        px = max(
+                        px_usd = max(
                             0.0,
                             (abs(c) + r + float(tx.get("Fee", 0.0) or 0.0)) / abs(q),
                         )
-                    if px > 0:
+                    if px_usd > 0:
+                        px = (px_usd * fx_at_d) if is_try_native_fb else px_usd
                         pts[d] = px
                         last_px = px
             if abs(net_qty) > QTY_ZERO_EPS and manual_val > 0:
@@ -1226,20 +1350,25 @@ def fetch_historical_chart_data(
                     if len(aligned_usd_fx) > 0 and float(aligned_usd_fx.iloc[-1]) > 0
                     else DEFAULT_USD_TRY_FALLBACK
                 )
-                m_usd = (manual_val / fx_latest) if m_ccy == "TRY" else manual_val
+                if is_try_native_fb:
+                    m_px = manual_val if m_ccy == "TRY" else (manual_val * fx_latest)
+                else:
+                    m_px = (manual_val / fx_latest) if m_ccy == "TRY" else manual_val
                 anchor_date = (
                     full_date_index[-1]
                     if len(full_date_index) > 0
                     else pd.Timestamp.now().normalize()
                 )
-                pts[anchor_date] = m_usd
+                pts[anchor_date] = m_px
             if pts:
                 s = pd.Series(pts, dtype=float).sort_index()
                 s = s[~s.index.duplicated(keep="last")]
                 # Step-wise carry forward avoids artificial linear volatility dampening
                 s_reindexed = s.reindex(full_date_index.union(s.index)).sort_index()
                 s_step = s_reindexed.ffill().reindex(full_date_index).fillna(0.0)
-                all_prices[ticker] = s_step
+                all_prices[ticker] = (
+                    (s_step / aligned_usd_fx) if is_try_native_fb else s_step
+                )
 
     if not all_prices:
         return pd.DataFrame()

@@ -250,10 +250,10 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     validation_err = (
                         f"SELL quantity ({qty:.6f}) exceeds available holdings ({avail_before:.6f})."
                     )
-                    net_proceeds = round(gross_proceeds - fee, 4)
                     if avail_before <= QTY_ZERO_EPS:
                         sell_ratio = 0.0
                         cost_removed = 0.0
+                        net_proceeds = 0.0
                         realized_pnl = 0.0
                     else:
                         valid_frac = avail_before / qty if qty > 0 else 0.0
@@ -262,6 +262,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                         valid_net_proceeds = round(
                             (gross_proceeds - fee) * valid_frac, 4
                         )
+                        net_proceeds = valid_net_proceeds
                         realized_pnl = round(valid_net_proceeds - cost_removed, 4)
                     running_qty = 0.0
                     running_cost = 0.0

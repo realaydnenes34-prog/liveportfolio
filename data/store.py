@@ -982,7 +982,7 @@ def _has_usd_currency_marker(raw_val: str) -> bool:
     return bool(re.search(r"(?i)(?:^|[\d\s.,+-])USD(?:$|\s)", s))
 
 
-def _parse_float_flexible(raw_val) -> float | None:
+def _parse_float_flexible(raw_val, *, decimal_comma: bool | None = None) -> float | None:
     if raw_val is None or isinstance(raw_val, bool):
         return None
     if isinstance(raw_val, (int, float)):
@@ -1027,6 +1027,11 @@ def _parse_float_flexible(raw_val) -> float | None:
             if not re.match(r"^[+-]?\d{1,3}(?:,\d{3})+$", s):
                 return None
             s = s.replace(",", "")
+        elif decimal_comma is True:
+            if re.match(r"^[+-]?\d+,\d+$", s):
+                s = s.replace(",", ".")
+            else:
+                return None
         elif re.match(r"^[+-]?[1-9]\d{0,2},\d{3}$", s):
             s = s.replace(",", "")
         elif re.match(r"^[+-]?\d+,\d+$", s):
@@ -1235,11 +1240,28 @@ def parse_csv_transactions(
     ):
         slash_dayfirst = True
 
+    tr_decimal_comma = (delimiter == ";") or bool(
+        norm_headers
+        & {
+            "tarih",
+            "islem_tarihi",
+            "islem",
+            "islem_tipi",
+            "tutar",
+            "tl_tutar",
+            "kur",
+            "komisyon",
+            "stopaj",
+        }
+    )
+
     def _parse_opt_num(raw_s: str, label: str) -> tuple[float | None, str | None]:
         txt = str(raw_s or "").strip()
         if not txt or txt == "-":
             return None, None
-        val = _parse_float_flexible(txt)
+        val = _parse_float_flexible(
+            txt, decimal_comma=True if tr_decimal_comma else None
+        )
         if val is None:
             return None, f"Invalid numeric value for {label}: '{txt}'"
         return val, None
@@ -1250,15 +1272,19 @@ def parse_csv_transactions(
 
         norm_row: dict[str, str] = {}
         fee_raws: list[str] = []
+        fee_col_names: list[str] = []
         fee_try_raws: list[str] = []
+        fee_try_col_names: list[str] = []
         for orig_k, canon_k in col_pairs:
             cell_s = str(raw_row.get(orig_k) or "").strip()
             if canon_k == "fee":
                 if cell_s and cell_s != "-":
                     fee_raws.append(cell_s)
+                    fee_col_names.append(_norm_tr_text(orig_k).replace(" ", "_"))
             elif canon_k == "fee_try":
                 if cell_s and cell_s != "-":
                     fee_try_raws.append(cell_s)
+                    fee_try_col_names.append(_norm_tr_text(orig_k).replace(" ", "_"))
             elif cell_s or canon_k not in norm_row:
                 norm_row[canon_k] = cell_s
 
@@ -1415,11 +1441,21 @@ def parse_csv_transactions(
             fx_u = float(eff_fx_rate)
 
             if fee_vals and fee_try_raw_sum is not None:
-                eff_fee_try = (
-                    min(fee_raw_sum, fee_try_raw_sum)
-                    if (fee_raw_sum < 0 or fee_try_raw_sum < 0)
-                    else (fee_raw_sum + fee_try_raw_sum)
-                )
+                if fee_raw_sum < 0 or fee_try_raw_sum < 0:
+                    eff_fee_try = min(fee_raw_sum, fee_try_raw_sum)
+                elif abs(fee_raw_sum - fee_try_raw_sum) <= 1e-4:
+                    eff_fee_try = fee_try_raw_sum
+                elif abs(fee_raw_sum * fx_u - fee_try_raw_sum) <= max(
+                    0.05, 0.02 * fee_try_raw_sum
+                ):
+                    eff_fee_try = fee_try_raw_sum
+                elif "fee" in fee_col_names and len(fee_col_names) == 1:
+                    eff_fee_try = fee_try_raw_sum
+                    warnings.append(
+                        f"Row {row_num} ({ticker}): Both Fee ({fee_raw_sum:g}) and Fee_TRY ({fee_try_raw_sum:g}) supplied on TRY row; using Fee_TRY to avoid double counting."
+                    )
+                else:
+                    eff_fee_try = fee_raw_sum + fee_try_raw_sum
             elif fee_vals:
                 eff_fee_try = fee_raw_sum
             elif fee_try_raw_sum is not None:

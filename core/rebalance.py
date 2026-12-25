@@ -464,6 +464,7 @@ def compute_rebalance_plan(
             else:
                 action = "ON TARGET"
 
+        delta_out = 0.0 if action == "ON TARGET" else round(delta, 2)
         rows.append(
             {
                 "Asset Class": c,
@@ -472,17 +473,27 @@ def compute_rebalance_plan(
                 "Target (%)": round(eff_tgt_pct, 2),
                 "Target Value": round(tgt_v, 2),
                 "Drift (%)": round(drift_pct, 2),
-                "Trade Delta": round(delta, 2),
+                "Trade Delta": delta_out,
                 "Action": action,
             }
         )
 
     rows.sort(key=lambda r: (-r["Target (%)"], -r["Current Value"]))
+    undeployed_cash = 0.0
+    if buy_only and cash_in > 1e-4:
+        deployed_cash = sum(r["Trade Delta"] for r in rows if r["Action"] == "BUY")
+        undeployed_cash = round(max(0.0, cash_in - deployed_cash), 2)
+        if undeployed_cash > eff_min_trade and not warning:
+            warning = (
+                f"Buy-Only mode left {undeployed_cash:,.2f} undeployed because remaining classes "
+                f"are within drift threshold or overweight."
+            )
     result = {
         "rows": rows,
         "current_total": round(current_total, 2),
         "target_total": round(target_total, 2),
         "target_sum_pct": round(target_sum_pct, 2),
+        "undeployed_cash": undeployed_cash,
     }
     if warning:
         result["warning"] = warning

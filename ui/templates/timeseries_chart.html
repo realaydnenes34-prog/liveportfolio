@@ -508,8 +508,8 @@
           }
           let tag = 'NEUTRAL';
           let col = '#CBD5E1';
-          if (val >= (oscCfg.overbought || 70)) { tag = 'OVERBOUGHT'; col = '#FF3B69'; }
-          else if (val <= (oscCfg.oversold || 30)) { tag = 'OVERSOLD'; col = '#00E676'; }
+          if (val > (oscCfg.overbought || 70)) { tag = 'OVERBOUGHT'; col = '#FF3B69'; }
+          else if (val < (oscCfg.oversold || 30)) { tag = 'OVERSOLD'; col = '#00E676'; }
           oscValEl.innerHTML = val.toFixed(1) + ' <span style="color:' + col + ';">• ' + tag + '</span>';
         } else if (oscCfg.type === 'macd') {
           const m = macdMap.get(targetKey);
