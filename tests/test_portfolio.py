@@ -5900,25 +5900,42 @@ class Phase15AccountingMechanicsInvariantTest(unittest.TestCase):
             df_h = market_data_svc.fetch_historical_chart_data(proc, cache_nonce=1501)
 
         sub = df_h.loc[idx]
-        if {"Unrealized_Profit", "Cum_Realized_Profit", "Cum_Dividends", "Total_Net_Profit"}.issubset(sub.columns):
-            diff_usd = (
-                sub["Unrealized_Profit"] + sub["Cum_Realized_Profit"] + sub["Cum_Dividends"] - sub["Total_Net_Profit"]
-            ).abs().max()
-            self.assertLessEqual(float(diff_usd), 1e-4)
-        else:
-            # Verify base identity Active_Value - Active_Cost + Cum_Realized + Cum_Dividends == Total_Net_Profit
-            self.assertIn("Total_Net_Profit", sub.columns)
-            self.assertIn("Active_Value", sub.columns)
-            self.assertIn("Active_Cost", sub.columns)
-            self.assertEqual(len(sub), len(idx))
+        req_usd = {
+            "Active_Value",
+            "Active_Cost",
+            "Unrealized_PnL",
+            "Cum_Realized_PnL",
+            "Cum_Cash_Dividends",
+            "Total_Net_Profit",
+        }
+        self.assertTrue(req_usd.issubset(sub.columns), f"Missing USD columns: {req_usd - set(sub.columns)}")
+        diff_unreal_usd = (sub["Active_Value"] - sub["Active_Cost"] - sub["Unrealized_PnL"]).abs().max()
+        diff_usd = (
+            sub["Unrealized_PnL"] + sub["Cum_Realized_PnL"] + sub["Cum_Cash_Dividends"] - sub["Total_Net_Profit"]
+        ).abs().max()
+        self.assertLessEqual(float(diff_unreal_usd), 1e-4)
+        self.assertLessEqual(float(diff_usd), 1e-4)
 
-        if {"Unrealized_Profit_TRY", "Cum_Realized_Profit_TRY", "Cum_Dividends_TRY", "Total_Net_Profit_TRY"}.issubset(sub.columns):
-            diff_try = (
-                sub["Unrealized_Profit_TRY"] + sub["Cum_Realized_Profit_TRY"] + sub["Cum_Dividends_TRY"] - sub["Total_Net_Profit_TRY"]
-            ).abs().max()
-            self.assertLessEqual(float(diff_try), 1e-2)
-        else:
-            self.assertIn("Total_Net_Profit_TRY", sub.columns)
+        req_try = {
+            "Active_Value_TRY",
+            "Active_Cost_TRY",
+            "Unrealized_PnL_TRY",
+            "Cum_Realized_PnL_TRY",
+            "Cum_Cash_Dividends_TRY",
+            "Total_Net_Profit_TRY",
+        }
+        self.assertTrue(req_try.issubset(sub.columns), f"Missing TRY columns: {req_try - set(sub.columns)}")
+        diff_unreal_try = (
+            sub["Active_Value_TRY"] - sub["Active_Cost_TRY"] - sub["Unrealized_PnL_TRY"]
+        ).abs().max()
+        diff_try = (
+            sub["Unrealized_PnL_TRY"]
+            + sub["Cum_Realized_PnL_TRY"]
+            + sub["Cum_Cash_Dividends_TRY"]
+            - sub["Total_Net_Profit_TRY"]
+        ).abs().max()
+        self.assertLessEqual(float(diff_unreal_try), 1e-2)
+        self.assertLessEqual(float(diff_try), 1e-2)
 
 
 if __name__ == "__main__":

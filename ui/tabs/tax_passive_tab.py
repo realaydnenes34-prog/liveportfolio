@@ -302,7 +302,11 @@ def render_tax_passive_tab(
                 center_tax = (
                     PRIVACY_MASK
                     if privacy_mode
-                    else f"-{curr_symbol}{total_fees_val:,.2f}"
+                    else (
+                        f"-{curr_symbol}{total_fees_val:,.4f}"
+                        if 0 < total_fees_val < 0.01
+                        else f"-{curr_symbol}{total_fees_val:,.2f}"
+                    )
                 )
                 render_donut_chart(
                     df_pie=df_fee_grp,
