@@ -12,7 +12,7 @@ from config.settings import (
 )
 from core.accounting import QTY_ZERO_EPS, clean_zero, run_try_accounting_engine
 from core.analytics import build_ta_trade_markers
-from core.formatters import PRIVACY_MASK, apply_table_styles, style_pnl_cells, style_tx_type
+from core.formatters import PRIVACY_MASK, apply_table_styles, fmt_qty, style_pnl_cells, style_tx_type
 from core.indicators import (
     classify_rsi_signal,
     compute_bollinger_bands,
@@ -63,8 +63,23 @@ def render_technical_tab(
     st.markdown("#### Live Market & Technical Analysis Terminal")
 
     meta_map = asset_metadata or ASSET_METADATA
+    watchlist_meta_map: dict[str, dict] = {}
+    for item in (watchlist_items or []):
+        wtkr = str(item.get("ticker", "") or "").strip().upper()
+        if not wtkr:
+            continue
+        w_cls = str(item.get("asset_class", "") or "").strip()
+        w_is_tefas = w_cls == "TEFAS Fund"
+        watchlist_meta_map[wtkr] = {
+            "name": item.get("name", wtkr),
+            "asset_class": w_cls,
+            "native_currency": "TRY" if (w_is_tefas or wtkr.endswith(".IS")) else "USD",
+            "is_manual": w_is_tefas,
+        }
+    effective_meta_map = {**watchlist_meta_map, **meta_map}
+
     excluded_manual = set(NON_YF_TICKERS) | set(manual_tickers or set())
-    for k, v in meta_map.items():
+    for k, v in effective_meta_map.items():
         if v.get("is_manual") and not is_tefas_ticker(k, v):
             excluded_manual.add(k)
     excluded_manual.add("USD_NEMA")
@@ -72,7 +87,7 @@ def render_technical_tab(
     def _is_ta_excluded(tkr: str) -> bool:
         if tkr == "USD_NEMA":
             return True
-        if is_tefas_ticker(tkr, meta_map.get(tkr)):
+        if is_tefas_ticker(tkr, effective_meta_map.get(tkr)):
             return False
         return tkr in excluded_manual
 
@@ -205,7 +220,7 @@ def render_technical_tab(
         else ("1y" if ta_period in ("1mo", "3mo", "6mo", "1y") else ta_period)
     )
     is_tefas_ta = is_tefas_ticker(
-        selected_ta_ticker, meta_map.get(selected_ta_ticker)
+        selected_ta_ticker, effective_meta_map.get(selected_ta_ticker)
     )
 
     try:
@@ -247,7 +262,7 @@ def render_technical_tab(
         elif (
             selected_ta_ticker.endswith(".IS")
             or used_tefas
-            or meta_map.get(selected_ta_ticker, {}).get("native_currency") == "TRY"
+            or effective_meta_map.get(selected_ta_ticker, {}).get("native_currency") == "TRY"
             or fund_ccy == "TRY"
         ):
             unit_label = "TRY (₺)"
@@ -648,6 +663,14 @@ def render_technical_tab(
                 if not privacy_mode:
                     style_rules.append((style_pnl_cells, [pnl_col]))
                 styled_inst = apply_table_styles(df_inst_log, style_rules)
+                if not privacy_mode and "Quantity" in df_inst_log.columns:
+                    styled_inst = styled_inst.format(
+                        {
+                            "Quantity": lambda v: fmt_qty(v)
+                            if isinstance(v, (int, float)) and not isinstance(v, bool)
+                            else v
+                        }
+                    )
                 st.dataframe(styled_inst, use_container_width=True, hide_index=True)
 
     except Exception as exc:

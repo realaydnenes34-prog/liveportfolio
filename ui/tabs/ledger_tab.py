@@ -9,6 +9,7 @@ from core.analytics import compute_trade_scorecard, compute_xirr
 from core.formatters import (
     PRIVACY_MASK,
     apply_table_styles,
+    fmt_qty,
     style_pnl_cells,
     style_tx_type,
 )
@@ -469,5 +470,13 @@ def render_ledger_tab(
         realized_col = f"Realized P/L ({curr_symbol})"
         log_rules.append((style_pnl_cells, [realized_col]))
     styled_log = apply_table_styles(df_tx_log, log_rules)
+    if not privacy_mode and "Quantity / Units" in df_tx_log.columns:
+        styled_log = styled_log.format(
+            {
+                "Quantity / Units": lambda v: fmt_qty(v)
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                else v
+            }
+        )
 
     st.dataframe(styled_log, use_container_width=True, hide_index=True)

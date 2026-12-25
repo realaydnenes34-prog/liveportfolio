@@ -420,8 +420,9 @@ def compute_rebalance_plan(
                 }
                 sum_under = sum(underweight.values())
                 if sum_under > 1e-6:
+                    alloc_scale = min(1.0, cash_in / sum_under)
                     deltas = {
-                        c: (cash_in * (underweight[c] / sum_under))
+                        c: (underweight[c] * alloc_scale)
                         if c in underweight
                         else 0.0
                         for c in all_classes

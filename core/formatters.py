@@ -6,25 +6,30 @@ PRIVACY_MASK = "•••••"
 def fmt_currency(val: float, sym: str, privacy_mode: bool = False) -> str:
     if privacy_mode:
         return PRIVACY_MASK
-    if abs(val) < 1e-4:
+    fval = float(val)
+    if not math.isfinite(fval) or abs(fval) < 0.005:
         return f"{sym}0.00"
-    sign = "-" if val < 0 else "+"
-    return f"{sign}{sym}{abs(val):,.2f}"
+    sign = "-" if fval < 0 else "+"
+    return f"{sign}{sym}{abs(fval):,.2f}"
 
 
 def fmt_money(val: float, sym: str, privacy_mode: bool = False) -> str:
     if privacy_mode:
         return PRIVACY_MASK
-    if abs(val) < 1e-4:
+    fval = float(val)
+    if not math.isfinite(fval) or abs(fval) < 0.005:
         return f"{sym}0.00"
-    sign = "-" if val < 0 else ""
-    return f"{sign}{sym}{abs(val):,.2f}"
+    sign = "-" if fval < 0 else ""
+    return f"{sign}{sym}{abs(fval):,.2f}"
 
 
 def fmt_pct(val: float, signed: bool = True) -> str:
+    fval = float(val)
+    if not math.isfinite(fval) or abs(fval) < 0.005:
+        fval = 0.0
     if signed:
-        return f"{val:+.2f}%"
-    return f"{val:.2f}%"
+        return f"{fval:+.2f}%"
+    return f"{fval:.2f}%"
 
 
 def fmt_qty(val: float, privacy_mode: bool = False, decimals: int = 4) -> str:
@@ -47,9 +52,12 @@ def fmt_qty(val: float, privacy_mode: bool = False, decimals: int = 4) -> str:
 
 
 def badge_class(val: float) -> str:
-    if val > 1e-4:
+    fval = float(val)
+    if not math.isfinite(fval):
+        return "neu-badge"
+    if fval > 1e-4:
         return "pos-badge"
-    if val < -1e-4:
+    if fval < -1e-4:
         return "neg-badge"
     return "neu-badge"
 

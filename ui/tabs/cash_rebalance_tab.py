@@ -204,7 +204,7 @@ def render_cash_rebalance_tab(
     t_cols = st.columns(len(all_target_classes))
     edited_targets: dict[str, float] = {}
     for col, cls_name in zip(t_cols, all_target_classes):
-        default_w = float(saved_targets.get(cls_name, 0.0))
+        default_w = min(100.0, max(0.0, float(saved_targets.get(cls_name, 0.0) or 0.0)))
         edited_targets[cls_name] = float(
             col.number_input(
                 f"{cls_name} (%)",

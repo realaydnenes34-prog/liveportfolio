@@ -130,6 +130,17 @@ def _manual_price_value(manual_prices_map: dict, ticker: str) -> float:
         return 0.0
 
 
+def _resolve_manual_price_currency(manual_entry, native_ccy: str) -> str:
+    fallback = str(native_ccy or "USD").strip().upper() or "USD"
+    if not isinstance(manual_entry, dict):
+        return fallback
+    raw = manual_entry.get("currency")
+    if raw is None or not str(raw).strip():
+        raw = manual_entry.get("Currency")
+    resolved = str(raw or "").strip().upper()
+    return resolved if resolved in ("USD", "TRY") else fallback
+
+
 def _pulse_from_df(
     symbol: str, hist: pd.DataFrame, divisor: float = 1.0, fallback_price: float = 0.0
 ) -> dict:
@@ -410,6 +421,7 @@ def fetch_portfolio_data(
             "today_sells_usd": today_sells_usd,
             "today_divs_usd": today_divs_usd,
             "has_same_day_activity": has_same_day_activity,
+            "today_str": today_str,
         }
         is_manual_asset = ticker in NON_YF_TICKERS or bool(meta.get("is_manual", False))
         has_manual_override = _manual_price_value(manual_prices_map, ticker) > 0
@@ -555,7 +567,7 @@ def fetch_portfolio_data(
                 if has_manual_override:
                     m_ent = manual_prices_map.get(ticker) if isinstance(manual_prices_map, dict) else None
                     m_val = _manual_price_value(manual_prices_map, ticker)
-                    m_ccy = str(m_ent.get("currency", m_ent.get("Currency", native_ccy)) if isinstance(m_ent, dict) else native_ccy).upper()
+                    m_ccy = _resolve_manual_price_currency(m_ent, native_ccy)
                     if m_ccy == "TRY" and prev_usd_try_rate > 0:
                         return m_val / prev_usd_try_rate
                     return m_val
@@ -623,6 +635,7 @@ def fetch_portfolio_data(
                         "_today_divs_usd": float(today_divs_usd),
                         "_daily_base_usd": float(closed_daily_base),
                         "_has_same_day_activity": bool(has_same_day_activity),
+                        "_exchange_today": str(s.get("today_str", "")),
                         "Total Cost": 0.0,
                         "Current Value": 0.0,
                         "Unrealized P/L": 0.0,
@@ -646,6 +659,7 @@ def fetch_portfolio_data(
             low_52w_raw = None if (is_manual_asset or has_manual_override) else snap.get("low_52w")
             high_52w_raw = None if (is_manual_asset or has_manual_override) else snap.get("high_52w")
             spark_raw = [] if (is_manual_asset or has_manual_override) else (snap.get("sparkline_30d") or [])
+            is_avg_cost_fallback = False
 
             if price_data is None or pd.isna(price_data):
                 manual_entry = (
@@ -656,12 +670,7 @@ def fetch_portfolio_data(
                 manual_val = _manual_price_value(manual_prices_map, ticker)
                 tefas_snap = tefas_snapshots.get(ticker)
                 if manual_val > 0:
-                    m_ccy = str(
-                        manual_entry.get(
-                            "currency", manual_entry.get("Currency", native_ccy)
-                        )
-                        or native_ccy
-                    ).upper()
+                    m_ccy = _resolve_manual_price_currency(manual_entry, native_ccy)
                     if m_ccy == "TRY" and usd_try_rate > 0:
                         current_price = manual_val / usd_try_rate
                         prev_price_usd = (
@@ -707,6 +716,7 @@ def fetch_portfolio_data(
                         else None
                     )
                 else:
+                    is_avg_cost_fallback = True
                     current_price = avg_cost if avg_cost > 0 else 0.0
                     if is_tefas_ticker(ticker, meta):
                         errors.append(
@@ -716,7 +726,13 @@ def fetch_portfolio_data(
                         errors.append(
                             f"{ticker}: Live quote unavailable — temporarily valued at Avg Cost (${avg_cost:,.2f})."
                         )
-                    prev_price_usd = current_price
+                    prev_cost_usd = float(s.get("prev_cost_usd", 0.0) or 0.0)
+                    if has_same_day_activity and prev_qty > QTY_ZERO_EPS:
+                        prev_price_usd = (
+                            (prev_cost_usd / prev_qty) if prev_cost_usd > 0 else 0.0
+                        )
+                    else:
+                        prev_price_usd = current_price
                     low_52w_usd = None
                     high_52w_usd = None
                     sparkline_usd = None
@@ -771,10 +787,14 @@ def fetch_portfolio_data(
                 if total_cost_all_tx > 0
                 else 0.0
             )
-            daily_return_pct = clean_zero(
-                ((current_price - prev_price_usd) / prev_price_usd) * 100.0
-                if prev_price_usd > 0
-                else 0.0
+            daily_return_pct = (
+                0.0
+                if is_avg_cost_fallback
+                else clean_zero(
+                    ((current_price - prev_price_usd) / prev_price_usd) * 100.0
+                    if prev_price_usd > 0
+                    else 0.0
+                )
             )
             if has_same_day_activity:
                 prev_eod_val_usd = prev_qty * prev_price_usd
@@ -816,6 +836,8 @@ def fetch_portfolio_data(
                     "_today_divs_usd": float(today_divs_usd),
                     "_daily_base_usd": float(daily_base_usd),
                     "_has_same_day_activity": bool(has_same_day_activity),
+                    "_is_avg_cost_fallback": bool(is_avg_cost_fallback),
+                    "_exchange_today": str(s.get("today_str", "")),
                     "Total Cost": clean_zero(total_cost_all_tx),
                     "Current Value": current_value,
                     "Unrealized P/L": pnl_amount,
@@ -1122,11 +1144,7 @@ def fetch_historical_chart_data(
                 )
             aligned_mkt = _align_with_pre_listing(mkt_s, txs, first_mkt_dt)
             if has_manual_override and len(aligned_mkt) > 0:
-                m_ccy = str(
-                    manual_entry.get("currency", manual_entry.get("Currency", native_ccy))
-                    if isinstance(manual_entry, dict)
-                    else native_ccy
-                ).upper()
+                m_ccy = _resolve_manual_price_currency(manual_entry, native_ccy)
                 fx_latest = (
                     float(aligned_usd_fx.iloc[-1])
                     if len(aligned_usd_fx) > 0 and float(aligned_usd_fx.iloc[-1]) > 0
@@ -1202,13 +1220,7 @@ def fetch_historical_chart_data(
                         pts[d] = px
                         last_px = px
             if abs(net_qty) > QTY_ZERO_EPS and manual_val > 0:
-                m_ccy = str(
-                    manual_entry.get(
-                        "currency", manual_entry.get("Currency", native_ccy)
-                    )
-                    if isinstance(manual_entry, dict)
-                    else native_ccy
-                ).upper()
+                m_ccy = _resolve_manual_price_currency(manual_entry, native_ccy)
                 fx_latest = (
                     float(aligned_usd_fx.iloc[-1])
                     if len(aligned_usd_fx) > 0 and float(aligned_usd_fx.iloc[-1]) > 0

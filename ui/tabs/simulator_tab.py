@@ -5,13 +5,14 @@ import pandas as pd
 import streamlit as st
 
 from config.settings import (
+    ASSET_METADATA,
     ASSET_NAMES,
     DEFAULT_USD_TRY_FALLBACK,
     TZ_TR,
     US_STOCK_TICKERS,
 )
 from core.accounting import QTY_ZERO_EPS, compute_available_qty, run_accounting_engine
-from core.formatters import PRIVACY_MASK, fmt_currency
+from core.formatters import PRIVACY_MASK, fmt_currency, fmt_qty
 from core.rebalance import (
     build_cash_entry_for_trade,
     remove_linked_cash_for_trade,
@@ -209,6 +210,8 @@ def _render_add_trade_view(
                     "Other",
                 ]
                 inf_cls = inferred.get("asset_class", "US Equity")
+                if inf_cls and inf_cls not in cls_opts:
+                    cls_opts.append(inf_cls)
                 custom_class = mc2.selectbox(
                     "Asset Class",
                     options=cls_opts,
@@ -221,10 +224,13 @@ def _render_add_trade_view(
                     if custom_class == "TEFAS Fund"
                     else inferred.get("native_currency", "USD")
                 )
+                ccy_opts = ["USD", "TRY"]
+                if inf_ccy == "MULTI":
+                    ccy_opts.append("MULTI")
                 custom_ccy = mc3.radio(
                     "Native Currency",
-                    options=["USD", "TRY"],
-                    index=1 if inf_ccy == "TRY" else 0,
+                    options=ccy_opts,
+                    index=ccy_opts.index(inf_ccy) if inf_ccy in ccy_opts else 0,
                     horizontal=True,
                     key=f"tm_new_ccy_{key_ns}_{active_ticker}_{custom_class}",
                 )
@@ -258,7 +264,7 @@ def _render_add_trade_view(
                     cur_price_usd = 100.0
                 elif exists_in_port:
                     st.caption(
-                        f"Existing portfolio ticker detected: **{active_ticker}** (current qty: `{cur_qty:.6f}`)."
+                        f"Existing portfolio ticker detected: **{active_ticker}** (current qty: `{fmt_qty(cur_qty)}`)."
                     )
                 existing_raw: list[dict] = list(
                     store_data.get("transactions", {}).get(active_ticker, [])
@@ -355,7 +361,7 @@ def _render_add_trade_view(
             c1, c2, c3 = st.columns(3)
             sim_qty = c1.number_input(
                 "Shares / Units",
-                min_value=1e-9,
+                min_value=1e-8,
                 value=1.0,
                 step=0.1,
                 format="%.8f",
@@ -425,7 +431,7 @@ def _render_add_trade_view(
                 st.info(
                     f"**Buy Simulation Summary ({active_ticker} • AUTO-{cost_method}):**\n"
                     f"- **Cost Added (USD Eq.):** `+${total_added:,.2f}`\n"
-                    f"- **Previous Qty:** `{cur_qty:.4f}` -> **Post-Trade Qty:** `{new_qty:.4f}`\n"
+                    f"- **Previous Qty:** `{fmt_qty(cur_qty)}` -> **Post-Trade Qty:** `{fmt_qty(new_qty)}`\n"
                     f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Post-Trade Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
 
@@ -457,19 +463,19 @@ def _render_add_trade_view(
                     if privacy_mode:
                         sim_qty = st.number_input(
                             "Shares to Sell",
-                            min_value=1e-9,
+                            min_value=1e-8,
                             value=1.0,
                             format="%.8f",
                             key=f"tm_sell_qty_priv_{key_ns}",
                         )
                     else:
-                        sell_min = 1e-9 if avail_as_of < 1e-4 else 1e-6
-                        sell_fmt = "%.8f" if avail_as_of < 1e-4 else "%.6f"
+                        sell_min = 1e-8
+                        sell_fmt = "%.8f"
                         sim_qty = st.number_input(
                             "Shares to Sell",
                             min_value=sell_min,
                             max_value=max(sell_min, float(avail_as_of)),
-                            value=float(avail_as_of),
+                            value=max(sell_min, float(avail_as_of)),
                             format=sell_fmt,
                             key=f"tm_sell_qty_{key_ns}",
                         )
@@ -480,7 +486,7 @@ def _render_add_trade_view(
                 )
                 sim_qty = st.number_input(
                     "Shares Sold",
-                    min_value=1e-9,
+                    min_value=1e-8,
                     value=1.0,
                     format="%.8f",
                     key=f"tm_sell_qty_empty_{key_ns}",
@@ -542,6 +548,9 @@ def _render_add_trade_view(
             sim_row = next(
                 (r for r in reversed(sim_rows) if r.get("__sim__")), sim_rows[-1]
             )
+            oversell_row = next(
+                (r for r in sim_rows if r.get("Oversell_Warning")), None
+            )
             net_proc = float(sim_row.get("Net_Proceeds", sim_gross_proc - sim_fee))
             cost_removed = abs(float(sim_row["Total_Cost"]))
             realized_pnl = float(sim_row["Realized_Profit"])
@@ -551,9 +560,9 @@ def _render_add_trade_view(
             )
             eff_sell_pct = float(sim_row.get("Sell_Ratio_Pct", sell_pct))
 
-            if sim_row.get("Oversell_Warning"):
+            if oversell_row is not None:
                 st.error(
-                    sim_row.get(
+                    oversell_row.get(
                         "Validation_Error",
                         f"SELL quantity exceeds available holdings for {active_ticker}.",
                     )
@@ -568,17 +577,17 @@ def _render_add_trade_view(
             else:
                 st.info(
                     f"**Sell Simulation Summary ({active_ticker} • AUTO-{cost_method} • {eff_sell_pct:.1f}% Sell):**\n"
-                    f"- **Shares Sold:** `{sim_qty:.6f}` | **Net Proceeds:** `${net_proc:,.2f}`\n"
+                    f"- **Shares Sold:** `{fmt_qty(sim_qty)}` | **Net Proceeds:** `${net_proc:,.2f}`\n"
                     f"- **Removed Cost ({cost_method}):** `-${cost_removed:,.2f}`\n"
                     f"- **Realized Net P/L:** **`{fmt_currency(realized_pnl, '$')}`**\n"
-                    f"- **Remaining:** `{rem_qty:.4f} shares` (`${rem_cost:,.2f}` active cost)"
+                    f"- **Remaining:** `{fmt_qty(rem_qty)} shares` (`${rem_cost:,.2f}` active cost)"
                 )
 
         elif "DRIP" in sim_action:
             c1, c2, c3 = st.columns(3)
             sim_qty = c1.number_input(
                 "Reinvested Shares Added",
-                min_value=0.000001,
+                min_value=1e-8,
                 value=0.015000,
                 format="%.8f",
                 key=f"tm_drip_qty_{key_ns}",
@@ -647,13 +656,13 @@ def _render_add_trade_view(
             if privacy_mode:
                 st.info(
                     f"**DRIP Simulation Summary ({active_ticker} • {fee_lbl}):**\n"
-                    f"- **Shares Added:** `+{sim_qty:.6f}`\n"
+                    f"- **Shares Added:** `+{fmt_qty(sim_qty)}`\n"
                     f"- **Total Shares / New Avg. Cost:** `{PRIVACY_MASK}`"
                 )
             else:
                 st.info(
                     f"**DRIP Simulation Summary ({active_ticker} • {fee_lbl}):**\n"
-                    f"- **Total Shares:** `{cur_qty:.4f}` -> `{new_qty:.6f}`\n"
+                    f"- **Total Shares:** `{fmt_qty(cur_qty)}` -> `{fmt_qty(new_qty)}`\n"
                     f"- **Previous Avg. Cost:** `${cur_avg_usd:,.2f}` -> **Post-DRIP Avg. Cost:** **`${new_avg:,.2f}`**"
                 )
 
@@ -805,19 +814,34 @@ def _render_add_trade_view(
                         store_data.setdefault("cash_ledger", []).append(commit_cash)
                     if selected_sim_ticker == "+ ADD NEW ASSET":
                         overrides = store_data.setdefault("asset_overrides", {})
-                        overrides[active_ticker] = {
-                            "name": custom_name or active_ticker,
-                            "short": active_ticker.split(".")[0][:8] or active_ticker[:8],
-                            "asset_class": custom_class,
-                            "native_currency": custom_ccy,
-                            "is_manual": bool(custom_is_manual),
-                        }
-                        if custom_is_manual and custom_init_nav > 0:
-                            store_data.setdefault("manual_prices", {})[active_ticker] = {
-                                "price": round(custom_init_nav, 6),
-                                "currency": custom_ccy,
-                                "updated_at": str(sim_date),
+                        is_existing_meta = (
+                            (active_ticker in overrides)
+                            or (active_ticker in ASSET_METADATA)
+                            or exists_in_port
+                        )
+                        if not is_existing_meta:
+                            overrides[active_ticker] = {
+                                "name": custom_name or active_ticker,
+                                "short": active_ticker.split(".")[0][:8] or active_ticker[:8],
+                                "asset_class": custom_class,
+                                "native_currency": custom_ccy,
+                                "is_manual": bool(custom_is_manual),
                             }
+                            if custom_is_manual and custom_init_nav > 0:
+                                store_data.setdefault("manual_prices", {})[active_ticker] = {
+                                    "price": round(custom_init_nav, 6),
+                                    "currency": custom_ccy,
+                                    "updated_at": str(sim_date),
+                                }
+                        elif custom_is_manual and custom_init_nav > 0:
+                            set_manual_price_override(
+                                store_data,
+                                active_ticker,
+                                custom_init_nav,
+                                price_currency=custom_ccy,
+                                mark_manual=False,
+                                updated_at=str(sim_date),
+                            )
                     ok, msg = persist_workspace_store(
                         store_data,
                         workspace_mode,
@@ -938,7 +962,7 @@ def _render_edit_delete_trade_view(
             ratio_v = float(t.get("Ratio", 1.0) or 1.0)
             return f"#{idx + 1} · {dt} · SPLIT ({ratio_v:g}x) · {note}"
         qty = float(t.get("Quantity", 0.0))
-        return f"#{idx + 1} · {dt} · {act} · Qty {qty:,.4f} · {note}"
+        return f"#{idx + 1} · {dt} · {act} · Qty {fmt_qty(qty)} · {note}"
 
     sel_idx = c_pick2.selectbox(
         "Transaction Entry",
@@ -1004,8 +1028,8 @@ def _render_edit_delete_trade_view(
             )
         else:
             raw_ed_qty = abs(float(cur_tx.get("Quantity", 1.0) or 1.0))
-            ed_min_q = 1e-9 if raw_ed_qty < 1e-4 else 1e-6
-            ed_fmt_q = "%.8f" if raw_ed_qty < 1e-4 else "%.6f"
+            ed_min_q = 1e-8
+            ed_fmt_q = "%.8f"
             ed_qty = r4.number_input(
                 "Quantity / Units",
                 min_value=ed_min_q,
@@ -1158,7 +1182,7 @@ def _render_edit_delete_trade_view(
 
             if ed_fee_type and ed_action != "SPLIT":
                 updated_tx["Fee_Type"] = ed_fee_type
-            if ed_try_amt > 0:
+            if ed_try_amt > 0 and ed_action != "SPLIT":
                 updated_tx["TRY_Amount"] = (
                     -round(float(ed_try_amt), 2)
                     if ed_action == "SELL"

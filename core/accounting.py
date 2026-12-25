@@ -289,14 +289,26 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                                 head["cost"] -= part_cost
                                 rem_to_sell = 0.0
                         running_qty = sum(lot["qty"] for lot in lots)
-                        new_running_cost = round(sum(lot["cost"] for lot in lots), 4)
-                        cost_removed = round(prev_running_cost - new_running_cost, 4)
-                    else:
-                        cost_removed = round(prev_running_cost * sell_ratio, 4)
-                        new_running_cost = round(prev_running_cost - cost_removed, 4)
-                        if abs(new_running_cost) < QTY_ZERO_EPS:
+                        if running_qty <= QTY_ZERO_EPS:
+                            lots.clear()
+                            running_qty = 0.0
+                            cost_removed = round(prev_running_cost, 4)
                             new_running_cost = 0.0
+                        else:
+                            new_running_cost = round(sum(lot["cost"] for lot in lots), 4)
+                            cost_removed = round(prev_running_cost - new_running_cost, 4)
+                    else:
                         running_qty -= qty
+                        if running_qty <= QTY_ZERO_EPS:
+                            lots.clear()
+                            running_qty = 0.0
+                            cost_removed = round(prev_running_cost, 4)
+                            new_running_cost = 0.0
+                        else:
+                            cost_removed = round(prev_running_cost * sell_ratio, 4)
+                            new_running_cost = round(prev_running_cost - cost_removed, 4)
+                            if abs(new_running_cost) < QTY_ZERO_EPS:
+                                new_running_cost = 0.0
 
                     net_proceeds = round(gross_proceeds - fee, 4)
                     realized_pnl = round(net_proceeds - cost_removed, 4)

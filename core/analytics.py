@@ -178,9 +178,10 @@ def compute_xirr(
             break
 
     if lo is None:
+        last_flow = sum(amt for t_yr, amt in t_flows if abs(t_yr - t_max) <= 1e-12)
         f0 = _g(0.0)
         f_neg = _g(-u_max)
-        if math.isfinite(f0) and f0 < 0 and (not math.isfinite(f_neg) or f_neg < 0):
+        if last_flow > 0 and math.isfinite(f0) and f0 < 0 and (not math.isfinite(f_neg) or f_neg < 0):
             return -100.0
         return None
 
@@ -434,8 +435,8 @@ def compute_twr_and_risk(
     benchmark_ann_pct = None
     relative_spread_pct = None
 
-    if "Benchmark (%)" in df_history.columns and not df_history["Benchmark (%)"].dropna().empty:
-        bench_pct = df_history["Benchmark (%)"].ffill().bfill().astype(float)
+    if "Benchmark (%)" in df_hist.columns and not df_hist["Benchmark (%)"].dropna().empty:
+        bench_pct = df_hist["Benchmark (%)"].ffill().bfill().astype(float)
         if fx_s is not None and float(fx_s.iloc[0]) > 0:
             bench_wealth = (1.0 + (bench_pct / 100.0)) * (fx_s / float(fx_s.iloc[0]))
             bench_pct = (bench_wealth - 1.0) * 100.0

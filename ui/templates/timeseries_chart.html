@@ -373,7 +373,8 @@
         if (CONFIG.privacyMode && !ignorePrivacy) return '•••••';
         if (val === null || val === undefined || !Number.isFinite(val)) return '-';
         if (CONFIG.valueSuffix === '%') {
-          const sign = (signed && val > 1e-4) ? '+' : (val < -1e-4 ? '-' : '');
+          if (Math.abs(val) < 0.005) return '0.00%';
+          const sign = (signed && val > 0) ? '+' : (val < 0 ? '-' : '');
           return sign + Math.abs(val).toFixed(2) + '%';
         }
         const absVal = Math.abs(val);
@@ -498,7 +499,7 @@
         const targetKey = tKey || primaryData[primaryData.length - 1].time;
         if (oscCfg.type === 'rsi') {
           let val = rsiMap.get(targetKey);
-          if (val === undefined && oscCfg.data.length) {
+          if (!tKey && val === undefined && oscCfg.data.length) {
             val = oscCfg.data[oscCfg.data.length - 1].value;
           }
           if (val === undefined || !Number.isFinite(val)) {

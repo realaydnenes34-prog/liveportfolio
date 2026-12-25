@@ -264,11 +264,16 @@ def _build_display_df(
 
     prev_vals_usd: dict = {}
     prev_pxs_usd: dict = {}
+    prev_qtys: dict = {}
     daily_bases_usd: dict = {}
     today_flows_usd: dict = {}
     has_activity_flags: dict = {}
+    avg_cost_fallback_flags: dict = {}
+    exchange_todays: dict = {}
     for r_idx, r_data in df_out.iterrows():
         st_lbl = str(r_data.get("Status", ""))
+        avg_cost_fallback_flags[r_idx] = bool(r_data.get("_is_avg_cost_fallback", False))
+        exchange_todays[r_idx] = str(r_data.get("_exchange_today", "") or "").strip()
         if has_daily_meta:
             p_qty = float(r_data.get("_prev_qty", 0.0) or 0.0)
             p_px = float(r_data.get("_prev_price_usd", 0.0) or 0.0)
@@ -277,6 +282,7 @@ def _build_display_df(
             t_divs = float(r_data.get("_today_divs_usd", 0.0) or 0.0)
             prev_vals_usd[r_idx] = p_qty * p_px
             prev_pxs_usd[r_idx] = p_px
+            prev_qtys[r_idx] = p_qty
             daily_bases_usd[r_idx] = float(r_data.get("_daily_base_usd", 0.0) or 0.0)
             today_flows_usd[r_idx] = (t_buys, t_sells, t_divs)
             has_activity_flags[r_idx] = bool(r_data.get("_has_same_day_activity", False))
@@ -290,6 +296,7 @@ def _build_display_df(
                     r_data.get("Daily P/L", 0.0) or 0.0
                 )
             prev_vals_usd[r_idx] = p_val
+            prev_qtys[r_idx] = float(r_data.get("Quantity", 0.0) or 0.0)
             daily_bases_usd[r_idx] = p_val
             today_flows_usd[r_idx] = (0.0, 0.0, 0.0)
             has_activity_flags[r_idx] = False
@@ -329,15 +336,59 @@ def _build_display_df(
                 or (t_divs != 0.0)
             )
             if has_flow:
+                if (
+                    row_status == "CLOSED"
+                    and prev_qtys.get(r_idx, 0.0) > 1e-9
+                    and prev_pxs_usd.get(r_idx, 0.0) <= 0.0
+                    and t_buys <= 0.0
+                ):
+                    df_out.at[r_idx, "Daily P/L"] = 0.0
+                    continue
                 buys_try = t_buys * fx_mult
                 sells_try = t_sells * fx_mult
                 divs_try = t_divs * fx_mult
+                if (
+                    portfolio_transactions_try is not None
+                    and row_tkr in portfolio_transactions_try
+                ):
+                    today_s = exchange_todays.get(r_idx)
+                    if not today_s:
+                        from core.market_hours import get_exchange_today
+                        today_s = get_exchange_today(row_tkr).strftime("%Y-%m-%d")
+                    b_ex = s_ex = d_ex = 0.0
+                    matched_try_today = False
+                    for tx_tr in portfolio_transactions_try.get(row_tkr, []):
+                        if str(tx_tr.get("Date", "")).strip()[:10] < today_s:
+                            continue
+                        act_tr = str(tx_tr.get("Action", "")).strip().upper()
+                        if act_tr == "BUY":
+                            b_ex += abs(float(tx_tr.get("Total_Cost", 0.0) or 0.0))
+                            matched_try_today = True
+                        elif act_tr == "SELL":
+                            if tx_tr.get("Net_Proceeds") is not None:
+                                s_ex += float(tx_tr["Net_Proceeds"])
+                            else:
+                                s_ex += abs(float(tx_tr.get("Total_Cost", 0.0) or 0.0)) + float(
+                                    tx_tr.get("Realized_Profit", 0.0) or 0.0
+                                )
+                            matched_try_today = True
+                        elif act_tr == "DIVIDEND":
+                            d_ex += float(tx_tr.get("Dividend", 0.0) or 0.0)
+                            matched_try_today = True
+                        elif act_tr == "DRIP":
+                            matched_try_today = True
+                    if matched_try_today:
+                        buys_try, sells_try, divs_try = b_ex, s_ex, d_ex
                 daily_pnl_try = clean_zero(
                     (cur_val_try - prev_val_try) - buys_try + sells_try + divs_try
                 )
                 total_daily_base_disp += prev_val_try + buys_try
                 df_out.at[r_idx, "Daily P/L"] = daily_pnl_try
-                if row_status == "OPEN" and prev_pxs_usd.get(r_idx, 0.0) > 0.0:
+                if (
+                    row_status == "OPEN"
+                    and prev_pxs_usd.get(r_idx, 0.0) > 0.0
+                    and not avg_cost_fallback_flags.get(r_idx, False)
+                ):
                     prev_px_try = prev_pxs_usd[r_idx] * p_fx
                     cur_px_try = float(df_out.at[r_idx, "Current Price"])
                     df_out.at[r_idx, "Daily Change (%)"] = (

@@ -336,14 +336,21 @@ def render_tax_passive_tab(
                 "Dividends, DRIP & Cash Yield distributions",
             )
             if not df_passive.empty:
-                df_passive_plot = df_passive.copy()
+                df_passive_plot = (
+                    df_passive.groupby(["Month", "Income Type"], as_index=False)["Amount_Display"]
+                    .sum()
+                    .sort_values(["Month", "Income Type"], kind="mergesort")
+                    .reset_index(drop=True)
+                )
                 df_passive_plot["Display_Amount"] = df_passive_plot["Amount_Display"]
+                month_order = sorted(df_passive_plot["Month"].dropna().unique().tolist())
                 fig_pas = px.bar(
                     df_passive_plot,
                     x="Month",
                     y="Display_Amount",
                     color="Income Type",
                     barmode="stack",
+                    category_orders={"Month": month_order},
                     text_auto=False if privacy_mode else ".2f",
                     color_discrete_map={
                         "DRIP (Reinvested Shares)": "#00E676",

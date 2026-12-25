@@ -171,11 +171,14 @@ def normalize_store_data(raw: dict | None, *, strict: bool = False) -> dict:
 
     txs = raw.get("transactions")
     if isinstance(txs, dict):
-        cleaned_txs = {}
+        cleaned_txs: dict[str, list] = {}
         for k, v in txs.items():
             tkr = str(k).strip().upper()
             if tkr and isinstance(v, list):
-                cleaned_txs[tkr] = copy.deepcopy(v)
+                if tkr in cleaned_txs:
+                    cleaned_txs[tkr].extend(copy.deepcopy(v))
+                else:
+                    cleaned_txs[tkr] = copy.deepcopy(v)
         base["transactions"] = cleaned_txs
 
     cash = raw.get("cash_ledger")
@@ -192,7 +195,7 @@ def normalize_store_data(raw: dict | None, *, strict: bool = False) -> dict:
                 continue
             if not math.isfinite(fv) or fv < 0:
                 continue
-            cleaned_targets[str(k)] = fv
+            cleaned_targets[str(k)] = min(100.0, fv)
         if cleaned_targets:
             base["target_allocation"] = cleaned_targets
 
@@ -717,6 +720,7 @@ def update_cash_entry(
         return cash_ledger, ["Amount must be > 0 after rounding."]
     candidate = copy.deepcopy(cash_ledger)
     clean_entry = copy.deepcopy(updated_entry)
+    clean_entry["Date"] = str(clean_entry["Date"]).strip()
     clean_entry["Type"] = str(clean_entry["Type"]).strip().upper()
     clean_entry["Currency"] = str(clean_entry["Currency"]).strip().upper()
     clean_entry["Amount"] = rounded_amt
@@ -752,7 +756,17 @@ def validate_store_data(raw: dict | None) -> tuple[dict | None, list[str]]:
         if not isinstance(raw_txs, dict):
             struct_errs.append("'transactions' must be an object keyed by ticker.")
         else:
+            seen_norm_tkrs: dict[str, str] = {}
             for tkr, t_list in raw_txs.items():
+                norm_tkr = str(tkr).strip().upper()
+                if not norm_tkr:
+                    struct_errs.append("transactions contains an empty/whitespace ticker key.")
+                elif norm_tkr in seen_norm_tkrs:
+                    struct_errs.append(
+                        f"transactions contains duplicate ticker keys '{seen_norm_tkrs[norm_tkr]}' and '{tkr}' normalizing to '{norm_tkr}'."
+                    )
+                else:
+                    seen_norm_tkrs[norm_tkr] = str(tkr)
                 if not isinstance(t_list, list):
                     struct_errs.append(f"'{tkr}' transactions must be a list.")
                 elif any(not isinstance(item, dict) for item in t_list):
@@ -773,8 +787,8 @@ def validate_store_data(raw: dict | None) -> tuple[dict | None, list[str]]:
         for tk, tv in raw["target_allocation"].items():
             try:
                 tf = _strict_float_no_bool(tv)
-                if not math.isfinite(tf) or tf < 0:
-                    struct_errs.append(f"target_allocation['{tk}'] must be a finite number >= 0.")
+                if not math.isfinite(tf) or tf < 0 or tf > 100.0:
+                    struct_errs.append(f"target_allocation['{tk}'] must be a finite number between 0 and 100.")
             except (TypeError, ValueError):
                 struct_errs.append(f"target_allocation['{tk}'] must be numeric.")
 
@@ -840,6 +854,12 @@ def set_manual_price_override(
     tkr = str(ticker or "").strip().upper()
     if not tkr:
         return store_data
+    try:
+        pf = _strict_float_no_bool(price)
+    except (TypeError, ValueError):
+        return store_data
+    if not math.isfinite(pf) or pf <= 0:
+        return store_data
     def_ccy = default_manual_price_currency(tkr, store_data.get("asset_overrides"))
     ccy = str(price_currency or "").strip().upper()
     if ccy not in VALID_CURRENCIES:
@@ -847,7 +867,7 @@ def set_manual_price_override(
 
     manual_prices = store_data.setdefault("manual_prices", {})
     manual_prices[tkr] = {
-        "price": round(float(price), 6),
+        "price": round(pf, 6),
         "currency": ccy,
         "updated_at": str(updated_at or "").strip(),
     }
@@ -878,10 +898,6 @@ def set_manual_price_override(
             ov_upd = copy.deepcopy(existing_ov)
             ov_upd["is_manual"] = bool(ov_upd.pop("_prev_is_manual"))
             overrides[tkr] = ov_upd
-        else:
-            ov_upd = copy.deepcopy(existing_ov)
-            ov_upd["is_manual"] = False
-            overrides[tkr] = ov_upd
     return store_data
 
 
@@ -902,12 +918,11 @@ def remove_manual_price_override(store_data: dict, ticker: str) -> dict:
             ov["is_manual"] = bool(ov.pop("_prev_is_manual"))
             overrides[tkr] = ov
         elif (
-            tkr in ASSET_METADATA
-            and not ASSET_METADATA[tkr].get("is_manual", False)
+            ov.get("is_manual")
             and ov.get("asset_class") != "TEFAS Fund"
+            and tkr != "USD_NEMA"
+            and not ASSET_METADATA.get(tkr, {}).get("is_manual", False)
         ):
-            overrides.pop(tkr, None)
-        elif ov.get("asset_class") != "TEFAS Fund":
             ov["is_manual"] = False
             overrides[tkr] = ov
     return store_data
@@ -1066,7 +1081,7 @@ _HEADER_ALIASES = {
     "exchange_rate": "fx_rate",
     "gross_amount": "gross_amount",
     "amount": "gross_amount",
-    "total_cost": "gross_amount",
+    "total_cost": "total_cost",
     "tutar": "gross_amount",
     "alis_tutari": "gross_amount",
     "gross_proceeds": "gross_proceeds",
@@ -1263,6 +1278,9 @@ def parse_csv_transactions(
         gross_amt, err = _parse_opt_num(norm_row.get("gross_amount", ""), "Gross_Amount")
         if err:
             parse_errors.append(err)
+        total_cost_val, err = _parse_opt_num(norm_row.get("total_cost", ""), "Total_Cost")
+        if err:
+            parse_errors.append(err)
         gross_proc, err = _parse_opt_num(norm_row.get("gross_proceeds", ""), "Gross_Proceeds")
         if err:
             parse_errors.append(err)
@@ -1320,6 +1338,7 @@ def parse_csv_transactions(
 
         monetary_raws = [
             norm_row.get("gross_amount", ""),
+            norm_row.get("total_cost", ""),
             norm_row.get("gross_proceeds", ""),
             norm_row.get("dividend", ""),
             *fee_raws,
@@ -1339,13 +1358,20 @@ def parse_csv_transactions(
                 )
                 continue
         else:
+            if has_try_suffix and has_usd_suffix:
+                warnings.append(
+                    f"Row {row_num} ({ticker}): Mixed USD and TRY currency markers in the same row — skipped."
+                )
+                continue
             if has_try_suffix:
                 row_currency = "TRY"
             elif (
                 gross_amt is None
+                and total_cost_val is None
                 and gross_proc is None
                 and dividend is None
                 and try_amt is not None
+                and not has_usd_suffix
                 and action in ("BUY", "SELL", "DRIP", "DIVIDEND")
             ):
                 row_currency = "TRY"
@@ -1388,8 +1414,30 @@ def parse_csv_transactions(
                 continue
             fx_u = float(eff_fx_rate)
 
+            if fee_vals and fee_try_raw_sum is not None:
+                eff_fee_try = (
+                    min(fee_raw_sum, fee_try_raw_sum)
+                    if (fee_raw_sum < 0 or fee_try_raw_sum < 0)
+                    else (fee_raw_sum + fee_try_raw_sum)
+                )
+            elif fee_vals:
+                eff_fee_try = fee_raw_sum
+            elif fee_try_raw_sum is not None:
+                eff_fee_try = fee_try_raw_sum
+            else:
+                eff_fee_try = 0.0
+
             if action == "BUY":
-                prim_try = gross_amt if gross_amt is not None else try_amt
+                if gross_amt is not None:
+                    prim_try = gross_amt
+                elif total_cost_val is not None:
+                    prim_try = (
+                        total_cost_val
+                        if total_cost_val < 0
+                        else round(total_cost_val - max(0.0, eff_fee_try), 4)
+                    )
+                else:
+                    prim_try = try_amt
                 if prim_try is None:
                     tx["Gross_Amount"] = 0.0
                 elif prim_try < 0:
@@ -1398,11 +1446,14 @@ def parse_csv_transactions(
                     tx["Gross_Amount"] = round(prim_try / fx_u, 4)
                     tx["TRY_Amount"] = round(prim_try, 2)
             elif action == "SELL":
-                prim_try = (
-                    gross_proc
-                    if gross_proc is not None
-                    else (gross_amt if gross_amt is not None else try_amt)
-                )
+                if gross_proc is not None:
+                    prim_try = gross_proc
+                elif gross_amt is not None:
+                    prim_try = gross_amt
+                elif try_amt is not None:
+                    prim_try = abs(try_amt)
+                else:
+                    prim_try = None
                 if prim_try is None:
                     tx["Gross_Proceeds"] = 0.0
                 elif prim_try < 0:
@@ -1426,19 +1477,6 @@ def parse_csv_transactions(
                 if action == "DIVIDEND":
                     tx["Quantity"] = 0.0
 
-            if fee_vals and fee_try_raw_sum is not None:
-                eff_fee_try = (
-                    min(fee_raw_sum, fee_try_raw_sum)
-                    if (fee_raw_sum < 0 or fee_try_raw_sum < 0)
-                    else (fee_raw_sum + fee_try_raw_sum)
-                )
-            elif fee_vals:
-                eff_fee_try = fee_raw_sum
-            elif fee_try_raw_sum is not None:
-                eff_fee_try = fee_try_raw_sum
-            else:
-                eff_fee_try = 0.0
-
             if eff_fee_try < 0:
                 tx["Fee"] = eff_fee_try
                 tx["Fee_TRY"] = eff_fee_try
@@ -1459,7 +1497,16 @@ def parse_csv_transactions(
                 tx["TRY_Amount"] = abs(try_amt) if action == "SELL" else try_amt
 
             if action == "BUY":
-                tx["Gross_Amount"] = gross_amt if gross_amt is not None else 0.0
+                if gross_amt is not None:
+                    tx["Gross_Amount"] = gross_amt
+                elif total_cost_val is not None:
+                    tx["Gross_Amount"] = (
+                        total_cost_val
+                        if total_cost_val < 0
+                        else round(total_cost_val - max(0.0, fee_raw_sum), 4)
+                    )
+                else:
+                    tx["Gross_Amount"] = 0.0
             elif action == "SELL":
                 proc = gross_proc if gross_proc is not None else gross_amt
                 tx["Gross_Proceeds"] = proc if proc is not None else 0.0

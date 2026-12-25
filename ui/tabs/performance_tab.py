@@ -395,10 +395,22 @@ def render_performance_tab(
                 trades_df["Short"] = trades_df["ticker"].map(
                     lambda t: meta_map.get(t, {}).get("short", t)
                 )
-                trades_df["Label"] = [
+                base_labels = [
                     f"{row['Short']} ({row['date'][2:]})"
                     for _, row in trades_df.iterrows()
                 ]
+                lbl_totals: dict[str, int] = {}
+                for bl in base_labels:
+                    lbl_totals[bl] = lbl_totals.get(bl, 0) + 1
+                lbl_seen: dict[str, int] = {}
+                unique_labels: list[str] = []
+                for bl in base_labels:
+                    if lbl_totals[bl] > 1:
+                        lbl_seen[bl] = lbl_seen.get(bl, 0) + 1
+                        unique_labels.append(f"{bl} #{lbl_seen[bl]}")
+                    else:
+                        unique_labels.append(bl)
+                trades_df["Label"] = unique_labels
                 trades_df["PnL_Str"] = [
                     PRIVACY_MASK
                     if privacy_mode
@@ -537,7 +549,11 @@ def render_performance_tab(
         if not monthly_delta.empty:
             monthly_delta.iloc[0] = monthly_cum.iloc[0]
     else:
-        monthly_delta = pd.Series(dtype=float)
+        monthly_delta = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+
+    if monthly_delta.empty:
+        st.info("No monthly profit data available yet.")
+        return
 
     df_hm = pd.DataFrame(
         {
@@ -609,7 +625,12 @@ def render_performance_tab(
             np.vectorize(_short_cell)(np.nan_to_num(z_vals)),
         )
 
-    max_abs = max(abs(np.nanmin(z_vals)), abs(np.nanmax(z_vals)), 1.0)
+    finite_vals = z_vals[~np.isnan(z_vals)]
+    max_abs = (
+        max(abs(float(finite_vals.min())), abs(float(finite_vals.max())), 1.0)
+        if finite_vals.size > 0
+        else 1.0
+    )
     fig_hm = go.Figure(
         data=go.Heatmap(
             z=z_vals,
