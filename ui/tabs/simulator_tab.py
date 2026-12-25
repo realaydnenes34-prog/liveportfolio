@@ -249,7 +249,17 @@ def _render_add_trade_view(
                             key=f"tm_new_nav_{key_ns}_{active_ticker}",
                         )
                     )
-                cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 100.0
+                cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd, exists_in_port = (
+                    _resolve_existing_position_state(
+                        active_ticker, df, portfolio_transactions, fx_multiplier
+                    )
+                )
+                if not exists_in_port and cur_price_usd <= 0.0:
+                    cur_price_usd = 100.0
+                elif exists_in_port:
+                    st.caption(
+                        f"Existing portfolio ticker detected: **{active_ticker}** (current qty: `{cur_qty:.6f}`)."
+                    )
                 existing_raw: list[dict] = list(
                     store_data.get("transactions", {}).get(active_ticker, [])
                 )
@@ -259,36 +269,11 @@ def _render_add_trade_view(
             existing_raw = list(
                 store_data.get("transactions", {}).get(active_ticker, [])
             )
-            row_match = (
-                df[df["Ticker"] == active_ticker]
-                if (df is not None and not df.empty and "Ticker" in df.columns)
-                else pd.DataFrame()
-            )
-            if not row_match.empty:
-                r_data = row_match.iloc[0]
-                cur_qty = float(r_data["Quantity"])
-                tkr_txs = portfolio_transactions.get(active_ticker, [])
-                if tkr_txs and "Running_Cost" in tkr_txs[-1]:
-                    cur_cost_usd = float(tkr_txs[-1]["Running_Cost"] or 0.0)
-                    cur_avg_usd = float(tkr_txs[-1].get("Running_Avg_Cost", 0.0) or 0.0)
-                else:
-                    cur_cost_usd = (
-                        float(r_data["Total Cost"]) / fx_multiplier
-                        if fx_multiplier > 0
-                        else 0.0
-                    )
-                    cur_avg_usd = (
-                        float(r_data["Avg. Cost"]) / fx_multiplier
-                        if fx_multiplier > 0
-                        else 0.0
-                    )
-                cur_price_usd = (
-                    float(r_data["Current Price"]) / fx_multiplier
-                    if fx_multiplier > 0
-                    else 0.0
+            cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd, _ = (
+                _resolve_existing_position_state(
+                    active_ticker, df, portfolio_transactions, fx_multiplier
                 )
-            else:
-                cur_qty, cur_cost_usd, cur_avg_usd, cur_price_usd = 0.0, 0.0, 0.0, 0.0
+            )
 
         sim_date = st.date_input(
             "Trade Date", value=datetime.now(TZ_TR).date(), key=f"tm_date_{key_ns}"
@@ -370,10 +355,10 @@ def _render_add_trade_view(
             c1, c2, c3 = st.columns(3)
             sim_qty = c1.number_input(
                 "Shares / Units",
-                min_value=0.000001,
+                min_value=1e-9,
                 value=1.0,
                 step=0.1,
-                format="%.6f",
+                format="%.8f",
                 key=f"tm_buy_qty_{key_ns}",
             )
             default_gross_disp = round(
@@ -472,18 +457,20 @@ def _render_add_trade_view(
                     if privacy_mode:
                         sim_qty = st.number_input(
                             "Shares to Sell",
-                            min_value=0.000001,
+                            min_value=1e-9,
                             value=1.0,
-                            format="%.6f",
+                            format="%.8f",
                             key=f"tm_sell_qty_priv_{key_ns}",
                         )
                     else:
+                        sell_min = 1e-9 if avail_as_of < 1e-4 else 1e-6
+                        sell_fmt = "%.8f" if avail_as_of < 1e-4 else "%.6f"
                         sim_qty = st.number_input(
                             "Shares to Sell",
-                            min_value=0.000001,
-                            max_value=float(avail_as_of),
+                            min_value=sell_min,
+                            max_value=max(sell_min, float(avail_as_of)),
                             value=float(avail_as_of),
-                            format="%.6f",
+                            format=sell_fmt,
                             key=f"tm_sell_qty_{key_ns}",
                         )
                     sell_pct = (sim_qty / avail_as_of) * 100.0
@@ -493,9 +480,9 @@ def _render_add_trade_view(
                 )
                 sim_qty = st.number_input(
                     "Shares Sold",
-                    min_value=0.000001,
+                    min_value=1e-9,
                     value=1.0,
-                    format="%.6f",
+                    format="%.8f",
                     key=f"tm_sell_qty_empty_{key_ns}",
                 )
                 sell_pct = 100.0
@@ -752,6 +739,8 @@ def _render_add_trade_view(
                 tx_payload["TRY_Amount"] = round(float(sim_div_inp), 2)
                 if sim_fee_inp > 0:
                     tx_payload["Fee_TRY"] = round(float(sim_fee_inp), 2)
+            if sim_fee_usd > 0 or (is_try_input and sim_fee_inp > 0):
+                tx_payload["Fee_Type"] = "Withholding Tax"
 
         cand_cash_entry = None
         if tx_payload["Action"] in ("BUY", "SELL", "DIVIDEND"):
@@ -1014,12 +1003,15 @@ def _render_edit_delete_trade_view(
                 key=f"tm_ed_qty_zero_{form_ns}",
             )
         else:
+            raw_ed_qty = abs(float(cur_tx.get("Quantity", 1.0) or 1.0))
+            ed_min_q = 1e-9 if raw_ed_qty < 1e-4 else 1e-6
+            ed_fmt_q = "%.8f" if raw_ed_qty < 1e-4 else "%.6f"
             ed_qty = r4.number_input(
                 "Quantity / Units",
-                min_value=0.000001,
-                value=max(0.000001, abs(float(cur_tx.get("Quantity", 1.0) or 1.0))),
+                min_value=ed_min_q,
+                value=max(ed_min_q, raw_ed_qty),
                 step=0.1,
-                format="%.6f",
+                format=ed_fmt_q,
                 key=f"tm_ed_qty_{form_ns}",
             )
 
@@ -1103,23 +1095,66 @@ def _render_edit_delete_trade_view(
             key=f"tm_ed_note_{form_ns}",
         ).strip()
 
+        ed_fx_rate = safe_spot_fx
+        ed_sync_try = False
+        if ed_action != "SPLIT":
+            base_usd_ref = ed_gross if ed_action in ("BUY", "SELL") else ed_div
+            implied_fx = (
+                abs(float(raw_try_val)) / float(base_usd_ref)
+                if (raw_try_val is not None and abs(float(raw_try_val)) > 0 and float(base_usd_ref) > 0)
+                else safe_spot_fx
+            )
+            fx_col, sync_col = st.columns([1.0, 1.4])
+            ed_fx_rate = float(
+                fx_col.number_input(
+                    "Edit FX Rate (USD/TRY)",
+                    min_value=0.0001,
+                    value=round(max(0.0001, implied_fx), 4),
+                    step=0.1,
+                    format="%.4f",
+                    key=f"tm_ed_fx_{form_ns}",
+                )
+            )
+            ed_sync_try = bool(
+                sync_col.checkbox(
+                    "Recalculate USD amount & fee from TRY using FX Rate",
+                    value=False,
+                    key=f"tm_ed_sync_try_{form_ns}",
+                )
+            )
+
         if st.form_submit_button("Save Transaction Edit", type="primary", use_container_width=True):
+            resolved_fee = (
+                0.0
+                if ed_action == "SPLIT"
+                else (
+                    _resolve_edit_usd_from_try(ed_fee_try, ed_fx_rate, ed_fee, ed_sync_try)
+                    if (ed_sync_try and float(ed_fee_try or 0.0) > 0)
+                    else round(float(ed_fee), 4)
+                )
+            )
             updated_tx = {
                 "Date": ed_date.strftime("%Y-%m-%d"),
                 "Action": ed_action,
                 "Quantity": 0.0 if ed_action == "SPLIT" else round(float(ed_qty), 8),
-                "Fee": 0.0 if ed_action == "SPLIT" else round(float(ed_fee), 4),
+                "Fee": resolved_fee,
                 "Note": ed_note or f"{ed_action.title()} Order",
             }
             if ed_action == "BUY":
-                updated_tx["Gross_Amount"] = round(float(ed_gross), 4)
+                updated_tx["Gross_Amount"] = _resolve_edit_usd_from_try(
+                    ed_try_amt, ed_fx_rate, ed_gross, ed_sync_try
+                )
             elif ed_action == "SELL":
-                updated_tx["Gross_Proceeds"] = round(float(ed_gross), 4)
+                updated_tx["Gross_Proceeds"] = _resolve_edit_usd_from_try(
+                    ed_try_amt, ed_fx_rate, ed_gross, ed_sync_try
+                )
             elif ed_action == "SPLIT":
                 updated_tx["Ratio"] = round(float(ed_ratio), 6)
                 updated_tx["Note"] = ed_note or f"Stock Split / Bedelsiz ({float(ed_ratio):g}x)"
             else:
-                updated_tx["Dividend"] = round(float(ed_div), 4)
+                updated_tx["Dividend"] = _resolve_edit_usd_from_try(
+                    ed_try_amt, ed_fx_rate, ed_div, ed_sync_try
+                )
 
             if ed_fee_type and ed_action != "SPLIT":
                 updated_tx["Fee_Type"] = ed_fee_type

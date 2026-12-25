@@ -10,7 +10,7 @@ from config.settings import (
     NON_YF_TICKERS,
     TA_SUPPORTED_TICKERS,
 )
-from core.accounting import clean_zero, run_try_accounting_engine
+from core.accounting import QTY_ZERO_EPS, clean_zero, run_try_accounting_engine
 from core.analytics import build_ta_trade_markers
 from core.formatters import PRIVACY_MASK, apply_table_styles, style_pnl_cells, style_tx_type
 from core.indicators import (
@@ -230,9 +230,9 @@ def render_technical_tab(
         ta_full = ta_full[~ta_full.index.duplicated(keep="last")].sort_index()
 
         # Fundamentals & Snapshot Strip
-        fundamentals = fetch_instrument_fundamentals(selected_ta_ticker)
-        fund_ccy = str(fundamentals.get("currency") or "").upper()
         used_tefas = is_tefas_ta or (ta_full.attrs.get("source") == "TEFAS")
+        fundamentals = fetch_instrument_fundamentals(selected_ta_ticker, is_tefas=used_tefas)
+        fund_ccy = str(fundamentals.get("currency") or "").upper()
         safe_fx_mult = float(fx_multiplier) if (fx_multiplier and math.isfinite(float(fx_multiplier)) and float(fx_multiplier) > 0) else 1.0
         safe_usd_try = (
             float(usd_try_rate)
@@ -623,7 +623,7 @@ def render_technical_tab(
                     else:
                         act_lbl = act
 
-                    qty_v = clean_zero(float(tx.get("Quantity", 0.0)))
+                    qty_v = clean_zero(float(tx.get("Quantity", 0.0)), eps=QTY_ZERO_EPS)
                     avg_v = clean_zero(
                         float(tx.get("Running_Avg_Cost", 0.0)) * log_mult
                     )

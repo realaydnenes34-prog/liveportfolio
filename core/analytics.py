@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 
 from config.settings import RISK_FREE_RATE, RISK_FREE_RATE_TRY
+from core.accounting import QTY_ZERO_EPS
 
 
 def compute_xirr(
@@ -37,7 +38,9 @@ def compute_xirr(
     by_day: dict[date, float] = {}
     max_tx_dt: date | None = None
 
-    for _ticker, txs in portfolio_transactions.items():
+    for ticker, txs in portfolio_transactions.items():
+        if str(ticker).strip().upper() == "USD_NEMA":
+            continue
         for tx in txs:
             dt = datetime.strptime(str(tx["Date"]).strip(), "%Y-%m-%d").date()
             if max_tx_dt is None or dt > max_tx_dt:
@@ -175,6 +178,10 @@ def compute_xirr(
             break
 
     if lo is None:
+        f0 = _g(0.0)
+        f_neg = _g(-u_max)
+        if math.isfinite(f0) and f0 < 0 and (not math.isfinite(f_neg) or f_neg < 0):
+            return -100.0
         return None
 
     for _ in range(100):
@@ -233,7 +240,12 @@ def compute_twr_and_risk(
     if df_history is None or df_history.empty:
         return {"series": pd.DataFrame(), "metrics": empty_metrics}
 
-    idx = df_history.index
+    idx = pd.DatetimeIndex(df_history.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    idx = idx.normalize()
+    df_hist = df_history.copy()
+    df_hist.index = idx
     daily_buys = pd.Series(0.0, index=idx)
     daily_net_cf = pd.Series(0.0, index=idx)
     nema_daily_div = pd.Series(0.0, index=idx)
@@ -280,14 +292,14 @@ def compute_twr_and_risk(
                 daily_net_cf.iloc[pos] -= float(tx.get("Dividend", 0.0) or 0.0)
             # DRIP and SPLIT remain internal portfolio movements (not external cash flows)
 
-    total_net = df_history["Total_Net_Profit"].astype(float)
+    total_net = df_hist["Total_Net_Profit"].astype(float)
     delta_pnl = total_net.diff()
     delta_pnl.iloc[0] = total_net.iloc[0]
     delta_pnl = delta_pnl.fillna(0.0) - nema_daily_div
 
     cap_base_eps = 1e-4
-    prev_val = df_history["Active_Value"].astype(float).shift(1).fillna(0.0)
-    active_cost = df_history["Active_Cost"].astype(float)
+    prev_val = df_hist["Active_Value"].astype(float).shift(1).fillna(0.0)
+    active_cost = df_hist["Active_Cost"].astype(float)
     net_inflow = np.maximum(daily_net_cf.to_numpy(), 0.0)
     flow_base = np.maximum(prev_val.to_numpy() + net_inflow, daily_buys.to_numpy())
     cap_base = np.where(
@@ -309,11 +321,11 @@ def compute_twr_and_risk(
     r = np.clip(np.where(np.isfinite(raw_r), raw_r, 0.0), -0.9999, 100.0)
 
     active_mask = cap_base >= cap_base_eps
-    has_prev_exposure = prev_val.to_numpy() >= 1e-6
-    use_try = c_mode == "TRY" and "USDTRY" in df_history.columns
+    has_prev_exposure = prev_val.to_numpy() >= cap_base_eps
+    use_try = c_mode == "TRY" and "USDTRY" in df_hist.columns
     fx_s = None
     if use_try:
-        cand_fx = pd.to_numeric(df_history["USDTRY"], errors="coerce")
+        cand_fx = pd.to_numeric(df_hist["USDTRY"], errors="coerce")
         cand_fx = cand_fx.where(cand_fx > 0, np.nan).ffill().bfill()
         if not cand_fx.isna().any() and len(cand_fx) == len(idx):
             fx_s = cand_fx.astype(float)
@@ -324,10 +336,12 @@ def compute_twr_and_risk(
                 np.where(active_mask, r, 0.0),
             )
             r = np.clip(np.where(np.isfinite(r_try), r_try, 0.0), -0.9999, 100.0)
+    if c_mode == "TRY" and fx_s is None and risk_free_rate is None:
+        eff_rf = RISK_FREE_RATE
 
     wealth = pd.Series(1.0 + r, index=idx).cumprod()
     twr_pct = (wealth - 1.0) * 100.0
-    running_peak = wealth.cummax()
+    running_peak = np.maximum(wealth.cummax(), 1.0)
     drawdown_pct = ((wealth / running_peak) - 1.0) * 100.0
 
     return_mask = active_mask.copy()
@@ -352,13 +366,13 @@ def compute_twr_and_risk(
     current_dd_pct = float(drawdown_pct.iloc[-1])
     trough_date = drawdown_pct.idxmin()
     peak_slice = wealth.loc[:trough_date]
-    peak_date = peak_slice.idxmax()
+    peak_level = float(running_peak.loc[trough_date])
+    peak_date = peak_slice.idxmax() if float(peak_slice.max()) >= peak_level - 1e-9 else idx[0]
 
     recovery_date = None
     recovery_days = None
     if max_dd_pct < -1e-6:
         post_trough = wealth.loc[trough_date:].iloc[1:]
-        peak_level = float(wealth.loc[peak_date])
         rec_hits = post_trough[post_trough >= peak_level - 1e-9]
         if not rec_hits.empty:
             recovery_date = rec_hits.index[0]
@@ -512,8 +526,8 @@ def compute_trade_scorecard(
             if action in ("BUY", "DRIP") and first_buy_dt is None:
                 first_buy_dt = dt
             elif action == "SELL":
-                cost_removed = abs(float(tx.get("Total_Cost", 0.0)))
-                pnl_usd = float(tx.get("Realized_Profit", 0.0))
+                cost_removed = abs(float(tx.get("Total_Cost") or 0.0))
+                pnl_usd = float(tx.get("Realized_Profit") or 0.0)
                 roi_pct = (pnl_usd / cost_removed * 100.0) if cost_removed > 0 else 0.0
                 hold_days = (dt - first_buy_dt).days if first_buy_dt is not None else 0
                 trades.append(
@@ -525,10 +539,10 @@ def compute_trade_scorecard(
                         "cost_removed_usd": cost_removed,
                         "roi_pct": roi_pct,
                         "holding_days": max(0, hold_days),
-                        "sell_ratio_pct": float(tx.get("Sell_Ratio_Pct", 100.0)),
+                        "sell_ratio_pct": float(tx.get("Sell_Ratio_Pct") if tx.get("Sell_Ratio_Pct") is not None else 100.0),
                     }
                 )
-                if float(tx.get("Running_Qty", 0.0)) <= 1e-6:
+                if float(tx.get("Running_Qty") or 0.0) <= QTY_ZERO_EPS:
                     first_buy_dt = None
 
     total_sells = len(trades)

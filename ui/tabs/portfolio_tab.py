@@ -318,6 +318,10 @@ def render_portfolio_tab(
                 "Total Net Return",
                 "Total ROI (%)",
             ]
+            _has_micro_qty = any(
+                0.0 < abs(float(q or 0.0)) < 1e-4
+                for q in df["Quantity"].tolist()
+            ) if not df.empty else False
             col_cfg = {
                 "Asset": st.column_config.TextColumn("Asset"),
                 "Asset Class": st.column_config.TextColumn("Class"),
@@ -326,7 +330,9 @@ def render_portfolio_tab(
                     "Weight", format="%.1f%%", min_value=0.0, max_value=100.0
                 ),
                 "Sparkline": st.column_config.LineChartColumn("30D Trend"),
-                "Quantity": st.column_config.NumberColumn("Quantity", format="%.4f"),
+                "Quantity": st.column_config.NumberColumn(
+                    "Quantity", format="%.8f" if _has_micro_qty else "%.4f"
+                ),
                 "Avg. Cost": st.column_config.NumberColumn(
                     f"Avg. Cost ({curr_symbol})", format=f"{curr_symbol}%.2f"
                 ),

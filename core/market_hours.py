@@ -55,13 +55,10 @@ def get_us_market_holidays(year: int) -> set[date]:
     """Return full-day NYSE/NASDAQ holidays for a given calendar year."""
     holidays: set[date] = set()
 
-    # New Year's Day (Jan 1, observed; if next Jan 1 falls on Saturday, Dec 31 is observed)
+    # New Year's Day (Jan 1, observed; per NYSE Rule 7.2, Fri Dec 31 is NOT closed when Jan 1 falls on Saturday)
     ny_obs = _observed(date(year, 1, 1))
     if ny_obs.year == year:
         holidays.add(ny_obs)
-    next_ny_obs = _observed(date(year + 1, 1, 1))
-    if next_ny_obs.year == year:
-        holidays.add(next_ny_obs)
 
     # Martin Luther King Jr. Day (3rd Monday in January)
     holidays.add(_nth_weekday(year, 1, 0, 3))
@@ -215,7 +212,11 @@ def is_market_active_for_ticker(
     return statuses.get("US", {}).get("state") in ("open", "extended")
 
 
-def get_exchange_today(ticker: str, now_utc: datetime | None = None) -> date:
+def get_exchange_today(
+    ticker: str,
+    now_utc: datetime | None = None,
+    is_tefas: bool = False,
+) -> date:
     """Return the current calendar date on the exchange/venue where ticker trades."""
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
@@ -225,7 +226,7 @@ def get_exchange_today(ticker: str, now_utc: datetime | None = None) -> date:
         now_utc = now_utc.astimezone(timezone.utc)
 
     tkr = str(ticker or "").strip().upper()
-    if tkr.endswith(".IS"):
+    if tkr.endswith(".IS") or is_tefas:
         return now_utc.astimezone(_get_tz("Europe/Istanbul", 3)).date()
     if "=X" in tkr or tkr.endswith("-USD"):
         return now_utc.date()

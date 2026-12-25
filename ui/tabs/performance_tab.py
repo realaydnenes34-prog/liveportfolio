@@ -351,7 +351,7 @@ def render_performance_tab(
                     '<div class="scorecard-panel">',
                     '<div class="chart-card-titles">',
                     '<div class="chart-card-title">REALIZED TRADE EXECUTION SCORECARD</div>',
-                    f'<div class="chart-card-sub">{scorecard["total_sells"]} sell executions ({scorecard["wins"]} wins, {scorecard["losses"]} losses)</div>',
+                    f'<div class="chart-card-sub">{scorecard["total_sells"]} sell executions ({scorecard["wins"]} wins, {scorecard["losses"]} losses{f", {be_cnt} breakeven" if be_cnt > 0 else ""})</div>',
                     "</div>",
                     '<div class="trade-hl-row">',
                     '<div class="trade-hl-left"><span class="trade-hl-kicker">Best Realized Trade</span>'

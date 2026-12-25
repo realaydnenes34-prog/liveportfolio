@@ -9,7 +9,7 @@ import pandas as pd
 
 from config.settings import ASSET_NAMES, DEFAULT_USD_TRY_FALLBACK, TZ_TR
 from core.accounting import QTY_ZERO_EPS, clean_zero
-from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money
+from core.formatters import PRIVACY_MASK, fmt_currency, fmt_money, fmt_qty
 
 
 def _safe_num(val, default: float = 0.0) -> float:
@@ -23,12 +23,12 @@ def _safe_num(val, default: float = 0.0) -> float:
 
 
 _PDF_REPLACEMENTS = {
+    "•••••": "*****",
     "₺": "TRY ",
     "•": "-",
     "—": "-",
     "–": "-",
     "→": "->",
-    "•••••": "*****",
     "×": "x",
     "∞": "INF",
     "ğ": "g",
@@ -183,16 +183,18 @@ def generate_excel_report(
     total_div = float(df["Dividends"].sum()) if has_df else 0.0
     total_net = float(df["Total Net Return"].sum()) if has_df else 0.0
     total_fees = float(df["Fees & Tax"].sum()) if has_df else 0.0
-    idle_cash_disp = (
-        float(
-            cash_summary.get(
-                "total_cash_try",
-                _safe_num(cash_summary.get("total_cash_usd"), 0.0) * fx_multiplier,
-            )
-        )
-        if curr_symbol == "₺"
-        else _safe_num(cash_summary.get("total_cash_usd"), 0.0) * fx_multiplier
-    )
+    if curr_symbol == "₺":
+        raw_try_cash = cash_summary.get("total_cash_try")
+        if (
+            raw_try_cash is not None
+            and not isinstance(raw_try_cash, bool)
+            and math.isfinite(_safe_num(raw_try_cash, float("nan")))
+        ):
+            idle_cash_disp = _safe_num(raw_try_cash, 0.0)
+        else:
+            idle_cash_disp = _safe_num(cash_summary.get("total_cash_usd"), 0.0) * _safe_num(fx_multiplier, 1.0)
+    else:
+        idle_cash_disp = _safe_num(cash_summary.get("total_cash_usd"), 0.0) * _safe_num(fx_multiplier, 1.0)
 
     # 1. Executive Summary
     ws_sum = wb.active
@@ -353,6 +355,26 @@ def generate_excel_report(
             if raw_act == "SPLIT"
             else tx.get("Action", "")
         )
+        f_usd = _safe_num(tx.get("Fee"), 0.0)
+        f_try_val = _safe_num(tx.get("Fee_TRY"), 0.0)
+        eff_fx_row = _safe_num(usd_try_rate, DEFAULT_USD_TRY_FALLBACK)
+        if eff_fx_row <= 0:
+            eff_fx_row = DEFAULT_USD_TRY_FALLBACK
+        if curr_symbol == "₺":
+            if src_tx is not None:
+                fee_disp = _safe_num(src_tx.get("Fee"), 0.0)
+            elif f_try_val > 0:
+                fee_disp = f_try_val
+            else:
+                fee_disp = f_usd * disp_mult
+        else:
+            if f_usd > 0:
+                fee_disp = f_usd
+            elif f_try_val > 0:
+                fee_disp = f_try_val / eff_fx_row
+            else:
+                fee_disp = 0.0
+        fee_out = round(fee_disp, 4) if 0 < fee_disp < 0.01 else clean_zero(fee_disp)
         ws_tx.append(
             [
                 str(tx.get("Date", "")),
@@ -362,7 +384,7 @@ def generate_excel_report(
                 PRIVACY_MASK if privacy_mode else clean_zero(tx.get("Quantity", 0.0), eps=QTY_ZERO_EPS),
                 PRIVACY_MASK if privacy_mode else clean_zero(_safe_num(src.get("Total_Cost"), 0.0) * disp_mult),
                 PRIVACY_MASK if privacy_mode else clean_zero(_safe_num(src.get("Running_Avg_Cost"), 0.0) * disp_mult),
-                PRIVACY_MASK if privacy_mode else clean_zero(_safe_num(src.get("Fee"), 0.0) * disp_mult),
+                PRIVACY_MASK if privacy_mode else fee_out,
                 PRIVACY_MASK if privacy_mode else clean_zero(_safe_num(src.get("Realized_Profit"), 0.0) * disp_mult),
                 PRIVACY_MASK if privacy_mode else clean_zero(_safe_num(src.get("Dividend"), 0.0) * disp_mult),
                 PRIVACY_MASK if privacy_mode else (abs(try_amt_val) if try_amt_val is not None else "-"),
@@ -462,16 +484,18 @@ def generate_pdf_statement(
     total_realized = float(df["Realized P/L"].sum()) if has_df else 0.0
     total_div = float(df["Dividends"].sum()) if has_df else 0.0
     total_net = float(df["Total Net Return"].sum()) if has_df else 0.0
-    idle_cash_disp = (
-        float(
-            cash_summary.get(
-                "total_cash_try",
-                _safe_num(cash_summary.get("total_cash_usd"), 0.0) * fx_multiplier,
-            )
-        )
-        if curr_symbol == "₺"
-        else _safe_num(cash_summary.get("total_cash_usd"), 0.0) * fx_multiplier
-    )
+    if curr_symbol == "₺":
+        raw_try_cash = cash_summary.get("total_cash_try")
+        if (
+            raw_try_cash is not None
+            and not isinstance(raw_try_cash, bool)
+            and math.isfinite(_safe_num(raw_try_cash, float("nan")))
+        ):
+            idle_cash_disp = _safe_num(raw_try_cash, 0.0)
+        else:
+            idle_cash_disp = _safe_num(cash_summary.get("total_cash_usd"), 0.0) * _safe_num(fx_multiplier, 1.0)
+    else:
+        idle_cash_disp = _safe_num(cash_summary.get("total_cash_usd"), 0.0) * _safe_num(fx_multiplier, 1.0)
 
     _section_title("1. ACCOUNT & RISK SUMMARY")
     pf_val = float(scorecard.get("profit_factor", 0.0) or 0.0)
@@ -524,7 +548,7 @@ def generate_pdf_statement(
         for _, row in df.iterrows():
             asset_short = _pdf_safe(str(row["Asset"]))[:34]
             status_txt = _pdf_safe(row["Status"])
-            qty_txt = PRIVACY_MASK if privacy_mode else f"{float(row['Quantity']):,.4f}"
+            qty_txt = fmt_qty(float(row["Quantity"]), privacy_mode=privacy_mode)
             val_txt = _pdf_safe(fmt_money(float(row["Current Value"]), curr_symbol, privacy_mode))
             net_txt = _pdf_safe(fmt_currency(float(row["Total Net Return"]), curr_symbol, privacy_mode))
             roi_txt = f"{float(row['Total ROI (%)']):+.1f}%"

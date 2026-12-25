@@ -31,6 +31,12 @@ def fmt_qty(val: float, privacy_mode: bool = False, decimals: int = 4) -> str:
     if privacy_mode:
         return PRIVACY_MASK
     fval = float(val)
+    if not math.isfinite(fval) or abs(fval) < 5e-9:
+        fval = 0.0
+    if decimals <= 0:
+        if 0.0 < abs(fval) < 1.0:
+            return f"{fval:,.8f}".rstrip("0").rstrip(".")
+        return f"{fval:,.0f}"
     if 0.0 < abs(fval) < (10.0 ** (-decimals)):
         s = f"{fval:,.8f}".rstrip("0")
         int_part, _, frac_part = s.partition(".")

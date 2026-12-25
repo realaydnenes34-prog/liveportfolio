@@ -334,11 +334,15 @@ def fetch_portfolio_data(
             total_cost_all_tx = 0.0
 
         # Track end-of-prior-day quantity & same-day cash flows for accurate intraday Daily P/L
-        today_str = get_exchange_today(ticker).strftime("%Y-%m-%d")
+        is_tefas_asset = is_tefas_ticker(ticker, meta)
+        today_str = get_exchange_today(ticker, is_tefas=is_tefas_asset).strftime("%Y-%m-%d")
         prev_qty = 0.0
+        prev_cost_usd = 0.0
         today_buys_usd = 0.0
         today_sells_usd = 0.0
         today_divs_usd = 0.0
+        has_today_trade = False
+        has_today_drip = False
         for tx in txs:
             tx_dt_str = str(tx.get("Date", "")).strip()[:10]
             tx_act = str(tx.get("Action", "")).strip().upper()
@@ -346,15 +350,22 @@ def fetch_portfolio_data(
             if tx_dt_str < today_str:
                 if "Running_Qty" in tx:
                     prev_qty = float(tx.get("Running_Qty", 0.0) or 0.0)
+                    prev_cost_usd = float(tx.get("Running_Cost", 0.0) or 0.0)
                 elif tx_act == "SPLIT":
                     sp_r = float(tx.get("Ratio", 1.0) or 1.0)
                     if sp_r > 0:
                         prev_qty *= sp_r
                 else:
                     prev_qty += tx_q
-            elif tx_dt_str == today_str:
+                    if tx_act in ("BUY", "DRIP", "SELL"):
+                        prev_cost_usd = max(0.0, prev_cost_usd + float(tx.get("Total_Cost", 0.0) or 0.0))
+                if abs(prev_qty) <= QTY_ZERO_EPS:
+                    prev_qty = 0.0
+                    prev_cost_usd = 0.0
+            else:
                 if tx_act == "BUY":
                     today_buys_usd += abs(float(tx.get("Total_Cost", 0.0) or 0.0))
+                    has_today_trade = True
                 elif tx_act == "SELL":
                     if tx.get("Net_Proceeds") is not None:
                         today_sells_usd += float(tx["Net_Proceeds"])
@@ -362,15 +373,27 @@ def fetch_portfolio_data(
                         today_sells_usd += abs(float(tx.get("Total_Cost", 0.0) or 0.0)) + float(
                             tx.get("Realized_Profit", 0.0) or 0.0
                         )
+                    has_today_trade = True
                 elif tx_act == "DIVIDEND":
                     today_divs_usd += float(tx.get("Dividend", 0.0) or 0.0)
+                    has_today_trade = True
+                elif tx_act == "DRIP":
+                    has_today_drip = True
+                    has_today_trade = True
                 elif tx_act == "SPLIT":
                     sp_r = float(tx.get("Ratio", 1.0) or 1.0)
                     if sp_r > 0:
                         prev_qty *= sp_r
         if abs(prev_qty) <= QTY_ZERO_EPS:
             prev_qty = 0.0
-        has_same_day_activity = (today_buys_usd > 0) or (today_sells_usd > 0) or (today_divs_usd > 0)
+            prev_cost_usd = 0.0
+        has_same_day_activity = (
+            has_today_trade
+            or has_today_drip
+            or (today_buys_usd > 0)
+            or (today_sells_usd != 0)
+            or (today_divs_usd != 0)
+        )
 
         tx_summaries[ticker] = {
             "total_quantity": total_quantity,
@@ -382,6 +405,7 @@ def fetch_portfolio_data(
             "cash_dividends": cash_dividends,
             "is_closed": is_closed,
             "prev_qty": prev_qty,
+            "prev_cost_usd": prev_cost_usd,
             "today_buys_usd": today_buys_usd,
             "today_sells_usd": today_sells_usd,
             "today_divs_usd": today_divs_usd,
@@ -389,9 +413,9 @@ def fetch_portfolio_data(
         }
         is_manual_asset = ticker in NON_YF_TICKERS or bool(meta.get("is_manual", False))
         has_manual_override = _manual_price_value(manual_prices_map, ticker) > 0
-        needs_quote = (not is_closed) or (prev_qty > QTY_ZERO_EPS and today_sells_usd > 0)
+        needs_quote = (not is_closed) or (prev_qty > QTY_ZERO_EPS and has_same_day_activity)
         if needs_quote and not has_manual_override:
-            if is_tefas_ticker(ticker, meta):
+            if is_tefas_asset:
                 open_tefas_tickers.append(ticker)
             elif not is_manual_asset:
                 open_yf_tickers.append(ticker)
@@ -565,13 +589,21 @@ def fetch_portfolio_data(
                 closed_daily_pnl = 0.0
                 closed_daily_base = 0.0
                 closed_prev_px = 0.0
+                prev_cost_usd = float(s.get("prev_cost_usd", 0.0) or 0.0)
                 if ticker != "USD_NEMA" and has_same_day_activity:
-                    closed_prev_px = _resolve_prev_price_usd() if prev_qty > QTY_ZERO_EPS else 0.0
-                    prev_eod_val = prev_qty * closed_prev_px
-                    closed_daily_pnl = clean_zero(
-                        (0.0 - prev_eod_val) - today_buys_usd + today_sells_usd + today_divs_usd
-                    )
-                    closed_daily_base = prev_eod_val + today_buys_usd
+                    if prev_qty > QTY_ZERO_EPS:
+                        closed_prev_px = _resolve_prev_price_usd()
+                        if closed_prev_px <= 0.0 and prev_cost_usd > 0.0:
+                            closed_prev_px = prev_cost_usd / prev_qty
+                    if prev_qty > QTY_ZERO_EPS and closed_prev_px <= 0.0 and today_buys_usd <= 0.0:
+                        closed_daily_pnl = 0.0
+                        closed_daily_base = 0.0
+                    else:
+                        prev_eod_val = prev_qty * closed_prev_px
+                        closed_daily_pnl = clean_zero(
+                            (0.0 - prev_eod_val) - today_buys_usd + today_sells_usd + today_divs_usd
+                        )
+                        closed_daily_base = prev_eod_val + today_buys_usd
                 results.append(
                     {
                         "Ticker": ticker,
@@ -590,6 +622,7 @@ def fetch_portfolio_data(
                         "_today_sells_usd": float(today_sells_usd),
                         "_today_divs_usd": float(today_divs_usd),
                         "_daily_base_usd": float(closed_daily_base),
+                        "_has_same_day_activity": bool(has_same_day_activity),
                         "Total Cost": 0.0,
                         "Current Value": 0.0,
                         "Unrealized P/L": 0.0,
@@ -782,6 +815,7 @@ def fetch_portfolio_data(
                     "_today_sells_usd": float(today_sells_usd),
                     "_today_divs_usd": float(today_divs_usd),
                     "_daily_base_usd": float(daily_base_usd),
+                    "_has_same_day_activity": bool(has_same_day_activity),
                     "Total Cost": clean_zero(total_cost_all_tx),
                     "Current Value": current_value,
                     "Unrealized P/L": pnl_amount,
@@ -919,6 +953,7 @@ def fetch_historical_chart_data(
         if t != "USD_NEMA"
         and t not in NON_YF_TICKERS
         and not bool(ticker_metas[t].get("is_manual", False))
+        and not is_tefas_ticker(t, ticker_metas[t])
     ]
     batch_syms = ["USDTRY=X"] + yf_tickers
     if benchmark_ticker:
@@ -1047,7 +1082,7 @@ def fetch_historical_chart_data(
         has_manual_override = manual_val > 0
 
         fetched_yf = False
-        closes = None if is_manual_asset else yf_histories.get(ticker)
+        closes = None if (is_manual_asset or is_tefas_ticker(ticker, t_meta)) else yf_histories.get(ticker)
         if closes is not None and not closes.empty:
             s = closes.copy()
             # Un-adjust split-adjusted historical closes before each SPLIT date to match raw share counts
@@ -1175,12 +1210,10 @@ def fetch_historical_chart_data(
                     else native_ccy
                 ).upper()
                 fx_latest = (
-                    float(usd_hist.iloc[-1])
-                    if usd_hist is not None and not usd_hist.empty
+                    float(aligned_usd_fx.iloc[-1])
+                    if len(aligned_usd_fx) > 0 and float(aligned_usd_fx.iloc[-1]) > 0
                     else DEFAULT_USD_TRY_FALLBACK
                 )
-                if fx_latest <= 0:
-                    fx_latest = DEFAULT_USD_TRY_FALLBACK
                 m_usd = (manual_val / fx_latest) if m_ccy == "TRY" else manual_val
                 anchor_date = (
                     full_date_index[-1]
@@ -1440,7 +1473,7 @@ def _safe_float(val) -> float | None:
 
 
 @st.cache_data(ttl=900, max_entries=128, show_spinner=False)
-def fetch_instrument_fundamentals(ticker: str) -> dict:
+def fetch_instrument_fundamentals(ticker: str, is_tefas: bool = False) -> dict:
     """Safely fetch optional fundamental stats (Beta, Yield, P/E, 52W) for TA snapshot strip."""
     out = {
         "beta": None,
@@ -1453,10 +1486,44 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
         "sector": None,
         "currency": None,
     }
+    if is_tefas or is_tefas_ticker(ticker):
+        t_info = fetch_tefas_fund_info(ticker)
+        if isinstance(t_info, dict) and t_info.get("last_price"):
+            out["sector"] = t_info.get("category") or "TEFAS Fund"
+            out["currency"] = "TRY"
+            out["market_cap"] = t_info.get("total_value")
+        return out
+
     try:
         info = yf.Ticker(ticker).info or {}
     except Exception:
         info = {}
+
+    has_yf_data = isinstance(info, dict) and any(
+        info.get(k) is not None
+        for k in (
+            "regularMarketPrice",
+            "currentPrice",
+            "previousClose",
+            "marketCap",
+            "totalAssets",
+            "fiftyTwoWeekHigh",
+            "fiftyTwoWeekLow",
+            "sector",
+            "category",
+            "quoteType",
+            "currency",
+            "beta",
+            "trailingPE",
+        )
+    )
+    if not has_yf_data and is_tefas_code_format(ticker):
+        t_info = fetch_tefas_fund_info(ticker)
+        if isinstance(t_info, dict) and t_info.get("last_price"):
+            out["sector"] = t_info.get("category") or "TEFAS Fund"
+            out["currency"] = "TRY"
+            out["market_cap"] = t_info.get("total_value")
+        return out
 
     out["beta"] = _safe_float(info.get("beta") or info.get("beta3Year"))
     out["trailing_pe"] = _safe_float(info.get("trailingPE"))
@@ -1495,11 +1562,13 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
     elif calc_pct is not None:
         out["dividend_yield_pct"] = calc_pct
 
-    exp = _safe_float(
-        info.get("netExpenseRatio") or info.get("annualReportExpenseRatio")
-    )
-    if exp is not None:
-        out["expense_ratio_pct"] = exp if exp >= 0.05 else exp * 100.0
+    net_exp = _safe_float(info.get("netExpenseRatio"))
+    if net_exp is not None:
+        out["expense_ratio_pct"] = net_exp
+    else:
+        ann_exp = _safe_float(info.get("annualReportExpenseRatio"))
+        if ann_exp is not None:
+            out["expense_ratio_pct"] = ann_exp * 100.0 if 0 < ann_exp < 0.05 else ann_exp
 
     hi_52 = _safe_float(info.get("fiftyTwoWeekHigh"))
     lo_52 = _safe_float(info.get("fiftyTwoWeekLow"))
@@ -1510,13 +1579,6 @@ def fetch_instrument_fundamentals(ticker: str) -> dict:
             lo_52 /= TROY_OUNCE_TO_GRAM
     out["fifty_two_week_high"] = hi_52
     out["fifty_two_week_low"] = lo_52
-
-    if not info and is_tefas_code_format(ticker):
-        t_info = fetch_tefas_fund_info(ticker)
-        if isinstance(t_info, dict) and t_info.get("last_price"):
-            out["sector"] = t_info.get("category") or "TEFAS Fund"
-            out["currency"] = "TRY"
-            out["market_cap"] = t_info.get("total_value")
 
     return out
 

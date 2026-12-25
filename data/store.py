@@ -56,11 +56,13 @@ def _normalize_watchlist(raw_wl) -> list[dict]:
         t_buy = item.get("target_buy")
         t_sell = item.get("target_sell")
         try:
-            t_buy_val = float(t_buy) if t_buy is not None and float(t_buy) > 0 else None
+            t_buy_f = _strict_float_no_bool(t_buy) if t_buy is not None else None
+            t_buy_val = t_buy_f if (t_buy_f is not None and math.isfinite(t_buy_f) and t_buy_f > 0) else None
         except (TypeError, ValueError):
             t_buy_val = None
         try:
-            t_sell_val = float(t_sell) if t_sell is not None and float(t_sell) > 0 else None
+            t_sell_f = _strict_float_no_bool(t_sell) if t_sell is not None else None
+            t_sell_val = t_sell_f if (t_sell_f is not None and math.isfinite(t_sell_f) and t_sell_f > 0) else None
         except (TypeError, ValueError):
             t_sell_val = None
         cleaned.append(
@@ -101,7 +103,7 @@ def _normalize_manual_prices(
             continue
         raw_price = v.get("price", v.get("Price", 0.0))
         try:
-            price = float(raw_price)
+            price = _strict_float_no_bool(raw_price)
         except (TypeError, ValueError):
             continue
         if not math.isfinite(price) or price <= 0:
@@ -130,12 +132,12 @@ def _normalize_asset_overrides(raw_ov) -> dict[str, dict]:
             continue
         short = str(v.get("short") or tkr.split(".")[0]).strip()
         name = str(v.get("name") or f"{short} • {tkr}").strip()
-        default_ccy = "TRY" if tkr.endswith(".IS") else "USD"
+        default_cls = "BIST Equity" if tkr.endswith(".IS") else ("Commodity" if tkr == "GC=F" else "US Equity")
+        a_cls = str(v.get("asset_class") or default_cls).strip()
+        default_ccy = "TRY" if (tkr.endswith(".IS") or a_cls == "TEFAS Fund") else "USD"
         ccy = str(v.get("native_currency") or default_ccy).strip().upper()
         if ccy not in VALID_CURRENCIES:
             ccy = default_ccy
-        default_cls = "BIST Equity" if tkr.endswith(".IS") else ("Commodity" if tkr == "GC=F" else "US Equity")
-        a_cls = str(v.get("asset_class") or default_cls).strip()
         entry = {
             "name": name,
             "short": short,
@@ -163,8 +165,9 @@ def normalize_store_data(raw: dict | None, *, strict: bool = False) -> dict:
     if not isinstance(raw, dict):
         return base
 
-    if isinstance(raw.get("schema_version"), int):
-        base["schema_version"] = raw["schema_version"]
+    sv = raw.get("schema_version")
+    if isinstance(sv, int) and not isinstance(sv, bool) and sv > 0:
+        base["schema_version"] = sv
 
     txs = raw.get("transactions")
     if isinstance(txs, dict):
@@ -184,9 +187,12 @@ def normalize_store_data(raw: dict | None, *, strict: bool = False) -> dict:
         cleaned_targets = {}
         for k, v in targets.items():
             try:
-                cleaned_targets[str(k)] = float(v)
+                fv = _strict_float_no_bool(v)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(fv) or fv < 0:
+                continue
+            cleaned_targets[str(k)] = fv
         if cleaned_targets:
             base["target_allocation"] = cleaned_targets
 
@@ -213,7 +219,6 @@ def resolve_ticker_meta(
     override = (asset_overrides or {}).get(tkr)
 
     if isinstance(override, dict):
-        default_ccy = "TRY" if tkr.endswith(".IS") else "USD"
         default_cls = (
             "BIST Equity"
             if tkr.endswith(".IS")
@@ -231,6 +236,7 @@ def resolve_ticker_meta(
             override.get("asset_class")
             or (base_meta["asset_class"] if base_meta else default_cls)
         ).strip()
+        default_ccy = "TRY" if (tkr.endswith(".IS") or a_cls == "TEFAS Fund") else "USD"
         ccy = str(
             override.get("native_currency")
             or (base_meta["native_currency"] if base_meta else default_ccy)
@@ -575,6 +581,8 @@ def _tx_fingerprint(ticker: str, tx: dict) -> tuple:
     else:
         raw_d = tx.get("Dividend", 0.0)
         amt = abs(0.0 if raw_d is None else _strict_float_no_bool(raw_d))
+    if not (math.isfinite(qty) and math.isfinite(amt) and math.isfinite(fee)):
+        raise ValueError("Non-finite numeric value in transaction.")
     return (
         str(ticker or "").strip().upper(),
         str(tx.get("Date", "")).strip(),
@@ -704,11 +712,14 @@ def update_cash_entry(
     errs = validate_cash_entry(updated_entry)
     if errs:
         return cash_ledger, errs
+    rounded_amt = round(float(updated_entry["Amount"]), 4)
+    if not math.isfinite(rounded_amt) or rounded_amt <= 0:
+        return cash_ledger, ["Amount must be > 0 after rounding."]
     candidate = copy.deepcopy(cash_ledger)
     clean_entry = copy.deepcopy(updated_entry)
     clean_entry["Type"] = str(clean_entry["Type"]).strip().upper()
     clean_entry["Currency"] = str(clean_entry["Currency"]).strip().upper()
-    clean_entry["Amount"] = round(float(clean_entry["Amount"]), 2)
+    clean_entry["Amount"] = rounded_amt
     candidate[entry_index] = clean_entry
     return candidate, []
 
@@ -731,6 +742,11 @@ def validate_store_data(raw: dict | None) -> tuple[dict | None, list[str]]:
         return None, ["Backup JSON must be a top-level object."]
 
     struct_errs: list[str] = []
+    if "schema_version" in raw:
+        sv = raw.get("schema_version")
+        if not isinstance(sv, int) or isinstance(sv, bool) or sv <= 0:
+            struct_errs.append("'schema_version' must be a positive integer.")
+
     raw_txs = raw.get("transactions")
     if "transactions" in raw:
         if not isinstance(raw_txs, dict):
@@ -752,6 +768,48 @@ def validate_store_data(raw: dict | None) -> tuple[dict | None, list[str]]:
     for dict_key in ("target_allocation", "manual_prices", "asset_overrides"):
         if dict_key in raw and not isinstance(raw.get(dict_key), dict):
             struct_errs.append(f"'{dict_key}' must be an object.")
+
+    if isinstance(raw.get("target_allocation"), dict):
+        for tk, tv in raw["target_allocation"].items():
+            try:
+                tf = _strict_float_no_bool(tv)
+                if not math.isfinite(tf) or tf < 0:
+                    struct_errs.append(f"target_allocation['{tk}'] must be a finite number >= 0.")
+            except (TypeError, ValueError):
+                struct_errs.append(f"target_allocation['{tk}'] must be numeric.")
+
+    if "watchlist" in raw:
+        raw_wl = raw.get("watchlist")
+        if not isinstance(raw_wl, list):
+            struct_errs.append("'watchlist' must be a list.")
+        else:
+            for wi, w_item in enumerate(raw_wl, start=1):
+                if not isinstance(w_item, dict):
+                    struct_errs.append(f"watchlist #{wi} must be an object.")
+                    continue
+                for tgt_key in ("target_buy", "target_sell"):
+                    tgt_val = w_item.get(tgt_key)
+                    if tgt_val is None:
+                        continue
+                    try:
+                        tf = _strict_float_no_bool(tgt_val)
+                        if not math.isfinite(tf) or tf <= 0:
+                            struct_errs.append(f"watchlist #{wi} '{tgt_key}' must be a finite number > 0.")
+                    except (TypeError, ValueError):
+                        struct_errs.append(f"watchlist #{wi} '{tgt_key}' must be numeric.")
+
+    if isinstance(raw.get("manual_prices"), dict):
+        for mk, mv in raw["manual_prices"].items():
+            if not isinstance(mv, dict):
+                struct_errs.append(f"manual_prices['{mk}'] must be an object.")
+                continue
+            raw_mp = mv.get("price", mv.get("Price"))
+            try:
+                pf = _strict_float_no_bool(raw_mp)
+                if not math.isfinite(pf) or pf <= 0:
+                    struct_errs.append(f"manual_prices['{mk}'] price must be a finite number > 0.")
+            except (TypeError, ValueError):
+                struct_errs.append(f"manual_prices['{mk}'] price must be numeric.")
 
     if struct_errs:
         return None, struct_errs

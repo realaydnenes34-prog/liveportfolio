@@ -106,32 +106,30 @@ def build_cash_entry_for_trade(
         c_type = "WITHDRAWAL"
         amt = round(gross + fee, 4)
         note = f"Auto: BUY {tkr}"
-        if amt <= 1e-6:
+        if amt <= 0.0:
             return None
     elif action == "SELL":
         net = gross - fee
-        if net > 1e-6:
-            c_type = "DEPOSIT"
-            amt = round(net, 4)
-            note = f"Auto: SELL {tkr}"
-        elif net < -1e-6:
-            c_type = "WITHDRAWAL"
-            amt = round(abs(net), 4)
-            note = f"Auto: SELL {tkr} (Net Fee Outflow)"
-        else:
+        amt = round(abs(net), 4)
+        if amt <= 0.0:
             return None
+        if net > 0.0:
+            c_type = "DEPOSIT"
+            note = f"Auto: SELL {tkr}"
+        else:
+            c_type = "WITHDRAWAL"
+            note = f"Auto: SELL {tkr} (Net Fee Outflow)"
     elif action == "DIVIDEND":
         net = gross - fee
-        if net > 1e-6:
-            c_type = "INTEREST"
-            amt = round(net, 4)
-            note = f"Auto: DIVIDEND {tkr}"
-        elif net < -1e-6:
-            c_type = "WITHDRAWAL"
-            amt = round(abs(net), 4)
-            note = f"Auto: DIVIDEND {tkr} (Net Tax/Fee Outflow)"
-        else:
+        amt = round(abs(net), 4)
+        if amt <= 0.0:
             return None
+        if net > 0.0:
+            c_type = "INTEREST"
+            note = f"Auto: DIVIDEND {tkr}"
+        else:
+            c_type = "WITHDRAWAL"
+            note = f"Auto: DIVIDEND {tkr} (Net Tax/Fee Outflow)"
     else:
         return None
 
@@ -173,40 +171,38 @@ def sync_linked_cash_on_trade_update(
             continue
 
         existing_ccy = str(entry.get("Currency", "USD") or "USD").strip().upper()
-        try_amt_raw = upd.get("TRY_Amount")
-        has_try_amt = False
-        try_amt_val = 0.0
-        if try_amt_raw is not None:
-            try:
-                try_amt_val = abs(float(try_amt_raw))
-                has_try_amt = try_amt_val > 0
-            except (TypeError, ValueError):
-                has_try_amt = False
+        try_amt_val = _finite_float(upd.get("TRY_Amount"))
+        try_amt_abs = abs(try_amt_val) if try_amt_val is not None else 0.0
+        fee_try_parsed = _finite_float(upd.get("Fee_TRY"))
+        fee_try_clean = max(0.0, fee_try_parsed) if fee_try_parsed is not None else 0.0
 
-        if existing_ccy == "TRY" and has_try_amt:
+        use_try = existing_ccy == "TRY" and (
+            try_amt_abs > 0.0
+            or (fee_try_clean > 0.0 and ("TRY_Amount" in upd or "Fee_TRY" in upd))
+        )
+
+        if use_try:
             ccy = "TRY"
-            gross_inp = try_amt_val
-            try:
-                fee_inp = abs(float(upd.get("Fee_TRY", 0.0) or 0.0))
-            except (TypeError, ValueError):
-                fee_inp = 0.0
+            gross_inp = try_amt_abs
+            fee_inp = fee_try_clean
         else:
             ccy = "USD"
-            try:
-                fee_inp = abs(float(upd.get("Fee", 0.0) or 0.0))
-            except (TypeError, ValueError):
-                fee_inp = 0.0
+            fee_parsed = _finite_float(upd.get("Fee"))
+            fee_inp = max(0.0, fee_parsed) if fee_parsed is not None else 0.0
             if act == "BUY":
-                raw_g = upd.get("Gross_Amount", upd.get("Total_Cost", 0.0))
+                raw_ga = _finite_float(upd.get("Gross_Amount"))
+                if raw_ga is not None:
+                    gross_inp = max(0.0, abs(raw_ga))
+                else:
+                    raw_tc = _finite_float(upd.get("Total_Cost"))
+                    gross_inp = max(0.0, abs(raw_tc) - fee_inp) if raw_tc is not None else 0.0
             elif act == "SELL":
-                raw_g = upd.get("Gross_Proceeds", 0.0)
+                raw_gp = _finite_float(upd.get("Gross_Proceeds"))
+                gross_inp = max(0.0, abs(raw_gp)) if raw_gp is not None else 0.0
             elif act == "DIVIDEND":
-                raw_g = upd.get("Dividend", 0.0)
+                raw_div = _finite_float(upd.get("Dividend"))
+                gross_inp = max(0.0, abs(raw_div)) if raw_div is not None else 0.0
             else:
-                raw_g = 0.0
-            try:
-                gross_inp = abs(float(raw_g or 0.0))
-            except (TypeError, ValueError):
                 gross_inp = 0.0
 
         rebuilt = build_cash_entry_for_trade(
@@ -247,11 +243,10 @@ def compute_exposure_breakdown(
     asset_metadata: dict,
 ) -> dict:
     """Compute Asset Class and Currency (USD vs TRY) exposure DataFrames in display currency."""
-    fx = (
-        float(usd_try_rate)
-        if usd_try_rate and usd_try_rate > 0
-        else DEFAULT_USD_TRY_FALLBACK
-    )
+    raw_fx = _finite_float(usd_try_rate)
+    fx = raw_fx if (raw_fx is not None and raw_fx > 0) else DEFAULT_USD_TRY_FALLBACK
+    raw_mult = _finite_float(fx_multiplier)
+    fx_mult = raw_mult if (raw_mult is not None and raw_mult > 0) else 1.0
     class_totals: dict[str, float] = {}
     curr_totals: dict[str, float] = {"USD": 0.0, "TRY": 0.0}
 
@@ -284,8 +279,8 @@ def compute_exposure_breakdown(
                 curr_totals[native_ccy] = 0.0
             curr_totals[native_ccy] += val
 
-    usd_cash_disp = float(cash_summary.get("usd_cash", 0.0)) * fx_multiplier
-    try_cash_disp = (float(cash_summary.get("try_cash", 0.0)) / fx) * fx_multiplier
+    usd_cash_disp = float(cash_summary.get("usd_cash", 0.0)) * fx_mult
+    try_cash_disp = (float(cash_summary.get("try_cash", 0.0)) / fx) * fx_mult
     total_cash_disp = usd_cash_disp + try_cash_disp
 
     if total_cash_disp > 1e-4:
@@ -452,6 +447,8 @@ def compute_rebalance_plan(
 
         if target_sum_pct <= 1e-9:
             action = "ON TARGET"
+        elif not buy_only and cash_in < -1e-4 and target_total <= 1e-6:
+            action = "SELL" if delta < -eff_min_trade else "ON TARGET"
         elif buy_only:
             action = (
                 "BUY"

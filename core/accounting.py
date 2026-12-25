@@ -149,6 +149,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if "Seq" in tx and tx["Seq"] is not None:
+                    entry["Seq"] = tx["Seq"]
                 if tx_id:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
@@ -184,6 +186,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if "Seq" in tx and tx["Seq"] is not None:
+                    entry["Seq"] = tx["Seq"]
                 if tx_id:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
@@ -223,6 +227,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if "Seq" in tx and tx["Seq"] is not None:
+                    entry["Seq"] = tx["Seq"]
                 if tx_id:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
@@ -273,8 +279,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                         rem_to_sell = qty
                         while rem_to_sell > 1e-12 and lots:
                             head = lots[0]
-                            lot_tol = sell_qty_tolerance(head["qty"])
-                            if head["qty"] <= rem_to_sell + lot_tol:
+                            if head["qty"] <= rem_to_sell + 1e-12:
                                 rem_to_sell -= head["qty"]
                                 lots.popleft()
                             else:
@@ -283,6 +288,7 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                                 head["qty"] -= rem_to_sell
                                 head["cost"] -= part_cost
                                 rem_to_sell = 0.0
+                        running_qty = sum(lot["qty"] for lot in lots)
                         new_running_cost = round(sum(lot["cost"] for lot in lots), 4)
                         cost_removed = round(prev_running_cost - new_running_cost, 4)
                     else:
@@ -290,11 +296,11 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                         new_running_cost = round(prev_running_cost - cost_removed, 4)
                         if abs(new_running_cost) < QTY_ZERO_EPS:
                             new_running_cost = 0.0
+                        running_qty -= qty
 
                     net_proceeds = round(gross_proceeds - fee, 4)
                     realized_pnl = round(net_proceeds - cost_removed, 4)
 
-                    running_qty -= qty
                     running_cost = new_running_cost
 
                     if is_full_close or running_qty <= QTY_ZERO_EPS:
@@ -334,6 +340,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                     entry["Validation_Error"] = validation_err
                 if is_sim:
                     entry["__sim__"] = True
+                if "Seq" in tx and tx["Seq"] is not None:
+                    entry["Seq"] = tx["Seq"]
                 if tx_id:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
@@ -365,6 +373,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if "Seq" in tx and tx["Seq"] is not None:
+                    entry["Seq"] = tx["Seq"]
                 if tx_id:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
@@ -397,6 +407,8 @@ def run_accounting_engine(raw_tx_dict: dict, method: str = "WAC") -> dict:
                 }
                 if is_sim:
                     entry["__sim__"] = True
+                if "Seq" in tx and tx["Seq"] is not None:
+                    entry["Seq"] = tx["Seq"]
                 if tx_id:
                     entry["tx_id"] = tx_id
                 processed_list.append(entry)
@@ -557,7 +569,7 @@ def run_try_accounting_engine(
             raw_fee_try = tx.get("Fee_TRY")
             fee_try_parsed = _safe_optional_float(raw_fee_try)
             if fee_try_parsed is not None:
-                fee_try_parsed = abs(fee_try_parsed)
+                fee_try_parsed = max(0.0, fee_try_parsed)
 
             fee_try_val = (
                 fee_try_parsed if fee_try_parsed is not None else round(fee_usd * fx_dt, 4)
@@ -595,10 +607,11 @@ def run_try_accounting_engine(
                 if abs_try is not None:
                     gross_try = abs_try
                 else:
+                    gross_opt = _safe_optional_float(tx.get("Gross_Amount"))
                     if is_processed:
                         gross_usd = max(0.0, _safe_finite_float(tx.get("Total_Cost"), 0.0) - fee_usd)
-                    elif "Gross_Amount" in tx and tx["Gross_Amount"] is not None:
-                        gross_usd = max(0.0, _safe_finite_float(tx.get("Gross_Amount"), 0.0))
+                    elif gross_opt is not None:
+                        gross_usd = max(0.0, gross_opt)
                     else:
                         gross_usd = max(0.0, _safe_finite_float(tx.get("Total_Cost"), 0.0) - fee_usd)
                     gross_try = round(gross_usd * fx_dt, 4)

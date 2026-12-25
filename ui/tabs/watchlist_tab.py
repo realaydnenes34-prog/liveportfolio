@@ -234,16 +234,16 @@ def render_watchlist_tab(
                     "Target Buy Price (Native Ccy, 0 = None)",
                     min_value=0.0,
                     value=0.0,
-                    step=1.0,
-                    format="%.2f",
+                    step=0.01,
+                    format="%.4f",
                     key=f"wl_buy_{key_ns}",
                 )
                 new_sell = c4.number_input(
                     "Target Sell Price (Native Ccy, 0 = None)",
                     min_value=0.0,
                     value=0.0,
-                    step=1.0,
-                    format="%.2f",
+                    step=0.01,
+                    format="%.4f",
                     key=f"wl_sell_{key_ns}",
                 )
                 submitted = st.form_submit_button(

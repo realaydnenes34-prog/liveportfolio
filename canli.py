@@ -263,8 +263,10 @@ def _build_display_df(
     internal_cols = [c for c in df_out.columns if str(c).startswith("_")]
 
     prev_vals_usd: dict = {}
+    prev_pxs_usd: dict = {}
     daily_bases_usd: dict = {}
     today_flows_usd: dict = {}
+    has_activity_flags: dict = {}
     for r_idx, r_data in df_out.iterrows():
         st_lbl = str(r_data.get("Status", ""))
         if has_daily_meta:
@@ -274,13 +276,15 @@ def _build_display_df(
             t_sells = float(r_data.get("_today_sells_usd", 0.0) or 0.0)
             t_divs = float(r_data.get("_today_divs_usd", 0.0) or 0.0)
             prev_vals_usd[r_idx] = p_qty * p_px
+            prev_pxs_usd[r_idx] = p_px
             daily_bases_usd[r_idx] = float(r_data.get("_daily_base_usd", 0.0) or 0.0)
             today_flows_usd[r_idx] = (t_buys, t_sells, t_divs)
+            has_activity_flags[r_idx] = bool(r_data.get("_has_same_day_activity", False))
         elif st_lbl == "OPEN":
             if has_prev_px_col and pd.notna(r_data.get("_prev_price_usd")):
-                p_val = float(r_data.get("Quantity", 0.0) or 0.0) * float(
-                    r_data.get("_prev_price_usd") or 0.0
-                )
+                p_px_raw = float(r_data.get("_prev_price_usd") or 0.0)
+                p_val = float(r_data.get("Quantity", 0.0) or 0.0) * p_px_raw
+                prev_pxs_usd[r_idx] = p_px_raw
             else:
                 p_val = float(r_data.get("Current Value", 0.0) or 0.0) - float(
                     r_data.get("Daily P/L", 0.0) or 0.0
@@ -288,6 +292,7 @@ def _build_display_df(
             prev_vals_usd[r_idx] = p_val
             daily_bases_usd[r_idx] = p_val
             today_flows_usd[r_idx] = (0.0, 0.0, 0.0)
+            has_activity_flags[r_idx] = False
 
     money_cols = [
         "Avg. Cost",
@@ -308,10 +313,21 @@ def _build_display_df(
     if prev_vals_usd and prev_fx_mult is not None and prev_fx_mult > 0 and fx_mult != 1.0:
         p_fx = float(prev_fx_mult)
         for r_idx, p_usd in prev_vals_usd.items():
+            row_status = str(df_out.at[r_idx, "Status"])
+            row_tkr = str(df_out.at[r_idx, "Ticker"]).strip().upper()
+            if row_status == "PASSIVE INCOME" or row_tkr == "USD_NEMA":
+                df_out.at[r_idx, "Daily P/L"] = 0.0
+                df_out.at[r_idx, "Daily Change (%)"] = 0.0
+                continue
             cur_val_try = float(df_out.at[r_idx, "Current Value"])
             prev_val_try = p_usd * p_fx
             t_buys, t_sells, t_divs = today_flows_usd.get(r_idx, (0.0, 0.0, 0.0))
-            has_flow = (t_buys > 0.0) or (t_sells > 0.0) or (t_divs > 0.0)
+            has_flow = (
+                has_activity_flags.get(r_idx, False)
+                or (t_buys > 0.0)
+                or (t_sells != 0.0)
+                or (t_divs != 0.0)
+            )
             if has_flow:
                 buys_try = t_buys * fx_mult
                 sells_try = t_sells * fx_mult
@@ -321,7 +337,15 @@ def _build_display_df(
                 )
                 total_daily_base_disp += prev_val_try + buys_try
                 df_out.at[r_idx, "Daily P/L"] = daily_pnl_try
-            elif str(df_out.at[r_idx, "Status"]) == "OPEN":
+                if row_status == "OPEN" and prev_pxs_usd.get(r_idx, 0.0) > 0.0:
+                    prev_px_try = prev_pxs_usd[r_idx] * p_fx
+                    cur_px_try = float(df_out.at[r_idx, "Current Price"])
+                    df_out.at[r_idx, "Daily Change (%)"] = (
+                        clean_zero(((cur_px_try - prev_px_try) / prev_px_try) * 100.0)
+                        if prev_px_try > 0
+                        else 0.0
+                    )
+            elif row_status == "OPEN":
                 daily_pnl_try = clean_zero(cur_val_try - prev_val_try)
                 daily_chg_try = (
                     clean_zero(((cur_val_try - prev_val_try) / prev_val_try) * 100.0)
